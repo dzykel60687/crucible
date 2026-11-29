@@ -5,7 +5,7 @@ import { chosenOutput, watchDevices } from './devices'
 import { beats, ids, inTauri, PPQ, q, transportName, type Clip, type Track } from './engine'
 import { icon } from './icons'
 import { fxLabel, loadKinds, openEffectEditor, openEffectPicker } from './effects'
-import { inst, instButton, instMenu, keyButton, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
+import { inst, instButton, instClick, instItems, keyButton, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
 import { cycleLayout, loadLayout } from './layout'
 import { deleteSelectedNote, drawMeters, renderPanel, renderTabs, selectTab, setCommandNames } from './panels'
 import { bpb, changed, clip, created, dbToPos, dragNumber, esc, flush, fmtDb, onChange, owe, pointerHeld, posToDb, redraw, run, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
@@ -204,7 +204,7 @@ function renderHeaders() {
     $('.s', row).onclick = (e) => { e.stopPropagation(); toggleSolo(id) }
     // An instrument track: its plugin, and whether the keyboards play it (D-044).
     const ib = row.querySelector<HTMLElement>('.tinst'), kb = row.querySelector<HTMLElement>('.tbtn.k')
-    if (ib) ib.onclick = (e) => { e.stopPropagation(); const r = ib.getBoundingClientRect(); instMenu(t, { x: r.left, y: r.bottom + 4 }) }
+    if (ib) ib.onclick = (e) => { e.stopPropagation(); instClick(t) }
     if (kb) kb.onclick = (e) => { e.stopPropagation(); toggleLive(t, e.ctrlKey || e.shiftKey) }
     // Effects from the track itself (asked for 2026-11-26); pan is on the mixer strip.
     $('.fx', row).onclick = (e) => { e.stopPropagation(); const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); fxMenu(id, { x: r.left, y: r.bottom + 4 }) }
@@ -247,8 +247,9 @@ function trackMenu(t: Track, at: { x: number; y: number }) {
     { label: 'Move up', action: () => run(`track.move #${t.id} ${i}`), disabled: i === 0 },
     { label: 'Move down', action: () => run(`track.move #${t.id} ${i + 2}`), disabled: i === n - 1 },
     { label: 'Import audio at playhead…', kbd: 'Ctrl+I', action: () => importPick(t.id, pasteTarget().at) },
-    ...(t.kind === 'instrument' ? [{ label: t.instrument ? `Instrument: ${t.instrument.name}…` : 'Choose instrument…', action: () => instMenu(t, at) } as Item] : []),
     { label: 'Effects…', action: () => fxMenu(t.id, at) },
+    // The instrument's own lines, in this one menu (Dzyan, 2026-11-28: one click, one meaning).
+    ...(t.kind === 'instrument' ? ['sep', ...instItems(t)] as Item[] : []),
     'sep',
     { label: 'Remove track', kbd: 'Ctrl+Del', danger: true, action: () => run(`track.remove #${t.id}`) },
   ])

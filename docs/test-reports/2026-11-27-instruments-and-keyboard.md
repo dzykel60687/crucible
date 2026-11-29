@@ -40,10 +40,10 @@ load.
 | 4 | Choose Keyscape | Crucible may freeze a second or two while it loads. Keyscape's own window opens, in front of Crucible | | |
 | 5 | Pick a piano in Keyscape's window and play the Axiom | Sound through the UMC, no delay you can feel. The keyboard button on the track (the small keys icon) is green and glows while you play | | |
 | 6 | Sustain pedal, mod wheel, pitch bend (if Keyscape's patch uses them) | They act on the sound | | |
-| 7 | Close Keyscape's window with its X. Click the track's instrument name, "Open its window" | It closes, and opens again with the same patch | | |
+| 7 | Close Keyscape's window with its X. Click the track's instrument name (left-click, from 0.0.5) | It closes, and opens again with the same patch. Right-click the track: everything else about the instrument is there | | |
 | 8 | Play hard for a minute: chords, fast runs | No clicks or dropouts. If you hear one, press F9 and type what you did | | |
 | 9 | Add a second instrument track with another plugin (a free one). Click the keyboard button on each | The keyboard plays the track whose button is green. Ctrl+click lights both: both play | | |
-| 10 | On the second track: its name, "Keyboard and channel", choose the Axiom and channel 2 (if the Axiom can send on channel 2) | It plays only from channel 2 | | |
+| 10 | On the second track: right-click it, "Keyboard and channel", choose the Axiom and channel 2 (if the Axiom can send on channel 2) | It plays only from channel 2 | | |
 | 11 | Draw a few notes in a MIDI clip on the Keyscape track (right-click the track lane, "New MIDI clip here", then the piano roll), press Space | They play through Keyscape at the right time | | |
 | 12 | Export (Ctrl+Shift+E), play the file in Media Player | The notes are in the file, same sound | | |
 | 13 | Change the patch in Keyscape, save the project (Ctrl+S), close Crucible, open the project again | Keyscape comes back with the patch you chose | | |

@@ -973,6 +973,12 @@ notes at the exact level, playing live again afterwards). Seen once in six GUI r
 an export was silent; not seen again in five runs after the lost-keys fix; cause not proven.
 Not verified: any real plugin (Keyscape or a free one), a real keyboard, anything audible.
 
+**2026-11-28, his first test with Keyscape and the Axiom:** Keyscape loaded, drew and exported
+notes, and the Axiom was found and played it. One change at his word: a click means one thing. A
+left-click on a track's instrument opens the plugin's window and nothing else; everything else
+(its window, a test note, keyboard and channel, change, remove) is in the track's right-click
+menu, on the instrument or anywhere on the track, instead of a second menu of its own.
+
 ---
 
 ## Facts that decisions rest on, with dates

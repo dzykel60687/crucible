@@ -112,7 +112,24 @@ thread_local! {
 /// Destroy the plugins that were taken down and that no audio half holds any more. Call it now
 /// and then from the control thread (the regular `service` round does).
 pub fn bury() {
-    LEAVING.with_borrow_mut(|all| all.retain(|p| Arc::strong_count(p) > 1));
+    LEAVING.with_borrow_mut(|all| {
+        if all.iter().all(|p| Arc::strong_count(p) > 1) {
+            return;
+        }
+        // The process's memory before and after, in the log: whether a plugin gives back what it
+        // took when it goes (Dzyan, 2026-11-28: about 400 MB stayed after Keyscape was removed).
+        let (before, t0) = (diag::process_memory_mb(), Instant::now());
+        let names: Vec<String> = all.iter().filter(|p| Arc::strong_count(p) == 1).map(|p| lock(p).info().name.clone()).collect();
+        all.retain(|p| Arc::strong_count(p) > 1);
+        let mb = |m: Option<f64>| m.map_or("?".to_string(), |m| format!("{m:.0} MB"));
+        diag::info(format!(
+            "{}: destroyed and its file let go in {:.0} ms | process memory {} before, {} after",
+            names.join(", "),
+            t0.elapsed().as_secs_f64() * 1000.0,
+            mb(before),
+            mb(diag::process_memory_mb())
+        ));
+    });
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);

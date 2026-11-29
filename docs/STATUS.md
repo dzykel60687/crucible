@@ -2,13 +2,17 @@
 
 Update this file at the end of every session. Keep it short. Newest log entry on top.
 
-## Where things stand (as of 2026-11-27)
+## Where things stand (as of 2026-11-28)
 
-- **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is now
-  answered by the window itself: instruments were built ahead of it at Dzyan's request (D-044).
-  **No real plugin has been loaded yet.** His home desktop (UMC202HD, Keyscape, free instruments
-  to come) is where it is first tried; nothing is tailored to Omnisphere or Keyscape (his word).
-- **Instruments and MIDI keyboards (D-044, 2026-11-27, in 0.0.4, not committed):** the picker
+- **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
+  for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
+  home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **Released: 0.0.5** on GitHub (`v0.0.5`, pre-release, 2026-11-28), from that test. Saving on a network
+  share works again (0.0.4 failed every save after the first there: the journal was deleted while
+  held open); a left-click on a track's instrument opens its window, the right-click menu has the
+  rest; the log records memory before and after a plugin is destroyed. Findings:
+  `docs/test-reports/2026-11-28-home-desktop-findings.md`.
+- **Instruments and MIDI keyboards (D-044, 2026-11-27, released in 0.0.4):** the picker
   finds the VST3 instruments installed (scans by itself, then looks for new ones each time it
   opens; "Add a folder" for others); an instrument track loads one, opens its window floating
   above Crucible's, and the keyboards play it live, mixed in the audio callback; a keyboard
@@ -50,12 +54,12 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **ASIO is compiled in** (D-035, decided): cpal's `asio` feature. The SDK's host files are in the repo
   (`third-party/asiosdk`); LLVM's `libclang.dll` sits beside the repo in `..\crucible-sdk`. One `open_output` picks ASIO, else exclusive, else shared (D-018).
   **No ASIO stream has ever run**: this laptop has no ASIO driver. The Lynx is the first test.
-- **Released: 0.0.3** on GitHub (`v0.0.3`, pre-release, 2026-11-25): per-user installer
-  (`%LOCALAPPDATA%\Programs\Crucible`, no admin, the log beside the program), unsigned, never goes
-  online (D-041). Never installed on any PC by Claude. **Dzyan rejected the per-user install
-  2026-11-26** (he moved it to Program Files and it failed: a per-user installer cannot write there).
-- **0.0.4, built, not yet committed or released (2026-11-26):** from his second session, with two
-  whole songs at 192 kHz, and a failed install.
+- **0.0.4** on GitHub (`v0.0.4`, pre-release, 2026-11-27, commit `9fd3ce3`): per-machine
+  installer in Program Files, unsigned, never goes online (D-041). Anonymous download hash matched.
+  Never installed on any PC by Claude. 0.0.3 (per user, `%LOCALAPPDATA%\Programs\Crucible`) was
+  rejected by Dzyan 2026-11-26 and must be uninstalled by hand first.
+- **0.0.4 (2026-11-26 and 27):** instruments and keyboards (above), plus from his second session,
+  with two whole songs at 192 kHz, and a failed install:
   - Installer: per machine again, `C:\Program Files\Crucible`, asks for admin; the log is in a
     `logs` folder there that Users may write (D-037, part three). A 0.0.3 install is removed by
     hand first.
@@ -111,9 +115,10 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
-| 1 | **Install 0.0.4 on the home desktop** | Commit, push and release 0.0.4: yes or no. Then uninstall any old Crucible (Apps list) and install, keeping the folder it offers |
+| 1 | **Install 0.0.5 (saving on his share works again)** | From the releases page, over 0.0.4; save twice on `A:\` and click the instrument |
 | 2 | **Home desktop: 2026-11-26 changes, ASIO on the UMC202HD, then instruments with Keyscape, free instruments and the Axiom** | Close Reaper. `docs/test-reports/2026-11-26-second-session-changes.md`, `2026-11-25-home-desktop-umc202hd.md`, then `2026-11-27-instruments-and-keyboard.md`; then Settings, Diagnostics, Create report file, and send it |
-| 2a | **Three choices** (Q14 to Q16) | Ruler in minutes or bars; Ctrl+drag everywhere or empty space only; convert audio while playing (4x less memory) |
+| 2a | **Choices** (Q14 to Q16, Q18, Q19) | Ruler in minutes or bars; Ctrl+drag everywhere or empty space only; convert audio while playing (4x less memory); a project as one `.crucible` file with audio beside it; recording: MIDI first or audio too |
+| 2b | **Two checks from 2026-11-28** | Notepad's Save as on `A:\`: also slow the first time? Keyscape alone in Reaper: how much memory, and how much stays after removing it? On the work laptop: `Remove-Item -Recurse -Force C:\localhost` |
 | 3 | **The export that "plays no sound"** | Does `Crucible.wav` play in Reaper, or with Reaper closed? Its peak was +1.15 dBFS, so the file is not silent |
 | 4 | **Listen: playback and effects** | `docs/test-reports/2026-11-23-devlaptop-live-playback-and-asio.md` steps 1 to 5 |
 | 5 | **Lynx machine: ASIO, and Omnisphere when it is there** | Same report steps 6 and 7; then the instruments sheet there. The old `m0-play` checklist is optional now |
@@ -231,7 +236,10 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 
 ## Standing approvals
 
-None standing for commits or pushes. One-off, 2026-11-26: commit and push the logo and the green
+None standing for commits or pushes. One-off, 2026-11-28: commit, push and release `v0.0.5`
+("Go ahead and push", answering "Commit, push and release 0.0.5 (share save fix, clicks): yes or
+no?"). One-off, 2026-11-27: commit, push and release `v0.0.4`
+("Go ahead and push", answering "Commit, push and release 0.0.4: yes or no?"). One-off, 2026-11-26: commit and push the logo and the green
 ("Go ahead and push afterwards"; no release). One-off, 2026-11-25: commit, push and release `v0.0.2`
 ("go and push this and installer up to Git"). One-off, 2026-11-23: commit, push, make the repo public and
 publish release `v0.0.1` with the installer ("Go ahead and push it along with installer to public
@@ -261,6 +269,36 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-11-28, his first test with Keyscape and the Axiom (Claude Opus 5.5)
+
+0.0.4 released at his word ("Go ahead and push", commit `9fd3ce3`, tag `v0.0.4`). On his home
+desktop Keyscape loaded, played from the Axiom and exported. His findings, evaluated at his word
+("You can fix now"): `docs/test-reports/2026-11-28-home-desktop-findings.md`.
+
+- **Saving on a network share** (his projects live on `A:\`): every save after the first failed
+  with E5009, Access is denied, on `journal.log`, though each had written `project.json`. Cause:
+  the save deleted the journal while Crucible's own handle held it; on SMB the file then stays
+  delete-pending and cannot be made again. Reproduced on `\\localhost\c$` with 0.0.4. Fixed:
+  `Journal::start` empties it in place after letting the old handle go; `clear_journal` empties
+  instead of deleting; nothing after `store::write` can fail a save (W5024 new, "saved, but crash
+  recovery is off"); Save as empties the old folder's journal. Unit test; four saves in a row on
+  the share.
+- **One click, one meaning:** left-click on the instrument opens its window; everything else is
+  in the track's right-click menu (`instItems`). GUI test checks both (right-click helper added).
+- **Memory:** measured with an MP3 the length of his song and the test instrument: 264 MB with
+  it, 7 MB after its clip goes, instrument loaded or not. The window empty: about 35 MB. His
+  3.3 GB was mostly Keyscape's samples; the 400 MB left after removing it points at Keyscape. The
+  log now says the process's memory before and after a plugin is destroyed.
+- Answered, not changed: 180 MB export (that is 32-bit float WAV), the 5 s folder dialog
+  (Windows' own), gain staging. Asked: Q18 (project as one file), Q19 (recording).
+- A stray `C:\localhost\` folder was made by a mistyped test path (two test files of Claude's);
+  the tool would not remove a folder at the root of C:, so Dzyan was asked to.
+- Verified by machine: 89 unit tests, clippy, the window test on the 0.0.5 build. Not verified:
+  the fix on his share (`A:\`), the click change by his hand.
+- 0.0.5 released at his word ("Go ahead and push"), tag `v0.0.5`. Explained in chat at his ask:
+  a fader's 0.0 dB means "unchanged", the meter reads the level; bit depth vs sample rate vs MP3
+  bitrate; why the mix runs in 32-bit float; clipping does not change file size.
 
 ### 2026-11-27, instruments and MIDI keyboards before M0 (Claude Opus 5.5 and Fable 5.2)
 
@@ -294,7 +332,9 @@ tailor it to Omnisphere or Keyscape. Built as D-044 (Q17 answered).
   One GUI run in six had a silent key after an export, before the lost-keys fix; not seen since;
   cause not proven.
 - Not verified: Keyscape, any free plugin, the Axiom, anything audible.
-- Not committed: 0.0.4 still waits for his yes; it now carries this too.
+- Released at his word ("Go ahead and push"): commit `9fd3ce3`, tag `v0.0.4`, pre-release with
+  the `.msi`; rebuilt from the commit, 88 GUI checks on that build, anonymous download hash
+  matched. This STATUS update came after the commit and rides with the next one.
 
 ### 2026-11-26, his second session: installer, saving, getting around, effects, memory: 0.0.4 (Claude Opus 5.5, then Fable 5.2)
 

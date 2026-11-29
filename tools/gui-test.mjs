@@ -63,6 +63,15 @@ async function click(sel, nth = 0, hold = 90) {
   await clickAt(r.cx, r.cy, hold)
   await sleep(160)
 }
+async function rightClick(sel, nth = 0) {
+  const r = await rectOf(sel, nth)
+  if (!r) throw new Error(`nothing matches ${sel} [${nth}]`)
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.cx, y: r.cy })
+  await mouse('mousePressed', r.cx, r.cy, { button: 'right' })
+  await sleep(90)
+  await mouse('mouseReleased', r.cx, r.cy, { button: 'right' })
+  await sleep(160)
+}
 async function drag(x0, y0, x1, y1) {
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0, y: y0 })
   await mouse('mousePressed', x0, y0)
@@ -494,9 +503,16 @@ await escape()
     check('hardly any of its blocks were lost to the plugin being busy', mineNow.blocks > 200 && mineNow.busy_blocks + mineNow.failed_blocks <= Math.max(4, mineNow.blocks / 200), `${mineNow.busy_blocks} busy and ${mineNow.failed_blocks} failed of ${mineNow.blocks}`)
   }
 
+  // One click, one meaning (Dzyan, 2026-11-28): a left-click on the instrument opens its window
+  // and shows no menu; the right-click menu, on the instrument or anywhere on the track, has it all.
   await click('#header-rows .tinst', await last('#header-rows .tinst'))
+  me = await until((v) => v?.editor, 30)
+  const noMenu = await js(`!document.querySelector('#layer .menu')`)
+  check('a left-click on the instrument opens its window, with no menu', me?.editor === true && noMenu, `editor ${me?.editor}, menu ${!noMenu}`)
+  await exec(`instrument.hide #${me?.track}`)
+  await rightClick('#header-rows .tinst', await last('#header-rows .tinst'))
   const items = await js(`document.querySelector('#layer .menu')?.textContent ?? ''`)
-  check('the instrument button offers its window, a test note, the keyboard and removal', ['Open its window', 'test note', 'Keyboard and channel', 'Change instrument', 'Remove instrument'].every((t) => items.includes(t)), items.slice(0, 200))
+  check('...and the right-click menu has its window, a test note, the keyboard, change and removal', ["Open Crucible Test Tone's window", 'test note', 'Keyboard and channel', 'Change instrument', 'Remove instrument', 'Rename', 'Effects'].every((t) => items.includes(t)), items.slice(0, 260))
   await menuItem('Keyboard and channel')
   problems = await popupProblems()
   check('the keyboard question is sound and offers all keyboards and all channels', problems.length === 0 && await js(`document.querySelector('#kb-name')?.options[0].textContent === 'All keyboards' && document.querySelector('#kb-ch')?.options.length === 17`), problems.join('; '))
@@ -509,7 +525,7 @@ await escape()
   const back = await until((v) => v?.live, 20)
   check('the keyboard button takes the keyboards off the track and gives them back', me?.live === false && !lit && back?.live === true)
 
-  await click('#header-rows .tinst', await last('#header-rows .tinst'))
+  await rightClick('#header-rows .track .tname', await last('#header-rows .track .tname'))
   await menuItem('Remove instrument')
   me = await until((v) => v?.state === 'none', 20)
   await sleep(300)

@@ -183,6 +183,8 @@ codes! {
         "The message says why: an unknown effect or setting, a value out of range, or an impulse-response file Crucible cannot use. `fx.kinds` lists every effect and setting.";
     ConvertFailed = "E5023", "Audio could not be converted to the project's sample rate",
         "The message says why. Send a report (Settings, Diagnostics, Create report file), and use the file at its own rate meanwhile.";
+    JournalOff = "W5024", "Saved, but crash recovery is off until the next save",
+        "The project itself is saved. Its crash journal (journal.log beside it) could not be written, so changes made from here are lost if Crucible crashes before you save again. The message gives the reason: usually the folder is read-only, or another program holds the file.";
 
     // ---- 9: crashes and bugs
     NativeCrash = "E9001", "The program crashed",

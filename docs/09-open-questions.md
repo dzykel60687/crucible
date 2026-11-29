@@ -27,6 +27,8 @@ strike it here with the date.
 | Q15 | Ctrl+drag drags the view on empty space only, because on a clip it copies (D-043). Make it drag the view everywhere and move copy to another key? | He asked for Ctrl+drag; the middle button already drags from anywhere | Nothing |
 | Q16 | Hold converted audio at the file's own rate and convert while playing (D-039, 2026-11-26)? About four times less memory at 192 kHz | His two songs held 1.1 GB | Nothing |
 | Q17 | ~~Start instrument and VST3 hosting before M0?~~ **Answered 2026-11-27: build it** ("why can't you build the baseline MIDI and VST stuff yet?"). Built as D-044 | | |
+| Q18 | A project as one file (asked 2026-11-28, "like Reaper's .rpp", "hoping we can just do a universal format"). Claude's recommendation: one `Song.crucible` file (plain JSON, readable in any text editor, with the instruments' settings inside it), its own icon, double-click opens it; the audio stays in an `audio` folder beside it, as Reaper keeps media beside the `.rpp`; the journal and waveform cache out of sight. **Not** the audio inside the one file: every save would rewrite gigabytes, and a crash or a dropped network share mid-save could take the whole song. "Universal": no format carries everything between DAWs; DAWproject (open, from Bitwig and PreSonus) is the one to export and import later for moving songs to other DAWs. Yes, or another shape? | The blank icon and the folder of loose files he saw (2026-11-28) | Nothing |
+| Q19 | Recording: the keyboard into a MIDI clip first (smaller), or audio from the interface too (bigger: it must be lined up for the interface's delay)? Asked for 2026-11-28 ("where is record?"); not built | He wants to record and export | Nothing |
 
 ## B. Unverified technical claims
 

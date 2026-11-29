@@ -724,10 +724,27 @@ fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let from = e.work().map(Path::to_path_buf);
     let problems = rack::save_states(e, &target, from.as_deref());
     store::write(&e.project, &target)?;
-    store::clear_journal(&target)?;
-    e.journal = Some(Journal::open(&target)?);
+    // Saved. Nothing after this line may fail the save: 0.0.4 returned an error here when the
+    // journal could not be reset, and the window kept saying the project was unsaved.
+    let before = e.folder.replace(target.clone());
     e.saved = e.project.clone();
-    e.folder = Some(target.clone());
+    // Let go of the old journal before starting the new one, so no handle of ours holds the file.
+    e.journal = None;
+    let mut journal_off = None;
+    match Journal::start(&target) {
+        Ok(j) => e.journal = Some(j),
+        Err(err) => {
+            diag::warn(err.code, &err.message);
+            journal_off = Some(err.message);
+        }
+    }
+    // Save as: the old folder's unsaved changes went into the new copy, so they must not come
+    // back into the old project the next time it opens.
+    if let Some(old) = before.filter(|f| !same_folder(f, &target))
+        && let Err(err) = store::clear_journal(&old)
+    {
+        diag::warn(err.code, &err.message);
+    }
     // The unsaved project's folder is no longer needed. Playback may still be reading from it;
     // then it goes when the project is replaced or the program closes.
     if e.player.is_none() {
@@ -737,7 +754,10 @@ fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     for p in &problems {
         text.push_str(&format!("\nE4007: {p}"));
     }
-    Ok(Reply::new(text, json!({ "name": e.project.name, "folder": target, "problems": problems })))
+    if let Some(m) = &journal_off {
+        text.push_str(&format!("\nW5024: {m}. Crash recovery is off until the next save."));
+    }
+    Ok(Reply::new(text, json!({ "name": e.project.name, "folder": target, "problems": problems, "journal_off": journal_off })))
 }
 
 /// Whether two paths name the same folder. A folder that does not exist yet is never the same.
@@ -1062,6 +1082,42 @@ mod tests {
         // The unsaved "track.add Extra" was journaled and comes back after the reopen.
         assert_eq!(e.project().tracks.len(), 2, "journal replayed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dzyan, 2026-11-28, on a network share: the second save said E5009, every save after it
+    /// too, though each had written the project. The journal is emptied in place now, and a
+    /// journal that cannot be written never fails a save that has landed.
+    #[test]
+    fn saving_again_keeps_journaling_and_a_bad_journal_never_fails_a_save() {
+        let dir = temp("resave");
+        let mut e = Engine::new();
+        run(&mut e, &format!("track.add A; project.save \"{}\"", dir.display())).unwrap();
+        run(&mut e, "track.add B; project.save; track.add C; project.save; track.add D").unwrap();
+        let pending = store::pending_journal(&dir);
+        assert!(pending.len() == 1 && pending[0].contains(" D"), "journal after two saves: {pending:?}");
+        run(&mut e, "project.save").unwrap();
+        assert!(store::pending_journal(&dir).is_empty());
+
+        // Another program holds the journal open, and it cannot be written: the save still counts.
+        drop(e);
+        let mut e = Engine::new();
+        run(&mut e, &format!("project.open \"{}\"", dir.display())).unwrap();
+        e.journal = None;
+        std::fs::remove_file(dir.join(store::JOURNAL_FILE)).unwrap();
+        std::fs::create_dir(dir.join(store::JOURNAL_FILE)).unwrap();
+        let r = run(&mut e, "track.add E; project.save").unwrap();
+        assert!(!e.is_dirty(), "saved");
+        assert!(r.text.contains("W5024"), "{}", r.text);
+        assert!(store::load(&dir).unwrap().tracks.iter().any(|t| t.name == "E"));
+        std::fs::remove_dir(dir.join(store::JOURNAL_FILE)).unwrap();
+
+        // Save as: the old folder's unsaved changes went with the copy and do not come back.
+        let copy = temp("resave-copy");
+        run(&mut e, "project.save").unwrap();
+        run(&mut e, &format!("track.add F; project.save \"{}\"", copy.display())).unwrap();
+        assert!(store::pending_journal(&dir).is_empty(), "old folder's journal emptied");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&copy);
     }
 
     #[test]

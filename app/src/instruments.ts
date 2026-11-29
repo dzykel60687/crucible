@@ -1,7 +1,7 @@
 // Instruments (D-044): choosing a plugin for an instrument track, its menu, which keyboard plays
 // it, and what the engine says about each loaded plugin. Everything here is a command
 // (`plugin.*`, `instrument.*`, `track.live`, `track.input`); the window decides nothing itself.
-import { closeLayer, dialog, menu, pickFolder, type Item } from './dialogs'
+import { closeLayer, dialog, pickFolder, type Item } from './dialogs'
 import { exec, q, type Track } from './engine'
 import { icon } from './icons'
 import { changed, esc, run, state, toast, track } from './store'
@@ -82,7 +82,7 @@ export function instButton(t: Track): { label: string; cls: string; title: strin
   const s = inst.byTrack.get(t.id)
   if (s?.state === 'missing') return { label: `${t.instrument.name} (not installed)`, cls: 'bad', title: s.why ?? '' }
   if (s?.state === 'failed') return { label: `${t.instrument.name} (did not load)`, cls: 'bad', title: s.why ?? '' }
-  return { label: t.instrument.name, cls: s?.editor ? 'open' : '', title: `${t.instrument.name} by ${t.instrument.vendor}. Click for its window and settings.` }
+  return { label: t.instrument.name, cls: s?.editor ? 'open' : '', title: `${t.instrument.name} by ${t.instrument.vendor}. Click: open its window. Right-click: its keyboard, a test note, change or remove it.` }
 }
 
 /** The keyboard button on a track: whether the MIDI keyboards play it, and what is connected. */
@@ -104,21 +104,30 @@ export function toggleLive(t: Track, add: boolean) {
 }
 
 /** The instrument button's menu. Straight to the picker when the track has none. */
-export function instMenu(t: Track, at: { x: number; y: number }) {
-  if (!t.instrument) return openInstrumentPicker(t)
+/** Left-click on a track's instrument (Dzyan, 2026-11-28): open the plugin's window, nothing else.
+ *  Everything else about it is in the track's right-click menu (`instItems`). */
+export function instClick(t: Track) {
+  if (!t.instrument) return void openInstrumentPicker(t)
   const s = inst.byTrack.get(t.id)
-  const loaded = s?.state === 'loaded'
+  if (s?.state === 'loaded') return void run(`instrument.show #${t.id}`)
+  if (s && s.state !== 'none') toast('error', `${t.instrument.name} ${s.state === 'missing' ? 'is not installed on this PC' : 'did not load'}`, `${s.why ?? ''} Right-click the track to change or remove it.`)
+}
+
+/** The instrument's lines in its track's right-click menu. */
+export function instItems(t: Track): Item[] {
+  if (!t.instrument) return [{ label: 'Choose instrument…', action: () => openInstrumentPicker(t) }]
+  const s = inst.byTrack.get(t.id)
+  const loaded = s?.state === 'loaded', name = t.instrument.name
   const items: Item[] = []
-  if (!loaded && s) items.push({ label: s.state === 'missing' ? 'Not installed on this PC' : 'It did not load', small: 'see the Console', action: () => toast('error', t.instrument!.name, s.why ?? ''), danger: true })
+  if (!loaded && s && s.state !== 'none') items.push({ label: s.state === 'missing' ? `${name}: not installed on this PC` : `${name}: did not load`, small: 'why', action: () => toast('error', name, s.why ?? ''), danger: true })
   items.push(
-    { label: s?.editor ? 'Close its window' : 'Open its window', action: () => run(`instrument.${s?.editor ? 'hide' : 'show'} #${t.id}`), disabled: !loaded || !s?.plugin?.has_editor },
+    { label: s?.editor ? `Close ${name}'s window` : `Open ${name}'s window`, action: () => run(`instrument.${s?.editor ? 'hide' : 'show'} #${t.id}`), disabled: !loaded || !s?.plugin?.has_editor },
     { label: 'Play a test note', small: 'middle C', action: () => testNote(t.id), disabled: !loaded },
     { label: 'Keyboard and channel…', small: t.input || t.input_channel ? `${t.input ?? 'all'}${t.input_channel ? `, ch ${t.input_channel}` : ''}` : 'all', action: () => openInput(t) },
-    'sep',
     { label: 'Change instrument…', action: () => openInstrumentPicker(t) },
     { label: 'Remove instrument', danger: true, action: () => run(`instrument.clear #${t.id}`) },
   )
-  menu(at, items)
+  return items
 }
 
 /** Middle C for half a second, as if a key were pressed: hears the plugin without a keyboard. */

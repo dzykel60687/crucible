@@ -454,10 +454,25 @@ impl Journal {
             .map_err(|e| DawError::new(Code::ProjectSaveFailed, format!("opening {}: {e}", path.display())))
     }
 
+    /// An empty journal, after a save. The file is emptied in place, never deleted and made again:
+    /// on a network share a deleted file stays "delete pending" while any handle holds it, and
+    /// making it again is refused with Access is denied (os error 5). 0.0.4 did that, and every
+    /// save after the first on a share failed (Dzyan, 2026-11-28).
+    pub fn start(folder: &Path) -> Result<Journal, DawError> {
+        let path = folder.join(JOURNAL_FILE);
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map(|file| Journal { file })
+            .map_err(|e| DawError::new(Code::JournalOff, format!("starting {}: {e}", path.display())))
+    }
+
     pub fn append(&mut self, command: &str) -> Result<(), DawError> {
         self.file
             .write_all(format!("{command}\n").as_bytes())
-            .map_err(|e| DawError::new(Code::ProjectSaveFailed, format!("writing the journal: {e}")))
+            .map_err(|e| DawError::new(Code::JournalOff, format!("writing the journal: {e}")))
     }
 }
 
@@ -468,13 +483,13 @@ pub fn pending_journal(folder: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Empty the journal after a successful save.
+/// Empty a journal, in place (see [`Journal::start`]). A folder with no journal is left alone.
 pub fn clear_journal(folder: &Path) -> Result<(), DawError> {
     let path = folder.join(JOURNAL_FILE);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
+    match OpenOptions::new().write(true).truncate(true).open(&path) {
+        Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(DawError::new(Code::ProjectSaveFailed, format!("clearing {}: {e}", path.display()))),
+        Err(e) => Err(DawError::new(Code::JournalOff, format!("clearing {}: {e}", path.display()))),
     }
 }
 
