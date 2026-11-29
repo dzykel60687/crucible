@@ -102,6 +102,19 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
         effect: Effect::Edit,
         run: range_fade,
     },
+    Spec {
+        name: "clip.take",
+        args: &[
+            TRACK,
+            req("start", Kind::Number, "where the clip starts, in beats from the song start"),
+            req("length", Kind::Number, "its length in beats"),
+            req("notes", Kind::Text, "the notes as pitch:start:length:velocity in ticks from the clip's start, separated by commas"),
+            opt("name", Kind::Text, "clip name (default: Take and a number)"),
+        ],
+        help: "Put a recorded take on an instrument track as one MIDI clip. Stop writes this after Record (D-047); one undo step.",
+        effect: Effect::Edit,
+        run: clip_take,
+    },
     Spec { name: "clip.rename", args: &[CLIP, req("name", Kind::Text, "new name")], help: "Rename a clip.", effect: Effect::Edit, run: clip_rename },
     Spec {
         name: "clip.gain",
@@ -548,6 +561,35 @@ fn range_fade(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         return Err(refuse(format!("no audio clip's {edge} is inside the marked part: mark from before a clip's {edge} to fade it")));
     }
     Ok(Reply::new(format!("Faded {} {}", if fade_in { "in" } else { "out" }, plural(faded.len(), "clip")), json!({ "faded": faded })))
+}
+
+fn clip_take(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let track = track_id(e, a)?;
+    let (start, length) = (ticks(a.need_number("start")?)?, ticks(a.need_number("length")?)?);
+    let bad = |what: &str| DawError::new(Code::BadArgument, format!("'{what}' is not a note: each is pitch:start:length:velocity in whole numbers"));
+    let mut notes = Vec::new();
+    for part in a.need_text("notes")?.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let n: Vec<i64> = part.split(':').map(|x| x.trim().parse().map_err(|_| bad(part))).collect::<Result<_, _>>()?;
+        let [pitch, at, len, velocity] = n[..] else { return Err(bad(part)) };
+        if !(0..=127).contains(&pitch) || !(1..=127).contains(&velocity) || at < 0 || len <= 0 {
+            return Err(bad(part));
+        }
+        notes.push(Note { pitch: pitch as u8, start: at, length: len, velocity: velocity as u8 });
+    }
+    if notes.len() > MAX_NOTES {
+        return Err(refuse(format!("a take of {} notes is more than a clip holds ({MAX_NOTES})", notes.len())));
+    }
+    let n = e.project.clips.iter().filter(|c| c.track == track).count() + 1;
+    let name = match a.text("name") {
+        Some(n) => clean_name(n)?,
+        None => format!("Take {n}"),
+    };
+    let count = notes.len();
+    let clip = Clip { id: e.project.next_clip_id, track, name, start, length, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes } };
+    e.project.check_clip(&clip).map_err(refuse)?;
+    let id = e.project.add_clip(clip);
+    let c = &e.project.clips[e.project.clips.len() - 1];
+    Ok(Reply::new(format!("Recorded clip #{id} '{}': {} at beat {}", c.name, plural(count, "note"), short(beats(c.start))), clip_json(c)))
 }
 
 fn clip_rename(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {

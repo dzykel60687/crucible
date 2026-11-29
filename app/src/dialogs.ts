@@ -292,7 +292,7 @@ const ACCENTS = ['#21a366', '#5aa2ff', '#2dd4bf', '#a78bfa', '#e6b450', '#f47c96
 const prefs = { accent: '#21a366', reduceMotion: false }
 
 export const SHORTCUTS: [string, string][] = [
-  ['Play / stop', 'Space'], ['Return to start', 'Home'],
+  ['Play / stop', 'Space'], ['Record what the keyboards play', 'R'], ['Return to start', 'Home'],
   ['Undo', 'Ctrl+Z'], ['Redo', 'Ctrl+Shift+Z'], ['Save', 'Ctrl+S'], ['Export', 'Ctrl+Shift+E'], ['Settings', 'Ctrl+,'],
   ['Copy / cut / paste clips', 'Ctrl+C / X / V'], ['Duplicate clips', 'Ctrl+D'], ['Split at playhead', 'Ctrl+E'],
   ['Delete clips (or note)', 'Del'], ['Select all clips', 'Ctrl+A'], ['Nudge clips by grid / bar', '← → / Shift'],

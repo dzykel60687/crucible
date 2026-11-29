@@ -102,7 +102,7 @@ before M0 has passed.
 
 ## M4. Editing and effects
 
-- [ ] Clip editing: split, trim, move, fade, crossfade.
+- [ ] Clip editing: split, trim, move, fade, crossfade. (Split, trim, move, fades and marking part of a track: done, D-027, D-045. Crossfade: not yet.)
 - [ ] Undo and redo across everything. *Built into the command layer from the start (2026-11-20); covers every edit command.*
 - [ ] VST3 effects as inserts on tracks and master.
 - [ ] Built-in essentials reused from `..\music-editor`, if Dzyan wants them. *Reverb, IR Reverb,

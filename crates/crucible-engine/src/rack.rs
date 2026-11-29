@@ -128,6 +128,17 @@ pub(crate) struct Key {
     pub midi: host::Midi,
 }
 
+impl Key {
+    /// One number for a queue of atomics: track (24 bits), keyboard (16), then the message.
+    pub(crate) fn pack(self) -> u64 {
+        (u64::from(self.track & 0xFF_FFFF) << 40) | (u64::from(self.source) << 24) | (u64::from(self.midi.status) << 16) | (u64::from(self.midi.a) << 8) | u64::from(self.midi.b)
+    }
+
+    pub(crate) fn unpack(v: u64) -> Key {
+        Key { track: (v >> 40) as u32, source: (v >> 24) as u16, midi: host::Midi { offset: 0, status: (v >> 16) as u8, a: (v >> 8) as u8, b: v as u8 } }
+    }
+}
+
 /// The queue between the MIDI threads and commands (many writers, one at a time) and the audio
 /// device's thread (the one reader, which never waits).
 pub(crate) struct Keys {
@@ -149,8 +160,7 @@ impl Keys {
         if h - self.tail.load(Relaxed) >= self.buf.len() {
             return false;
         }
-        let packed = (u64::from(k.track & 0xFF_FFFF) << 40) | (u64::from(k.source) << 24) | (u64::from(k.midi.status) << 16) | (u64::from(k.midi.a) << 8) | u64::from(k.midi.b);
-        self.buf[h % self.buf.len()].store(packed, Relaxed);
+        self.buf[h % self.buf.len()].store(k.pack(), Relaxed);
         self.head.store(h + 1, std::sync::atomic::Ordering::Release);
         true
     }
@@ -163,7 +173,7 @@ impl Keys {
         }
         let v = self.buf[t % self.buf.len()].load(Relaxed);
         self.tail.store(t + 1, Relaxed);
-        Some(Key { track: (v >> 40) as u32, source: (v >> 24) as u16, midi: host::Midi { offset: 0, status: (v >> 16) as u8, a: (v >> 8) as u8, b: v as u8 } })
+        Some(Key::unpack(v))
     }
 }
 
@@ -185,6 +195,14 @@ struct Route {
     source: Option<u16>,
     /// 0 is every channel, else 1 to 16.
     channel: u8,
+}
+
+impl Route {
+    /// Whether a message is for this track: sent to it by number, or played on a keyboard and
+    /// channel the track listens to.
+    fn hears(&self, track: u32, k: &Key) -> bool {
+        if k.track != 0 { k.track == track } else { self.live && self.source.is_none_or(|s| s == k.source) && (self.channel == 0 || self.channel == k.midi.channel() + 1) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -246,8 +264,7 @@ impl InstSource {
         }
         (self.drop_clip, self.drop_keys) = (false, false);
         for k in keys {
-            let mine = if k.track != 0 { k.track == self.track } else { self.route.live && self.route.source.is_none_or(|s| s == k.source) && (self.route.channel == 0 || self.route.channel == k.midi.channel() + 1) };
-            if !mine {
+            if !self.route.hears(self.track, k) {
                 continue;
             }
             let bit = 1u128 << (k.midi.a & 127);
@@ -508,12 +525,24 @@ impl Rack {
         self.slots.values().any(|s| matches!(&s.what, What::Loaded(i) if i.counters().touched.load(Relaxed)))
     }
 
+    /// Which keys reach track `t` now.
+    fn route(&self, t: &Track) -> Route {
+        Route { live: self.live.contains(&t.id), source: t.input.as_deref().map(|name| self.midi.index_of(name)), channel: t.input_channel }
+    }
+
+    /// Whether track `t`'s loaded instrument is played by message `k`: what a recording of the
+    /// keyboards puts on that track (D-047).
+    pub(crate) fn hears(&self, t: &Track, k: &Key) -> bool {
+        self.loaded(t.id).is_some() && self.route(t).hears(t.id, k)
+    }
+
     /// The instrument of track `t` for a mixer, if it is loaded. `export` makes one that waits
     /// for the plugin and takes no keys.
     pub(crate) fn source(&self, p: &Project, t: &Track, export: bool) -> Option<Box<InstSource>> {
         let inst = self.loaded(t.id)?;
         let (events, events_id) = events(p, t.id);
-        let route = Route { live: !export && self.live.contains(&t.id), source: t.input.as_deref().map(|name| self.midi.index_of(name)), channel: t.input_channel };
+        let heard = self.route(t);
+        let route = Route { live: !export && heard.live, ..heard };
         Some(Box::new(InstSource { proc: inst.processor(), track: t.id, route, events, events_id, cursor: 0, next: u64::MAX, rolling: false, clip_on: 0, key_on: 0, drop_clip: false, drop_keys: false, midi: Vec::with_capacity(MIDI_ROOM), wait: export }))
     }
 

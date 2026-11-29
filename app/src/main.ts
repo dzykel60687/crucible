@@ -9,8 +9,8 @@ import { inst, instButton, instClick, instItems, keyButton, openInstrumentPicker
 import { cycleLayout, loadLayout } from './layout'
 import { deleteSelectedNote, drawMeters, renderPanel, renderTabs, selectTab, setCommandNames } from './panels'
 import { bpb, changed, clip, created, dbToPos, dragNumber, esc, flush, fmtClock, fmtDb, onChange, owe, pointerHeld, posToDb, redraw, run, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
-import { advance, device, settling, togglePlay as transportToggle, tp } from './transport'
-import { clampScroll, draw, dropTarget, follow, hooks, pasteTarget, rowH, trackColor, zoom } from './timeline'
+import { advance, device, settling, togglePlay as transportToggle, toggleRecord as transportRecord, tp } from './transport'
+import { clampScroll, draw, dropTarget, follow, hooks, pasteTarget, recordingTracks, rowH, trackColor, zoom } from './timeline'
 import { frameDrawn, startTrail } from './trail'
 
 // First, so that anything that goes wrong while the window builds itself is on record.
@@ -29,6 +29,7 @@ top.innerHTML = `
   <div class="group transport">
     <button class="btn" id="t-start" title="Return to start (Home)">${icon.start}</button>
     <button class="btn play" id="t-play" title="Play / stop (Space)">${icon.play}</button>
+    <button class="btn rec" id="t-rec" title="Record what the keyboards play on the instrument tracks (R). Stop, or Record again, ends the take and puts it on the timeline.">${icon.rec}</button>
   </div>
   <span class="sep"></span>
   <div class="field edit" id="f-tempo" title="Tempo: drag, or click to type"><span class="k">Tempo</span><span class="v"></span></div>
@@ -43,7 +44,7 @@ top.innerHTML = `
   <button class="btn icon" id="gear" title="Settings (Ctrl+,)">${icon.gear}</button>`
 
 const el = {
-  projName: $('#proj .name'), proj: $('#proj'), play: $('#t-play'),
+  projName: $('#proj .name'), proj: $('#proj'), play: $('#t-play'), rec: $('#t-rec'),
   tempo: $('#f-tempo .v'), sig: $('#f-sig .v'), pos: $('.position .v'), peak: $('#peak'), clip: $('#clip'),
   devBox: $('#device'), dev: $('#dev-text'), xruns: $('#xruns'),
 }
@@ -60,6 +61,7 @@ function updateTop() {
   el.sig.textContent = `${p.time_signature[0]}/${p.time_signature[1]}`
   if (playIcon !== tp.playing) { playIcon = tp.playing; el.play.innerHTML = tp.playing ? icon.stop : icon.play }
   el.play.classList.toggle('on', tp.playing)
+  el.rec.classList.toggle('on', !!tp.recording)
   // While playing: what the driver really gave. Otherwise: the output that will be used and the
   // rate Windows runs it at.
   const out = chosenOutput()
@@ -129,6 +131,7 @@ if (inTauri) {
 
 $('#t-start').onclick = () => { tp.pos = 0; changed() }
 el.play.onclick = togglePlay
+el.rec.onclick = toggleRecord
 $('.headroom').onclick = () => { tp.peakDb = -Infinity; tp.clipped = false; changed() }
 $('#device').onclick = () => openSettings('Audio')
 $('#gear').onclick = () => openSettings()
@@ -487,6 +490,11 @@ async function togglePlay() {
   changed()
   startLoop()
 }
+async function toggleRecord() {
+  await transportRecord()
+  changed()
+  startLoop()
+}
 function startLoop() {
   if (looping) return
   looping = true
@@ -501,6 +509,7 @@ function frame(now: number) {
   last = now
   advance(dt)
   if (tp.playing) follow()
+  if (tp.recording) recordingTracks.ids = [...inst.byTrack.values()].filter((i) => i.state === 'loaded' && i.live).map((i) => i.track)
   draw(); drawMeters(); updateReadouts()
   const ms = performance.now() - t0
   perf.frames++; perf.totalMs += ms; perf.worstMs = Math.max(perf.worstMs, ms)
@@ -566,6 +575,7 @@ addEventListener('keydown', (e) => {
   }
   switch (e.key) {
     case ' ': handled(); togglePlay(); break
+    case 'r': case 'R': handled(); toggleRecord(); break
     case 'Home': case 'Enter': handled(); tp.pos = 0; changed(); break
     case 'm': case 'M': if (sel) toggleMute(sel); break
     case 's': case 'S': if (sel) toggleSolo(sel); break

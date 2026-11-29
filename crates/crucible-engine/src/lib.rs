@@ -23,6 +23,7 @@ mod devices;
 mod fx;
 mod play;
 mod rack;
+mod record;
 mod scratch;
 pub mod trail;
 
@@ -120,6 +121,8 @@ pub struct Engine {
     revision: u64,
     /// Live playback, while it runs. Not part of the project: never saved, undone or journaled.
     player: Option<play::Player>,
+    /// The keys played since Record was pressed (D-047), until Stop makes clips of them.
+    take: Option<record::Take>,
     /// This machine's audio output choice, read from its settings file on first use.
     output: Option<play::OutputChoice>,
     /// Why playback last stopped by itself, until `transport.status` has reported it.
@@ -176,6 +179,7 @@ impl Engine {
             player: None,
             output: None,
             stop_note: None,
+            take: None,
             devices: None,
             sources: audio::Sources::default(),
             standby: None,

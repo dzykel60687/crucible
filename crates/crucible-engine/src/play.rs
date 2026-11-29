@@ -22,7 +22,10 @@
 //! Stop and Play (`Rig`, kept in `Engine::standby`), so the keyboards always sound. The feeder
 //! and its queue come and go with Play and Stop as before.
 //!
-//! Not here yet: input monitoring.
+//! **Recording** (D-047, `record.rs`): while a take runs, the audio callback also notes each key
+//! with the place in the song at which it sounded.
+//!
+//! Not here yet: recording sound from an input, input monitoring.
 //!
 //! Portability: none of this is OS code. Devices come from `crucible-audio-io` (seam 1).
 
@@ -62,7 +65,19 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
         effect: Effect::System,
         run: transport_play,
     },
-    Spec { name: "transport.stop", args: &[], help: "Stop playback and release the audio device.", effect: Effect::System, run: transport_stop },
+    Spec {
+        name: "transport.record",
+        args: &[
+            opt("from", Kind::Number, "beat to start at (default: where it is, or the start)"),
+            opt("driver", Kind::Choice(DRIVERS), "this time only: asio, exclusive, shared or auto"),
+            opt("device", Kind::Text, "this time only: part of the output's name"),
+            opt("buffer", Kind::Int, "this time only: driver buffer in frames"),
+        ],
+        help: "Play, and record what the MIDI keyboards play on the instrument tracks. Stop puts it on the timeline as a clip.",
+        effect: Effect::System,
+        run: transport_record,
+    },
+    Spec { name: "transport.stop", args: &[], help: "Stop playback and release the audio device. A take being recorded becomes a clip.", effect: Effect::System, run: transport_stop },
     Spec { name: "transport.seek", args: &[req("beat", Kind::Number, "beat to jump to")], help: "Move the play position.", effect: Effect::System, run: transport_seek },
     Spec { name: "transport.status", args: &[], help: "Play position, levels, dropouts and the device in use.", effect: Effect::Read, run: transport_status },
     Spec {
@@ -355,6 +370,8 @@ pub(crate) struct Stage {
     old_tapes: Slot<Tape>,
     old_mixers: Slot<Mixer>,
     keys: Arc<rack::Keys>,
+    /// Where the keys are also noted while a take is recorded (D-047).
+    pub(crate) tap: crate::record::Tap,
     /// An export has the instruments: the callback leaves them alone.
     paused: AtomicBool,
     /// Callbacks so far.
@@ -366,7 +383,7 @@ pub(crate) struct Stage {
 
 impl Stage {
     fn new(keys: Arc<rack::Keys>) -> Arc<Stage> {
-        Arc::new(Stage { tape: Slot::new(), live: Slot::new(), old_tapes: Slot::new(), old_mixers: Slot::new(), keys, paused: AtomicBool::new(false), calls: AtomicU64::new(0), peak: [AtomicU32::new(0), AtomicU32::new(0)] })
+        Arc::new(Stage { tape: Slot::new(), live: Slot::new(), old_tapes: Slot::new(), old_mixers: Slot::new(), keys, tap: crate::record::Tap::new(), paused: AtomicBool::new(false), calls: AtomicU64::new(0), peak: [AtomicU32::new(0), AtomicU32::new(0)] })
     }
 
     /// See `Rig::restage`. Returns what the new mixer holds, its meters, and whether it has any
@@ -422,6 +439,13 @@ impl Stage {
                     keys.push(k);
                 }
                 let (frames, rolling) = (buf.len() / 2, got / 2);
+                // A take notes each key with where in the song it sounds: the start of this
+                // buffer, which is where the instruments below play it.
+                if rolling > 0 && st.tap.is_on() {
+                    for k in keys.iter() {
+                        st.tap.push(from, k);
+                    }
+                }
                 let mut at = 0;
                 while at < frames {
                     // While the queue has sound the song is running: the clips' notes play at
@@ -1008,6 +1032,10 @@ pub(crate) struct LiveLevels {
 
 /// The program is closing or the project is going: let the device go.
 pub(crate) fn release(e: &mut Engine, why: &str) {
+    // A take that was never stopped goes with the project it was played into.
+    if let Some(t) = e.take.take() {
+        diag::warn(Code::NothingToRecord, format!("a take of {} keys was not kept: the device was released before Stop ({why})", t.presses()));
+    }
     if let Some(pl) = e.player.take() {
         e.standby = Some(pl.finish(why));
     }
@@ -1146,14 +1174,47 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     Ok(Reply::new(format!("{text}\nPlayed {played:.1} s: {summary}"), data))
 }
 
+/// `transport.record`: play, and note what the keyboards play (D-047).
+fn transport_record(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    if e.take.is_some() {
+        return Ok(Reply::new("Already recording", json!({ "playing": true, "recording": true })));
+    }
+    if !e.rack.any_loaded() {
+        // Said before the device is opened for nothing.
+        return Err(DawError::new(Code::NothingToRecord, "no instrument is loaded. Add an instrument track and choose its instrument; then Record takes what the keyboards play on it."));
+    }
+    let started = if e.player.is_none() { Some(transport_play(e, a)?) } else { None };
+    let Some(pl) = &e.player else { return Err(DawError::new(Code::StreamStartFailed, "playback did not start, so nothing is recorded")) };
+    let (stage, from) = (pl.rig.stage.clone(), pl.session.position());
+    crate::record::begin(e, &stage.tap, from)?;
+    let mut text = format!("Recording the keyboards from beat {:.2}", from as f64 / frames_per_beat(&e.project));
+    if let Some(r) = started {
+        text.push_str(&format!("\n{}", r.text));
+    }
+    Ok(Reply::new(text, json!({ "playing": true, "recording": true, "from_beat": from as f64 / frames_per_beat(&e.project) })).logged())
+}
+
 fn transport_stop(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
-    let Some(pl) = e.player.take() else { return Ok(Reply::new("Not playing", json!({ "playing": false }))) };
+    let Some(pl) = e.player.take() else {
+        // A take outlives a device that failed under it: Stop still keeps what was played.
+        let at = e.take.as_ref().map_or(0, |t| t.last());
+        return Ok(match crate::record::finish(e, at, 0) {
+            Some((text, data)) => Reply::new(text, json!({ "playing": false, "recorded": data })).logged(),
+            None => Reply::new("Not playing", json!({ "playing": false })),
+        });
+    };
     let fpb = frames_per_beat(&e.project);
     let (frame, summary) = (pl.session.position(), pl.summary());
-    let data = json!({ "playing": false, "frame": frame, "beat": frame as f64 / fpb, "dropouts": pl.dropouts() });
+    let mut data = json!({ "playing": false, "frame": frame, "beat": frame as f64 / fpb, "dropouts": pl.dropouts() });
+    let lost = crate::record::close(e, &pl.rig.stage.tap);
     let rig = pl.finish("transport.stop");
     park(e, rig, "transport.stop")?;
-    Ok(Reply::new(format!("Stopped at beat {:.2}: {summary}", frame as f64 / fpb), data).logged())
+    let mut text = format!("Stopped at beat {:.2}: {summary}", frame as f64 / fpb);
+    if let Some((said, recorded)) = crate::record::finish(e, frame, lost) {
+        text = format!("{said}\n{text}");
+        data["recorded"] = recorded;
+    }
+    Ok(Reply::new(text, data).logged())
 }
 
 fn transport_seek(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -1169,7 +1230,9 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let fpb = frames_per_beat(&e.project);
     // The end of the song: stop there (D-043). Before 2026-11-26 playback ran on in silence
     // until Stop. A project with nothing in it has no end and plays until stopped.
-    if e.player.as_ref().is_some_and(|pl| pl.session.end > 0 && pl.session.position() >= pl.session.end)
+    // A take runs past the end: a recording into empty space has no end to stop at.
+    if e.take.is_none()
+        && e.player.as_ref().is_some_and(|pl| pl.session.end > 0 && pl.session.position() >= pl.session.end)
         && let Some(pl) = e.player.take()
     {
         let (end_beat, summary) = (pl.session.end as f64 / fpb, pl.summary());
@@ -1182,6 +1245,11 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         let why = e.stop_note.take();
         return Ok(Reply::new(why.as_ref().map_or("Stopped".to_string(), |w| format!("Stopped: {w}")), json!({ "playing": false, "stopped_because": why })));
     };
+    // Keys noted by the audio thread since the last visit join the take.
+    let stage = pl.rig.stage.clone();
+    crate::record::poll(e, &stage.tap);
+    let recording = e.take.as_ref().map(|t| json!({ "from_beat": t.from as f64 / fpb, "notes": t.presses() }));
+    let Some(pl) = &e.player else { return Ok(Reply::text("Stopped")) };
     let sh = &pl.session.sh;
     let frame = pl.session.position();
     let (beat, seconds) = (frame as f64 / fpb, frame as f64 / f64::from(pl.session.rate));
@@ -1204,6 +1272,7 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
             "ahead_ms": sh.ahead.load(Relaxed) as f64 / 2.0 * 1000.0 / f64::from(pl.session.rate),
             "dropouts": pl.dropouts(), "late_wakeups": pl.rig.out.stats().late_wakeups, "load_percent": load, "worst_step_percent": worst,
             "peak": [db(peak[0]), db(peak[1])], "tracks": tracks,
+            "recording": recording,
             "error": error.map(|x| x.to_string()),
         }),
     ))
@@ -1236,6 +1305,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crucible_project::Content;
 
     fn run(e: &mut Engine, line: &str) -> Reply {
         let mut last = None;
@@ -1568,6 +1638,66 @@ mod tests {
         d.hear(64);
         assert_eq!(rms(&d.hear(2_000)), 0.0, "a clip's note rang on after Stop");
         drop(s);
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// D-047 (Dzyan, 2026-11-28: "add recording functionality"): what the keyboards play while
+    /// the song runs becomes one MIDI clip, in one undo step, and plays back as it sounded.
+    #[test]
+    fn a_take_becomes_a_clip_that_plays_as_it_sounded() {
+        let mut none = Engine::new();
+        assert_eq!(none.execute(&["transport.record".into()]).unwrap_err().code, Code::NothingToRecord, "nothing to record into without an instrument");
+
+        let mut e = band();
+        let dir = std::env::temp_dir().join(format!("crucible-play-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Session::start(e.project(), e.folder(), 0, &e.sources).unwrap();
+        let mut d = Desk::new(&e);
+        drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
+        // A key before Record is not in the take.
+        run(&mut e, "instrument.note Keys 72 --velocity 50");
+        pull(&s, &mut d.cb, 1_200);
+        run(&mut e, "instrument.note Keys 72 --off");
+        pull(&s, &mut d.cb, 1_200);
+        crate::record::begin(&mut e, &d.stage.tap, s.position()).unwrap();
+        pull(&s, &mut d.cb, 2_400); // song frame 4,800 now: beat 0.2 at 120 BPM
+        run(&mut e, "instrument.note Keys 60 --velocity 100");
+        let heard = pull(&s, &mut d.cb, 24_000); // held for half a second
+        run(&mut e, "instrument.note Keys 60 --off");
+        pull(&s, &mut d.cb, 2_400);
+        run(&mut e, "instrument.note Keys 64 --velocity 80");
+        pull(&s, &mut d.cb, 12_000); // still down when the take stops
+        crate::record::poll(&mut e, &d.stage.tap);
+        assert_eq!(e.take.as_ref().unwrap().presses(), 2);
+        let at = s.position();
+        let lost = crate::record::close(&mut e, &d.stage.tap);
+        let (text, data) = crate::record::finish(&mut e, at, lost).unwrap();
+        assert!(text.contains("2 notes on Keys"), "{text}");
+        assert_eq!(data["clips"].as_array().unwrap().len(), 1);
+
+        // One tick is 25 frames at 120 BPM and 48 kHz. The take began at frame 2,400.
+        let c = e.project().clips[0].clone();
+        assert_eq!((c.start, c.length), (96, 1_632), "from where Record was pressed to where it stopped");
+        let Content::Midi { notes } = &c.content else { panic!("a MIDI clip") };
+        let got: Vec<(u8, i64, i64, u8)> = notes.iter().map(|n| (n.pitch, n.start, n.length, n.velocity)).collect();
+        assert_eq!(got, [(60, 96, 960, 100), (64, 1_152, 480, 80)], "each key where it sounded, the held one ended at Stop");
+        run(&mut e, "undo");
+        assert!(e.project().clips.is_empty(), "a take is one undo step");
+        run(&mut e, "redo");
+        assert_eq!(e.history.iter().filter(|l| l.starts_with("clip.take ")).count(), 1, "and one line in the crash journal: {:?}", e.history);
+
+        // Played back, the first note is the sound that was heard while recording, sample for sample.
+        run(&mut e, "instrument.note Keys 64 --off"); // the key still held is let go first
+        drop(d.stage.tape.put(Box::new(Tape { sh: None, next: None })));
+        d.hear(64);
+        drop(s);
+        let want = export(&mut e, &dir, "take.wav");
+        if let Some(i) = (0..heard.len()).find(|&i| want[2 * 4_800 + i] != heard[i]) {
+            panic!("the clip does not play as the take sounded: first at sample {i} of {} ({} played, {} heard); export is {} samples", heard.len(), want[2 * 4_800 + i], heard[i], want.len());
+        }
+        assert_eq!(want[2 * 4_799], 0.0);
         e.close();
         let _ = std::fs::remove_dir_all(dir);
     }

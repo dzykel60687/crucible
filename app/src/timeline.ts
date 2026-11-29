@@ -36,6 +36,9 @@ const MIN_PPB = 3, MAX_PPB = 400
 const SB = 10 // height of the scroll bar along the bottom
 const PILL = { x: 14, w: 124, h: 26 } // the "Add audio" button on an audio track with nothing on it
 
+/** The tracks a take is being recorded on, for the red band (set by the instruments' view). */
+export const recordingTracks = { ids: [] as number[] }
+
 export const hooks = {
   openClip: (_c: Clip) => {},
   clipMenu: (_c: Clip, _at: { x: number; y: number }) => {},
@@ -215,6 +218,21 @@ export function draw() {
     ctx.fillText('+  Add audio…', PILL.x + PILL.w / 2, y + PILL.h / 2 + 0.5)
     ctx.textAlign = 'left'
   })
+
+  // A take being recorded (D-047): a red band from where it began to the playhead.
+  if (tp.recording) {
+    const rx0 = x(tp.recording.from), rx1 = x(Math.max(tp.pos, tp.recording.from))
+    tracks.forEach((t, i) => {
+      if (!recordingTracks.ids.includes(t.id)) return
+      const y = rowTop(i) + 4
+      if (y > H || y + C.rowH < RULER_H) return
+      rr(rx0 + 0.5, y + 0.5, Math.max(2, rx1 - rx0), C.rowH - 9, 6)
+      ctx.fillStyle = C.rec + '38'; ctx.fill()
+      ctx.strokeStyle = C.rec; ctx.lineWidth = 1; ctx.stroke()
+      ctx.fillStyle = C.text; ctx.font = `600 10.5px ${C.font}`; ctx.textBaseline = 'middle'
+      if (rx1 - rx0 > 90) ctx.fillText(`Recording · ${tp.recording!.notes} notes`, Math.max(rx0, 0) + 6, y + 9)
+    })
+  }
 
   // The marked part (D-045): a lit band on each of its tracks, with edges.
   const mark = ui.range

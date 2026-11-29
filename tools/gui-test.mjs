@@ -595,6 +595,30 @@ await escape()
     check('...and the instrument plays live again afterwards', pk && pk[0] !== null && pk[0] < -40, JSON.stringify({ me: after.instruments.at(-1), out: after.output, silent: after.silent }).slice(0, 400))
     const mineNow = after.instruments.at(-1)
     check('hardly any of its blocks were lost to the plugin being busy', mineNow.blocks > 200 && mineNow.busy_blocks + mineNow.failed_blocks <= Math.max(4, mineNow.blocks / 200), `${mineNow.busy_blocks} busy and ${mineNow.failed_blocks} failed of ${mineNow.blocks}`)
+
+    // Record (D-047, asked for 2026-11-28): the Record button plays and takes what the keys
+    // play; Stop puts it on the timeline as one clip, which one Ctrl+Z takes away again.
+    const clipsBefore = (await project()).clips.length
+    await click('#t-rec')
+    await sleep(1000)
+    let ts = await status()
+    check('Record starts playback and a take', ts.playing === true && !!ts.recording && await js(`document.getElementById('t-rec').classList.contains('on')`), JSON.stringify({ playing: ts.playing, recording: ts.recording ?? null }))
+    await exec(`instrument.note #${me.track} 62 --velocity 90`)
+    await sleep(500)
+    await exec(`instrument.note #${me.track} 62 --off`)
+    await sleep(400)
+    ts = await status()
+    check('...which counts the keys as they are played', ts.recording?.notes === 1, JSON.stringify(ts.recording ?? null))
+    await click('#t-rec')
+    await sleep(1000)
+    const taken = (await project()).clips
+    const take = taken.at(-1)
+    const note = take?.content?.notes?.[0]
+    check('Record again (or Stop) puts what was played on the timeline as one clip', taken.length === clipsBefore + 1 && take.content.kind === 'midi' && take.content.notes.length === 1 && note.pitch === 62 && note.velocity === 90 && note.length > 300 && note.length < 1600, JSON.stringify(take?.content?.notes ?? null))
+    check('...and playback has stopped, with the Record button off', (await status()).playing === false && !(await js(`document.getElementById('t-rec').classList.contains('on')`)))
+    await key('z', 'KeyZ', 90, 2)
+    await sleep(400)
+    check('...one Ctrl+Z takes the whole take away', (await project()).clips.length === clipsBefore)
   }
 
   // One click, one meaning (Dzyan, 2026-11-28): a left-click on the instrument opens its window

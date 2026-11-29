@@ -1055,6 +1055,44 @@ Not done: a second window when a project file is double-clicked while Crucible i
 starts a second Crucible, which cannot have the same sound device); clearing out working folders
 of projects that no longer exist; DAWproject export (Q18) for moving songs to other DAWs.
 
+## D-047. Recording what the keyboards play. *Asked for by Dzyan 2026-11-28 ("add recording functionality", going to bed); the scope and design are Claude's, Proposed.*
+
+He asked for recording twice that day (first: "where is record?", with Keyscape and the Axiom).
+Asked whether to start with the keyboard or with sound from the interface too, he did not
+choose. Built: the keyboard. Not built: sound from an input. Reasons below.
+
+- **Record** (the red button beside Play, or R) plays from the playhead and takes every key
+  that reaches the instruments. Stop, or Record again, ends the take.
+- **The take becomes one MIDI clip** on each instrument track that heard notes, from where
+  Record was pressed to where it stopped. It goes in through `clip.take`, a command like any
+  other: one undo step, one line in the crash journal. Recording past the song's end is how a
+  new part is added; playback does not stop at the end while a take runs.
+- **What is recorded is what was heard.** A key sounds at the start of the driver buffer it
+  arrives in, and its note is put at that place in the song, to the nearest tick (about half a
+  millisecond at 120 BPM). The test plays a take back and compares it with what sounded while
+  recording: identical, sample for sample. With a large buffer (shared mode, 10 to 20 ms) keys
+  are that coarse both live and in the take; with ASIO at a small buffer they are fine.
+- **The sustain pedal is recorded into the notes' lengths:** a key let go while the pedal is
+  down lasts until the pedal comes up. Clips hold notes only, so pitch bend, the mod wheel and
+  aftertouch are not recorded; the take says how many such messages it left out. A piano's
+  pedal resonance, if the plugin models it, is not reproduced by longer notes.
+- **Real-time rule:** the audio callback writes each key and its place into a fixed queue
+  (`record.rs`, `Tap`): no allocation, no lock, no waiting. The engine empties it 20 times a
+  second and at Stop.
+
+**Not built: recording sound from an input (guitar, microphone).** It needs an input path in
+the device seam (`crucible-audio-io` has outputs only): shared, exclusive and ASIO capture,
+each device's sample format kept whole, a disk-writing thread, and the recorded sound lined up
+with what was heard (output delay plus input delay, measured with a loopback cable, not
+guessed). None of that can be run on the dev laptop against a real interface, ASIO least of
+all, and he had said the same day that preserving quality during recording matters most. A
+first version written blind would have put untested timing into his recordings and touched
+the device code his live playing depends on. It is the next piece of work, with his interface
+in the loop: first a small capture test he runs on the UMC202HD, then the feature (Q19).
+
+Also not built: a metronome and a count-in; recording over a loop; punching in over part of
+an existing clip; an input level meter (comes with sound recording).
+
 ---
 
 ## Facts that decisions rest on, with dates

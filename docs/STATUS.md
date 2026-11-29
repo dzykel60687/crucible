@@ -2,17 +2,25 @@
 
 Update this file at the end of every session. Keep it short. Newest log entry on top.
 
-## Where things stand (as of 2026-11-28)
+## Where things stand (as of 2026-11-29)
 
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **0.0.6 (2026-11-29, overnight at his word):** a project is one `<Name>.crucible` file with
+  its audio beside it (D-046: plugin settings inside the file; journal, peaks and loose settings
+  in the per-user folder `projects/<key>/`; old folders open and are tidied on their first save,
+  nothing deleted; `.crucible` registered by the installer; the window opens the file it is
+  started with). **Record** takes what the keyboards play into a MIDI clip (D-047: the red
+  button or R, `transport.record`, `clip.take`, one undo step, sustain pedal in the note
+  lengths, what is recorded is what was heard). **Recording sound from an input is not built**
+  (D-047 says why; Q19 has the next step). Plus everything listed under "After 0.0.5" below.
 - **Released: 0.0.5** on GitHub (`v0.0.5`, pre-release, 2026-11-28, commit `6a6ee45`, anonymous download hash matched), from that test. Saving on a network
   share works again (0.0.4 failed every save after the first there: the journal was deleted while
   held open); a left-click on a track's instrument opens its window, the right-click menu has the
   rest; the log records memory before and after a plugin is destroyed. Findings:
   `docs/test-reports/2026-11-28-home-desktop-findings.md`.
-- **After 0.0.5, uncommitted (2026-11-28):** Peak over the ceiling reads with a plus ("+1.6";
+- **After 0.0.5, in 0.0.6 (2026-11-28):** Peak over the ceiling reads with a plus ("+1.6";
   it showed "1.6", which he read as safe) and its tooltip says what the number means; the ruler
   reads minutes and seconds (Q14 answered: "179" was a bar number), grid lines still on beats.
   GUI test checks both; its two instrument-sound checks wait up to 4 s for the device (each failed once, timing).
@@ -124,27 +132,15 @@ Update this file at the end of every session. Keep it short. Newest log entry on
   commands below.
 - **Dzyan's next step:** run `docs/test-reports/2026-11-20-M0-stepB-checklist.md` on the Lynx machine.
 
-## In progress overnight, 2026-11-28 to 29 (delete when done)
-
-His words, going to bed: "project as one crucible file. and add recording functionality. then
-commit and push." Read as the yes to release 0.0.6 too (the open question was "Commit, push and
-release 0.0.6", and "push" meant that on 2026-11-27 and 28). Order: (1) D-046 one-file project:
-`<Name>.crucible` (JSON, format 8, plugin settings inside as base64) with `audio/` beside it;
-journal, peaks and plugin-state files in `<data dir>/projects/<hash of the file's path>/`; old
-`project.json` folders still open and are moved into a backup subfolder on the next save;
-`.crucible` registered by the installer; the window opens the file it is started with.
-(2) Recording: keyboard into a MIDI clip first (verifiable here), then audio from the interface
-if it can be verified by machine. (3) Commit, build from the commit, GUI test, tag `v0.0.6`,
-push, pre-release, hash check.
-
 ## Blockers that need Dzyan
 
 | # | Blocker | His action |
 |---|---|---|
-| 0 | **Release 0.0.6** (marking parts, fades, MP3, export rate, instrument ring-out, Peak "+", ruler in minutes) | Yes or no; then `docs/test-reports/2026-11-28-marking-fades-mp3.md` |
+| 0 | **Test 0.0.6** | Copy one old project folder first (0.0.5 cannot open what 0.0.6 saves). Then `docs/test-reports/2026-11-29-one-file-projects-and-recording.md`, then `2026-11-28-marking-fades-mp3.md` |
+| 0a | **Sound recording (guitar, microphone)** | Not built (D-047). Say go, and the first step is a capture test for him to run on the UMC202HD with a cable from output 1 to input 1 |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
 | 2 | **Home desktop: 2026-11-26 changes, ASIO on the UMC202HD, then instruments with Keyscape, free instruments and the Axiom** | Close Reaper. `docs/test-reports/2026-11-26-second-session-changes.md`, `2026-11-25-home-desktop-umc202hd.md`, then `2026-11-27-instruments-and-keyboard.md`; then Settings, Diagnostics, Create report file, and send it |
-| 2a | **Choices** (Q15, Q16, Q18, Q19, Q21, Q22; Q23 holds quality notes and the 2 s instrument-tail gap) | Ctrl+drag everywhere or empty space only; convert audio while playing (4x less memory); a project as one `.crucible` file with audio beside it; recording: MIDI first or audio too; a 5 ms fade on every cut (Q21); more fade shapes (Q22) |
+| 2a | **Choices** (Q15, Q16, Q21, Q22, Q24; the drag design and the recording design of D-045 and D-047 are Proposed) | Ctrl+drag everywhere or empty space only; convert audio while playing (4x less memory); a 5 ms fade on every cut (Q21); more fade shapes (Q22); a 64-bit mix (Q24) |
 | 2b | **One check from 2026-11-28** | Keyscape alone in Reaper: how much memory, and how much stays after removing it? (`C:\localhost` removed by him; the network check done) |
 | 3 | **The export that "plays no sound"** | Does `Crucible.wav` play in Reaper, or with Reaper closed? Its peak was +1.15 dBFS, so the file is not silent |
 | 4 | **Listen: playback and effects** | `docs/test-reports/2026-11-23-devlaptop-live-playback-and-asio.md` steps 1 to 5 |
@@ -164,8 +160,11 @@ machine (Q6); GUI feel of mouse editing, the five layouts and the piano roll.
    Record results in `07-hardware-and-testing.md` (the plugin table) and the outcome of claims
    T3/T4 in `09-open-questions.md`. If he hears the lock's gaps, start the processor/editor split
    (D-044).
-1a. Instruments, next in M3: record what the keyboard plays into a MIDI clip; plugin delay
-   compensation; then VST3 effects as inserts (M4).
+1a. **Recording sound from an input** (Q19, D-047): the input path in `crucible-audio-io`
+   (shared, exclusive, ASIO; each format kept whole), a capture test command for his UMC202HD
+   with a loopback cable, then arm, input meter, disk writer and placement by measured delay.
+   Then: a metronome and count-in; pitch bend and wheel in clips; plugin delay compensation;
+   VST3 effects as inserts (M4).
 2. Playback follow-ups that need no hardware: loop playback; send effect-slider drags as they move
    (today one command on release) with undo grouping; hold the device open between stop and play.
    From 2026-11-26, each waiting on his answer or a later milestone: hold converted audio at the
@@ -263,7 +262,10 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 
 ## Standing approvals
 
-None standing for commits or pushes. One-off, 2026-11-28: commit, push and release `v0.0.5`
+None standing for commits or pushes. One-off, 2026-11-28 (night): "project as one crucible file. and add
+recording functionality. then commit and push. going to bed now", answering a list whose first
+line was "Commit, push and release 0.0.6: yes or no?"; read as the yes to release `v0.0.6`, as
+"push" was on 2026-11-27 and 28. One-off, 2026-11-28: commit, push and release `v0.0.5`
 ("Go ahead and push", answering "Commit, push and release 0.0.5 (share save fix, clicks): yes or
 no?"). One-off, 2026-11-27: commit, push and release `v0.0.4`
 ("Go ahead and push", answering "Commit, push and release 0.0.4: yes or no?"). One-off, 2026-11-26: commit and push the logo and the green
@@ -296,6 +298,35 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-11-29, overnight: one-file projects and recording (Claude Fable 5.2)
+
+His words going to bed: "project as one crucible file. and add recording functionality. then
+commit and push." Earlier that evening: "fix instrument tail", default 48 kHz, never force a
+rate, never assume one sound card.
+
+- **D-046, one-file projects.** `crucible-project`: `load` returns the project, its file and the
+  plugin settings found in it; `write` puts them in as base64 (hand-written, no dependency);
+  `side_dir` is the working folder in the per-user folder, keyed by an FNV hash of the file's
+  path; `retire_old_layout` moves an old folder's files aside. Engine: `file` and `side()`
+  beside `folder`; `project.open` takes a file or a folder, `project.save` a folder or a
+  `.crucible` path. `CRUCIBLE_DATA_DIR` moves the per-user folder (tests: `target/crucible-data`
+  through `.cargo/config.toml`; the GUI test: its own temp folder). Window: Open shows project
+  files; `ui.startup_file` hands over the file the program was started with. Installer:
+  `fileAssociations` in `tauri.conf.json`, the ProgId given the product's icon in `main.wxs`.
+- **D-047, recording the keyboards.** `record.rs`: `Tap` (the audio thread's queue), `Take`,
+  `notes` (keys and pedal into notes), `finish` (one `clip.take` per track that heard notes,
+  run as a nested command so the take is undoable and journaled). `play.rs`:
+  `transport.record`; Stop finishes the take; `transport.status` empties the tap and does not
+  stop at the song's end while a take runs. `rack.rs`: `Route::hears` shared by live playing
+  and recording. Window: the red Record button, R, a red band that grows on the tracks the
+  keyboards play.
+- **Decided in his absence, flagged to him:** sound from an input is not in 0.0.6 (D-047:
+  no input path yet, nothing of it testable here, ASIO least of all, and timing must be measured
+  on his interface, not guessed). "commit and push" was read as release too.
+- Verified by machine: 100 unit tests, clippy, the window test on the build from the commit
+  (counts in the release notes). The installer was read, not installed. Not verified: Explorer's
+  double-click and icon, Keyscape, the Axiom's pedal, the share, anything by ear.
 
 ### 2026-11-28, his first test with Keyscape and the Axiom (Claude Opus 5.5)
 

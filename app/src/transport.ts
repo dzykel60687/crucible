@@ -16,12 +16,15 @@ export const tp = {
   peakDb: -Infinity,
   clipped: false,
   dropouts: 0,
+  /** A take is being recorded (D-047): where it began, in beats, and the keys pressed so far. */
+  recording: null as { from: number; notes: number } | null,
 }
 
 type Status = {
   playing: boolean; beat: number; dropouts: number; error: string | null; stopped_because?: string | null; ended?: boolean
   peak: [number | null, number | null]
   tracks: { id: number; peak: [number | null, number | null] }[]
+  recording?: { from_beat: number; notes: number } | null
   device: { buffer_frames: number; buffer_ms: number; device: string; sample_rate: number; format: string }; driver: string; notes: string[]
 }
 
@@ -47,21 +50,44 @@ export function showLevel(id: number, l: number, r: number) {
 }
 const beatArg = (b: number) => +Math.max(0, b).toFixed(6)
 
-export async function togglePlay() {
-  if (tp.playing) {
-    tp.playing = false
-    device = null
-    changed()
-    await run('transport.stop', { quiet: true })
-    return
+/** Stop. A take being recorded becomes a clip, and the person is told what was kept. */
+async function stop() {
+  const was = tp.recording
+  tp.playing = false
+  tp.recording = null
+  device = null
+  changed()
+  const r = await run('transport.stop', { quiet: !was })
+  const kept = r.at(-1)?.data?.recorded
+  if (was && r.at(-1)?.ok) toast('info', kept?.clips?.length ? 'Recorded' : 'Nothing recorded', (r.at(-1)?.text ?? '').split('\n').filter((l) => !l.startsWith('Stopped at')).join(' '))
+}
+
+/** Record (D-047): play if stopped, and take what the keyboards play. Pressed again, or Stop:
+ *  the take becomes a clip. */
+export async function toggleRecord() {
+  if (tp.recording) return stop()
+  if (!tp.playing) await start(true)
+  else {
+    const r = await run('transport.record')
+    if (r.at(-1)?.ok) { tp.recording = { from: r.at(-1)!.data?.from_beat ?? tp.pos, notes: 0 }; changed() }
   }
-  // At the end of the song (where playback last stopped by itself), Play starts over.
+}
+
+export async function togglePlay() {
+  if (tp.playing) return stop()
+  await start(false)
+}
+
+async function start(record: boolean) {
+  // At the end of the song (where playback last stopped by itself), Play starts over. Record
+  // starts where the playhead is: past the end is where a new part goes.
   const end = songEnd()
-  const from = end > 0 && tp.pos >= end - 1e-6 ? 0 : tp.pos
-  const r = await run(`transport.play --from ${beatArg(from)}`)
+  const from = !record && end > 0 && tp.pos >= end - 1e-6 ? 0 : tp.pos
+  const r = await run(`transport.${record ? 'record' : 'play'} --from ${beatArg(from)}`)
   const reply = r.at(-1)
   if (!reply?.ok) return
   tp.playing = true
+  tp.recording = record ? { from, notes: 0 } : null
   tp.peakDb = -Infinity
   tp.clipped = false
   tp.dropouts = 0
@@ -87,6 +113,7 @@ async function poll() {
         // The engine stopped by itself: the song ended (D-043, no message for that), another
         // project was opened, or the device went away.
         tp.playing = false
+        tp.recording = null
         device = null
         if (d?.ended && typeof d.beat === 'number') tp.pos = expected = d.beat
         else if (d?.stopped_because) toast('info', 'Playback stopped', d.stopped_because)
@@ -106,6 +133,8 @@ async function poll() {
       // Numbers only. The top bar reads them every frame; nothing here rebuilds the page. A
       // rebuild on every dropout made the faders jump and swallowed clicks (found 2026-11-25).
       tp.dropouts = d.dropouts
+      const rec = d.recording ? { from: d.recording.from_beat, notes: d.recording.notes } : null
+      if ((rec === null) !== (tp.recording === null)) { tp.recording = rec; changed() } else if (rec && tp.recording) tp.recording.notes = rec.notes
       if (!device) {
         device = { ...d.device, driver: d.driver }
         changed()
