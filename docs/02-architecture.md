@@ -199,17 +199,25 @@ Known facts about the reference plugins:
 
 ## Project store
 
-A project is a folder that can be copied as one unit.
+A project is one file with its audio beside it (D-046, 2026-11-28). Copy the folder and the
+whole project has moved.
 
 ```
 MySong/
-  project.json          human-readable, has a schema version number
-  audio/                recorded and imported audio. WAV. Referenced by relative path.
-  plugin-state/         one binary file per plugin instance
-  cache/peaks/          regenerable waveform outlines, one per audio file. Safe to delete.
-  autosave/             rolling copies of project.json
-  journal.log           commands since last save, for crash recovery
+  MySong.crucible       the project: human-readable JSON with a format number, and each plugin's
+                        settings inside it (base64). The file's name is the project's name.
+  audio/                recorded and imported audio, kept as it came. Referenced by file name.
 ```
+
+Working files are out of sight in the per-user folder, `projects/<key of the file's path>/`:
+`journal.log` (commands since the last save, for crash recovery), `peaks/` (waveform outlines,
+rebuilt when missing) and `plugin-state/` (the settings as loose files, for loading). Losing
+that folder loses nothing that was saved. A project that was never saved keeps the same things
+in its own folder under `unsaved/` (D-042).
+
+Before format 8 the folder held `project.json`, `journal.log`, `plugin-state/` and `cache/`.
+Such a folder still opens; its first save writes the one file and moves the old files into
+`before one-file projects/` there. Nothing is deleted.
 
 - Saving is atomic: write a temporary file, flush it to disk, then rename it over the old one.
 - Nothing machine-specific goes in here. No device names, buffer sizes, plugin paths or window positions.

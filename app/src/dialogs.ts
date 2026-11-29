@@ -59,6 +59,11 @@ export async function pickFolder(title: string, start?: string | null): Promise<
   const [r] = await run(`ui.pick_folder --title ${q(title)}${start ? ` --start ${q(start)}` : ''}`, { quiet: true })
   return (r?.ok && r.data?.folder) || null
 }
+/** The system's file picker, showing project files (D-046). Null if the person cancelled. */
+export async function pickProject(start?: string | null): Promise<string | null> {
+  const [r] = await run(`ui.pick_files --project --title ${q('Open a project')}${start ? ` --start ${q(start)}` : ''}`, { quiet: true })
+  return (r?.ok && Array.isArray(r.data?.files) && r.data.files[0]) || null
+}
 /** The system's file picker, showing audio files. Empty if the person cancelled. */
 export async function pickFiles(title: string): Promise<string[]> {
   const [r] = await run(`ui.pick_files --title ${q(title)}`, { quiet: true })
@@ -86,7 +91,7 @@ export function saveAs(): Promise<boolean> {
       </div>`, { footer: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-go>Save</button>' })
     const name = d.querySelector<HTMLInputElement>('[data-name]')!, place = d.querySelector<HTMLInputElement>('[data-in]')!, where = d.querySelector<HTMLElement>('[data-where]')!
     const target = () => (name.value.trim() && place.value.trim() ? joinPath(unquote(place.value), name.value.trim()) : '')
-    const show = () => { where.textContent = target() ? `Makes the folder ${target()} with the project and its audio in it.` : 'A project is a folder holding the project and its audio.' }
+    const show = () => { where.textContent = target() ? `Makes the folder ${target()} with ${name.value.trim()}.crucible and its audio in it.` : 'A project is one .crucible file, with its audio in a folder beside it.' }
     show()
     name.oninput = place.oninput = show
     name.focus(); name.select()
@@ -101,9 +106,9 @@ export function saveAs(): Promise<boolean> {
       const to = target()
       if (!to) return (name.value.trim() ? place : name).focus()
       if (!/^([A-Za-z]:[\\/]|\\\\|\/)/.test(to)) { place.focus(); return toast('error', 'Choose the folder with Browse', 'Or type its full path, for example C:\\Music.') }
-      const r = await run(`project.save ${q(to)}`)
+      // The file's name is the project's name (D-046): one command sets the folder and the name.
+      const r = await run(`project.save ${q(joinPath(to, `${name.value.trim()}.crucible`))}`)
       if (!r.every((x) => x.ok)) return
-      if (state.project.name !== name.value.trim()) await run(`project.rename ${q(name.value.trim())}; project.save`, { quiet: true })
       rememberPlace(parentOf(to))
       saved = true
       closeLayer()
@@ -140,8 +145,8 @@ export async function newProject() {
 export async function openProject() {
   if (!(await confirmUnsaved())) return
   const d = dialog('Open project', `<div class="content">
-      <div class="row"><span>Project folder</span><div class="pick"><input class="input" spellcheck="false" placeholder="Choose a project folder with Browse" value=""><button class="btn solid" data-browse>Browse…</button></div></div>
-      <div class="row"><span></span><div class="sub">A project is a folder holding the project and its audio.</div></div>
+      <div class="row"><span>Project</span><div class="pick"><input class="input" spellcheck="false" placeholder="Choose a .crucible file with Browse" value=""><button class="btn solid" data-browse>Browse…</button></div></div>
+      <div class="row"><span></span><div class="sub">A project is one .crucible file, with its audio in a folder beside it. A project folder from before 0.0.6 opens too.</div></div>
     </div>`, { footer: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-go>Open</button>' })
   const input = d.querySelector('input')!
   input.focus()
@@ -149,10 +154,10 @@ export async function openProject() {
     const v = unquote(input.value)
     if (!v) return
     const r = await run(`project.open ${q(v)} --discard`)
-    if (r.every((x) => x.ok)) { rememberPlace(parentOf(v.replace(/[\\/]project\.json$/i, ''))); closeLayer(); selectClips([]); toast('info', r.at(-1)?.text?.split('\n')[0] ?? 'Opened') }
+    if (r.every((x) => x.ok)) { rememberPlace(parentOf(state.folder ?? v)); closeLayer(); selectClips([]); toast('info', r.at(-1)?.text?.split('\n')[0] ?? 'Opened') }
   }
   d.querySelector<HTMLButtonElement>('[data-browse]')!.onclick = async () => {
-    const f = await pickFolder('Open a project folder', (state.folder ? parentOf(state.folder) : lastPlace()) || null)
+    const f = await pickProject((state.folder ? parentOf(state.folder) : lastPlace()) || null)
     if (f) { input.value = f; await go() }
   }
   d.querySelector<HTMLButtonElement>('[data-go]')!.onclick = go
@@ -217,28 +222,47 @@ export function markPrompt() {
 }
 
 // ------------------------------------------------------------------ export
-export function openExport() {
+/** Sample rates Export offers (the engine's EXPORT_RATES, D-045). */
+const RATES = [44100, 48000, 88200, 96000, 176400, 192000]
+const kHz = (r: number) => `${+(r / 1000).toFixed(1)} kHz`
+
+export function openExport(start: 'song' | 'marked' = 'song') {
   const p = state.project
-  // Ranges in beats. Selection is the selected clips' span.
+  // Ranges in beats. Selection is the selected clips' span; marked is the marked part (D-045).
   const sel = state.project.clips.filter((c) => ui.selClips.has(c.id))
   const ranges: Record<string, [number, number] | null> = {
     song: null,
     selection: sel.length ? [Math.min(...sel.map((c) => c.start)) / PPQ, Math.max(...sel.map((c) => c.start + c.length)) / PPQ] : null,
+    marked: ui.range ? [ui.range.start, ui.range.end] : null,
   }
+  const first = start === 'marked' && ranges.marked ? 'marked' : 'song'
   const sep = state.folder?.includes('/') ? '/' : '\\'
   const file = state.folder ? `${state.folder}${sep}${p.name}.wav` : ''
+  const rates = RATES.filter((r) => r === p.sample_rate || ![88200, 176400].includes(r))
   const d = dialog('Export', `<div class="content">
-      <div class="row"><span>Format</span><span style="color:var(--text-dim)">WAV, stereo, ${p.sample_rate} Hz (the project rate)</span></div>
-      <div class="row"><span>Bit depth</span><div class="seg" data-g="bits"><button data-v="16">16-bit</button><button data-v="24" class="on">24-bit</button><button data-v="32f">32-bit float</button></div></div>
-      <div class="row"><span>Range</span><div class="seg" data-g="range"><button data-v="song" class="on">Whole song</button><button data-v="selection" ${ranges.selection ? '' : 'disabled title="No clips selected"'}>Selection</button></div></div>
+      <div class="row"><span>Format</span><div class="seg" data-g="fmt"><button data-v="wav" class="on">WAV</button><button data-v="mp3" title="320 kbps, LAME at its best quality. Smaller, for listening; not lossless">MP3</button></div></div>
+      <div class="row" data-bitsrow><span>Bit depth</span><div class="seg" data-g="bits"><button data-v="16">16-bit</button><button data-v="24" class="on">24-bit</button><button data-v="32f" title="For files that will be worked on further: nothing above full scale is clipped">32-bit float</button></div></div>
+      <div class="row"><span>Sample rate</span><div class="seg" data-g="rate">${rates.map((r) => `<button data-v="${r}" class="${r === p.sample_rate ? 'on' : ''}" title="${r === p.sample_rate ? 'The project rate: no conversion' : 'Converted from the project rate'}">${kHz(r)}</button>`).join('')}</div></div>
+      <div class="row"><span>Range</span><div class="seg" data-g="range"><button data-v="song" class="${first === 'song' ? 'on' : ''}">Whole song</button><button data-v="selection" ${ranges.selection ? '' : 'disabled title="No clips selected"'}>Selected clips</button><button data-v="marked" class="${first === 'marked' ? 'on' : ''}" ${ranges.marked ? '' : 'disabled title="Nothing marked: drag in a clip to mark part of it"'}>Marked part</button></div></div>
       <div class="row"><span>Dither</span><label style="color:var(--text-dim)" data-dither>Off: 24-bit needs none</label></div>
       <div class="row"><span>File</span><input class="input" value="${esc(file)}" placeholder="full path, e.g. C:\\Music\\Song.wav" spellcheck="false"></div>
-      <div class="row"><span></span><span style="color:var(--text-faint);font-size:var(--fs-s)">Audio clips, and notes on tracks whose instrument is loaded. Nothing is normalised or limited.</span></div>
+      <div class="row"><span></span><span style="color:var(--text-faint);font-size:var(--fs-s)">The project runs at ${kHz(p.sample_rate)}; another rate is converted, offline, at top quality. Audio clips, and notes on tracks whose instrument is loaded. Nothing is normalised or limited.</span></div>
     </div>`, { footer: `<span class="note">Lossless and untouched by default.</span><button class="btn" data-close>Cancel</button><button class="btn primary" data-go>${icon.export} Export</button>` })
   const pick = (g: string) => d.querySelector<HTMLElement>(`[data-g="${g}"] .on`)!.dataset.v!
   let dither = true
+  const input = d.querySelector<HTMLInputElement>('input.input')!
   const showDither = () => {
     const el = d.querySelector<HTMLElement>('[data-dither]')!
+    const mp3 = pick('fmt') === 'mp3'
+    // MP3 has no bit depth and holds 48 kHz at most; the file name follows the format.
+    d.querySelector<HTMLElement>('[data-bitsrow]')!.style.opacity = mp3 ? '0.4' : ''
+    d.querySelectorAll<HTMLButtonElement>('[data-g="bits"] button').forEach((b) => (b.disabled = mp3))
+    d.querySelectorAll<HTMLButtonElement>('[data-g="rate"] button').forEach((b) => {
+      b.disabled = mp3 && +b.dataset.v! > 48000
+      if (b.disabled && b.classList.contains('on')) { b.classList.remove('on'); d.querySelector<HTMLElement>('[data-g="rate"] [data-v="48000"]')!.classList.add('on') }
+    })
+    input.value = input.value.replace(/\.(wav|mp3)$/i, mp3 ? '.mp3' : '.wav')
+    if (mp3) { el.textContent = 'Off: MP3 needs none'; return }
     if (pick('bits') !== '16') { el.textContent = `Off: ${pick('bits') === '24' ? '24-bit' : 'float'} needs none`; return }
     el.innerHTML = `<input type="checkbox" ${dither ? 'checked' : ''}> TPDF dither, applied once at the end`
     el.querySelector('input')!.onchange = (e) => { dither = (e.target as HTMLInputElement).checked }
@@ -247,16 +271,18 @@ export function openExport() {
     seg.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b))
     showDither()
   })))
-  const input = d.querySelector<HTMLInputElement>('input.input')!
   d.querySelector<HTMLButtonElement>('[data-go]')!.onclick = async () => {
     const path = input.value.trim().replace(/^"(.*)"$/, '$1')
     // Absolute only: C:\..., \\server\share\... or /...; a bare name would land wherever the program started.
     if (!/^([A-Za-z]:[\\/]|\\\\|\/)/.test(path)) { input.focus(); toast('error', 'Give the full path of the file to write', 'For example C:\\Music\\Song.wav'); return }
-    const bits = pick('bits'), r = ranges[pick('range')]
-    const line = `project.export ${q(path.endsWith('.wav') ? path : path + '.wav')} --bits ${bits}${bits === '16' && !dither ? ' --dither off' : ''}${r ? ` --start ${+r[0].toFixed(6)} --end ${+r[1].toFixed(6)}` : ''}`
+    const mp3 = pick('fmt') === 'mp3', ext = mp3 ? '.mp3' : '.wav'
+    const bits = pick('bits'), r = ranges[pick('range')], rate = +pick('rate')
+    const target = /\.(wav|mp3)$/i.test(path) ? path.replace(/\.(wav|mp3)$/i, ext) : path + ext
+    const line = `project.export ${q(target)}${mp3 ? '' : ` --bits ${bits}${bits === '16' && !dither ? ' --dither off' : ''}`}${rate !== p.sample_rate ? ` --rate ${rate}` : ''}${r ? ` --start ${+r[0].toFixed(6)} --end ${+r[1].toFixed(6)}` : ''}`
     closeLayer()
     const [rep] = await run(line)
-    if (rep?.ok) toast(rep.data.clipped ? 'error' : 'info', rep.data.clipped ? 'Exported, with clipping' : 'Exported', rep.text ?? '', rep.data.clipped ? 'W5020' : undefined)
+    const warn = rep?.data?.clipped ? 'W5020' : rep?.data?.ring_cut ? 'W5025' : undefined
+    if (rep?.ok) toast(warn ? 'error' : 'info', rep.data.clipped ? 'Exported, with clipping' : rep.data.ring_cut ? 'Exported, cut while an instrument still sounded' : 'Exported', rep.text ?? '', warn)
   }
 }
 
@@ -270,7 +296,9 @@ export const SHORTCUTS: [string, string][] = [
   ['Undo', 'Ctrl+Z'], ['Redo', 'Ctrl+Shift+Z'], ['Save', 'Ctrl+S'], ['Export', 'Ctrl+Shift+E'], ['Settings', 'Ctrl+,'],
   ['Copy / cut / paste clips', 'Ctrl+C / X / V'], ['Duplicate clips', 'Ctrl+D'], ['Split at playhead', 'Ctrl+E'],
   ['Delete clips (or note)', 'Del'], ['Select all clips', 'Ctrl+A'], ['Nudge clips by grid / bar', '← → / Shift'],
-  ['Move clips: drag · copy: Ctrl+drag', 'mouse'], ['Trim: drag a clip edge · no snap: Alt', 'mouse'],
+  ['Move clips: drag the name strip · copy: Ctrl+drag', 'mouse'], ['Trim: drag a clip edge · no snap: Alt', 'mouse'],
+  ['Mark part of a track: drag in a clip (right-click it for more)', 'mouse'], ['Fade in / out: drag a clip\'s top corner', 'mouse'],
+  ['Split or delete the marked part', 'Ctrl+E / Del'],
   ['Import audio (or drop files on the window)', 'Ctrl+I'], ['Add track', 'Ctrl+T'], ['Rename track', 'F2'], ['Mute / solo track', 'M / S'], ['Remove track', 'Ctrl+Del'],
   ['Select track above / below', '↑ / ↓'], ['Zoom in / out', '+ / − or Ctrl+wheel'], ['Move through time', 'wheel · Shift+wheel'], ['Drag the view', 'Ctrl+drag empty space · middle button'], ['Mixer / piano roll / clip / console', '1 / 2 / 3 / `'],
   ['Show / hide panel', 'B'], ['Next layout', 'Ctrl+Shift+L'], ['Mark this moment in the log', 'F9'],

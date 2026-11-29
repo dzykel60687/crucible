@@ -10,6 +10,9 @@
 //! - Parameter 1 "Sustain" is what MIDI controller 64 maps to (VST3 has no controller events;
 //!   a host that sends only notes leaves the sustain pedal dead: `12-known-daw-problems.md` P10).
 //!   While it is on, released keys keep sounding.
+//! - The bottom octave rings on after its keys are released, like a piano with the pedal down:
+//!   keys 1 to 11 fall 60 dB in five seconds (`RING_SECONDS`), key 0 never stops. For the tests
+//!   of what an export does with an instrument that is still sounding at the song's end.
 //! - An editor: one label in a child window (Windows only).
 //!
 //! It shares its author's reading of the VST3 rules with the host it tests, so it proves the
@@ -34,6 +37,8 @@ pub const VENDOR: &str = "Crucible";
 pub const BUNDLE: &str = "Crucible Test Tone.vst3";
 pub const PARAM_LEVEL: u32 = 0;
 pub const PARAM_SUSTAIN: u32 = 1;
+/// How long a released key of the bottom octave (1 to 11) takes to fall 60 dB.
+pub const RING_SECONDS: f64 = 5.0;
 
 const PROCESSOR_CID: TUID = uid(0x43727563, 0x69626C65, 0x54657374, 0x546F6E65);
 const CONTROLLER_CID: TUID = uid(0x43727563, 0x69626C65, 0x54657374, 0x4374726C);
@@ -107,6 +112,8 @@ struct Voices {
     /// and where its sine is.
     gain: [f32; 128],
     pedal_held: [bool; 128],
+    /// Released and ringing on (the bottom octave only).
+    ringing: [bool; 128],
     phase: [f64; 128],
 }
 
@@ -114,7 +121,9 @@ impl Voices {
     fn note(&mut self, pitch: i16, velocity: f32) {
         let Some(k) = usize::try_from(pitch).ok().filter(|k| *k < 128) else { return };
         if velocity > 0.0 {
-            (self.gain[k], self.pedal_held[k], self.phase[k]) = (velocity * 0.25, false, 0.0);
+            (self.gain[k], self.pedal_held[k], self.ringing[k], self.phase[k]) = (velocity * 0.25, false, false, 0.0);
+        } else if k < 12 {
+            self.ringing[k] = self.gain[k] > 0.0;
         } else if self.sustain {
             self.pedal_held[k] = self.gain[k] > 0.0;
         } else {
@@ -139,12 +148,19 @@ impl Voices {
                 continue;
             }
             let step = 440.0 * 2f64.powf((k as f64 - 69.0) / 12.0) / self.rate;
-            let g = f64::from(self.gain[k]) * self.level;
+            // A ringing key falls by the same factor every sample; key 0 holds for ever.
+            let fall = if self.ringing[k] && k > 0 { 10f64.powf(-3.0 / (RING_SECONDS * self.rate)) } else { 1.0 };
+            let mut g = f64::from(self.gain[k]);
             for (a, b) in l.iter_mut().zip(r.iter_mut()) {
-                let s = (g * (self.phase[k] * std::f64::consts::TAU).sin()) as f32;
+                let s = (g * self.level * (self.phase[k] * std::f64::consts::TAU).sin()) as f32;
                 *a += s;
                 *b += s;
                 self.phase[k] = (self.phase[k] + step).fract();
+                g *= fall;
+            }
+            if fall < 1.0 {
+                self.gain[k] = if g < 1.0e-7 { 0.0 } else { g as f32 };
+                self.ringing[k] = self.gain[k] > 0.0;
             }
         }
     }
@@ -449,7 +465,7 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let cid = *(cid as *const TUID);
         let instance = if cid == PROCESSOR_CID {
-            ComWrapper::new(Processor { v: RefCell::new(Voices { rate: 48_000.0, level: 1.0, sustain: false, gain: [0.0; 128], pedal_held: [false; 128], phase: [0.0; 128] }) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Processor { v: RefCell::new(Voices { rate: 48_000.0, level: 1.0, sustain: false, gain: [0.0; 128], pedal_held: [false; 128], ringing: [false; 128], phase: [0.0; 128] }) }).to_com_ptr::<FUnknown>()
         } else if cid == CONTROLLER_CID {
             ComWrapper::new(Controller { level: Cell::new(1.0), sustain: Cell::new(0.0) }).to_com_ptr::<FUnknown>()
         } else {

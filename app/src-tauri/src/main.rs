@@ -130,6 +130,12 @@ fn exec(line: String, since: Option<u64>, shared: tauri::State<'_, Shared>, wind
                     "help" => Ok(Reply::text(help(tokens.get(1).map(String::as_str)))),
                     // Waits for the person, not for the engine: no lock held, no watchdog.
                     "ui.pick_folder" | "ui.pick_files" => pick(&tokens, &window),
+                    // The project file the program was started with (a double-click on a
+                    // .crucible file, D-046), given out once.
+                    "ui.startup_file" => {
+                        let file = STARTUP_FILE.lock().ok().and_then(|mut f| f.take());
+                        Ok(Reply::new(file.as_ref().map_or("Started with no file".to_string(), |f| format!("Started with {}", f.display())), json!({ "file": file })))
+                    }
                     // Asking every plugin what it is can take minutes, and needs nothing from
                     // the engine: the window stays usable meanwhile.
                     "plugin.scan" | "plugin.folder" => {
@@ -164,15 +170,20 @@ fn exec(line: String, since: Option<u64>, shared: tauri::State<'_, Shared>, wind
     json!({ "replies": replies, "state": shared.engine().sync(since) })
 }
 
+/// The project file named on the command line, until the window has asked for it.
+static STARTUP_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 /// `ui.pick_folder` and `ui.pick_files`, both `[--title text] [--start folder]`: the system's own
 /// picker (Explorer's on Windows), in front of the window, for Browse and Import (D-042).
-/// Answers the folder chosen (or none), or the audio files chosen (or none).
+/// Answers the folder chosen (or none), or the audio files chosen (or none). With `--project`,
+/// `ui.pick_files` shows project files instead and takes one (D-046).
 /// The window has no file access of its own (D-022), so the picker is a command like any other
 /// and lands in the log. It runs on a thread of its own, which the dialog needs for its COM
 /// apartment on Windows, and it is not given the engine.
 fn pick(tokens: &[String], window: &tauri::WebviewWindow) -> Result<Reply, DawError> {
     let value = |name: &str| tokens.iter().position(|t| t == name).and_then(|i| tokens.get(i + 1)).cloned();
     let files = tokens[0] == "ui.pick_files";
+    let project = files && tokens.iter().any(|t| t == "--project");
     let reply = |picked: Vec<PathBuf>, how: &str| {
         let text = match picked.as_slice() {
             [] => "Nothing chosen".to_string(),
@@ -184,7 +195,7 @@ fn pick(tokens: &[String], window: &tauri::WebviewWindow) -> Result<Reply, DawEr
     // The GUI test (tools/gui-test.ps1) cannot work the system's picker. It puts its answer in
     // the environment before it starts the window and gets it back here. With `--ask` the real
     // picker is shown all the same; the test checks that it appears, and closes it.
-    let canned = std::env::var_os(if files { "CRUCIBLE_TEST_PICK_FILES" } else { "CRUCIBLE_TEST_PICK_FOLDER" });
+    let canned = std::env::var_os(if project { "CRUCIBLE_TEST_PICK_PROJECT" } else if files { "CRUCIBLE_TEST_PICK_FILES" } else { "CRUCIBLE_TEST_PICK_FOLDER" });
     if let Some(c) = canned.filter(|_| !tokens.iter().any(|t| t == "--ask")) {
         return Ok(reply(std::env::split_paths(&c).collect(), " (the test's answer; no picker was shown)"));
     }
@@ -192,11 +203,13 @@ fn pick(tokens: &[String], window: &tauri::WebviewWindow) -> Result<Reply, DawEr
     let picked = std::thread::Builder::new()
         .name("crucible picker".into())
         .spawn(move || {
-            let mut d = rfd::FileDialog::new().set_title(title.as_deref().unwrap_or(if files { "Choose audio files" } else { "Choose a folder" })).set_parent(&window);
+            let mut d = rfd::FileDialog::new().set_title(title.as_deref().unwrap_or(if project { "Open a project" } else if files { "Choose audio files" } else { "Choose a folder" })).set_parent(&window);
             if let Some(s) = start.map(PathBuf::from).filter(|s| s.is_dir()) {
                 d = d.set_directory(s);
             }
-            if files {
+            if project {
+                d.add_filter("Crucible project (*.crucible)", &["crucible"]).add_filter("Projects from before 0.0.6 (project.json)", &["json"]).pick_file().into_iter().collect()
+            } else if files {
                 d.add_filter("Audio (WAV, MP3, FLAC)", &["wav", "wave", "mp3", "flac"]).add_filter("All files", &["*"]).pick_files().unwrap_or_default()
             } else {
                 d.pick_folder().into_iter().collect()
@@ -305,7 +318,7 @@ fn help(name: Option<&str>) -> String {
     }
     // plugin.scan and plugin.folder are in the engine's list; the window runs them itself so
     // that the engine stays free meanwhile.
-    for (pick, what) in [("ui.pick_folder", "a folder"), ("ui.pick_files", "audio files")] {
+    for (pick, what) in [("ui.pick_folder", "a folder"), ("ui.pick_files", "audio files (or, with --project, one project file)")] {
         if name.is_none_or(|n| pick.starts_with(n)) {
             out.push_str(&format!("  {pick:<18} Choose {what} with the system's picker [--title text] [--start folder].\n"));
         }
@@ -368,6 +381,13 @@ fn main() {
     }
     diag::start("crucible-app", "window");
     diag::info(format!("window: Tauri {}, web view {}", tauri::VERSION, tauri::webview_version().unwrap_or_else(|e| format!("unknown ({e})"))));
+    // Started by a double-click on a project file (D-046): the window opens it once it is up.
+    if let Some(file) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) {
+        diag::info(format!("started with the file {}", file.display()));
+        if let Ok(mut f) = STARTUP_FILE.lock() {
+            *f = Some(file);
+        }
+    }
     let engine = Arc::new(Mutex::new(Engine::new()));
     start_watchdog(engine.clone());
     let for_plugins = engine.clone();

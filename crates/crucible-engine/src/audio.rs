@@ -80,13 +80,14 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "project.export",
         args: &[
-            req("file", Kind::Text, "where to write the WAV file"),
-            opt("bits", Kind::Choice(&["16", "24", "32f"]), "16, 24 (default) or 32f (32-bit float)"),
+            req("file", Kind::Text, "where to write it: a .wav file, or .mp3 for an MP3 (320 kbps)"),
+            opt("bits", Kind::Choice(&["16", "24", "32f"]), "WAV: 16, 24 (default) or 32f (32-bit float)"),
+            opt("rate", Kind::Int, "sample rate to write: 44100, 48000, 88200, 96000, 176400 or 192000 (default: the project's; MP3 at most 48000)"),
             opt("dither", Kind::Choice(&["on", "off"]), "TPDF dither for 16-bit (default on there; ignored otherwise)"),
             opt("start", Kind::Number, "from this beat (default 0)"),
             opt("end", Kind::Number, "to this beat (default: the end of the last audible clip)"),
         ],
-        help: "Render the mix offline to a stereo WAV at the project rate: clip and track gain, pan, mute, solo, master.",
+        help: "Render the mix offline to a stereo WAV or MP3: clip gain and fades, track gain, pan, mute, solo, master. At the project rate unless --rate converts it.",
         effect: Effect::File,
         run: project_export,
     },
@@ -643,7 +644,7 @@ fn audio_import(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             (i.frames, format!("{}, {} channels (an impulse response for IR Reverb)", i.kind, i.channels), None)
         }
         Some(frames) => {
-            if let Ok(p) = cached_peaks(&placed) {
+            if let Ok(p) = cached_peaks(&placed, e.side().as_deref()) {
                 e.peaks.insert(placed.clone(), Arc::new(p));
             }
             (frames, info(&placed)?.kind, None)
@@ -722,6 +723,8 @@ fn clip_place(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         length: source_length,
         offset: 0,
         gain_db: 0.0,
+        fade_in: 0,
+        fade_out: 0,
         content: Content::Audio { source, source_length, frames: i.frames, rate: i.rate },
     };
     e.project.check_clip(&clip).map_err(|m| DawError::new(Code::ClipEditRefused, m))?;
@@ -748,7 +751,7 @@ fn audio_peaks(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             // Peaks are at the project's rate: from the disk cache for a WAV that plays from
             // disk, from memory for anything held there.
             let p = Arc::new(match plain_wav(&path, e.project.sample_rate) {
-                Some(_) => cached_peaks(&path)?,
+                Some(_) => cached_peaks(&path, e.side().as_deref())?,
                 None => peaks_from(&*e.sources.get(&path, e.project.sample_rate)?),
             });
             e.peaks.insert(path.clone(), p.clone());
@@ -762,12 +765,13 @@ fn audio_peaks(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 }
 
 /// Peaks for a file in the audio folder, from its cache file when that is current. The cache
-/// sits in the project's `cache/peaks/<name>.peaks` (02-architecture.md, "Project store"): the
-/// file's frame count (8 bytes, little-endian), then one byte per block. Delete it and it is rebuilt.
-fn cached_peaks(path: &Path) -> Result<Vec<u8>, DawError> {
+/// sits in the project's working folder, `peaks/<name>.peaks` (D-046; 02-architecture.md,
+/// "Project store"): the file's frame count (8 bytes, little-endian), then one byte per block.
+/// Delete it and it is rebuilt. With no working folder nothing is cached.
+fn cached_peaks(path: &Path, side: Option<&Path>) -> Result<Vec<u8>, DawError> {
     let frames = u64::from(WavStream::open(path)?.r.duration());
-    let project = path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
-    let cache = project.join("cache").join("peaks").join(format!("{}.peaks", path.file_name().and_then(|n| n.to_str()).unwrap_or("x")));
+    let Some(side) = side else { return peaks_of(path) };
+    let cache = side.join("peaks").join(format!("{}.peaks", path.file_name().and_then(|n| n.to_str()).unwrap_or("x")));
     if let Ok(bytes) = std::fs::read(&cache)
         && bytes.len() >= 8
         && bytes[..8] == frames.to_le_bytes()
@@ -850,6 +854,36 @@ pub(crate) struct Voice {
     len: u64,
     /// Clip gain. Track gain, pan and master come after the track's effects.
     gain: f32,
+    /// Fade-in and fade-out lengths in frames, inside `len`.
+    fade_in: u64,
+    fade_out: u64,
+}
+
+/// A clip's fade curve: 0 at the silent end, 1 at full level, smooth at both ends (a raised
+/// cosine, no corner to click). Deterministic maths, so every machine fades identically.
+fn fade_curve(p: f64) -> f64 {
+    if p <= 0.0 {
+        0.0
+    } else if p >= 1.0 {
+        1.0
+    } else {
+        (0.5 - 0.5 * crucible_dsp::math::cos_turns(p * 0.5)).clamp(0.0, 1.0)
+    }
+}
+
+impl Voice {
+    /// The fade gain at frame `pos` of the clip (0 = its first audible frame).
+    fn fade_at(&self, pos: u64) -> f32 {
+        let mut g = 1.0;
+        if pos < self.fade_in {
+            g *= fade_curve(pos as f64 / self.fade_in as f64);
+        }
+        let left = self.len.saturating_sub(pos + 1); // frames after this one
+        if left < self.fade_out {
+            g *= fade_curve(left as f64 / self.fade_out as f64);
+        }
+        g as f32
+    }
 }
 
 impl Voice {
@@ -972,7 +1006,8 @@ pub(crate) fn mixer_for(p: &Project, folder: Option<&Path>, block: usize, held: 
             };
             let from = (c.offset as f64 * fpt).round() as u64;
             let len = ((c.length as f64 * fpt).round() as u64).min(file_frames.saturating_sub(from));
-            voices.push(Voice { src, at: (c.start as f64 * fpt).round() as u64, from, len, gain: gain(c.gain_db) });
+            let frames_of = |t: i64| ((t as f64 * fpt).round() as u64).min(len);
+            voices.push(Voice { src, at: (c.start as f64 * fpt).round() as u64, from, len, gain: gain(c.gain_db), fade_in: frames_of(c.fade_in), fade_out: frames_of(c.fade_out) });
         }
         if voices.len() == first && inst.is_none() {
             continue; // nothing on this track makes sound yet
@@ -1115,9 +1150,18 @@ pub(crate) fn render(
             let (sl, sr) = (&mut scratch.0[..k], &mut scratch.1[..k]);
             fetch(i, v.from + (a - v.at), sl, sr)?;
             let o = (a - start) as usize;
-            for j in 0..k {
-                tl[o + j] += sl[j] * v.gain;
-                tr[o + j] += sr[j] * v.gain;
+            let p0 = a - v.at; // where this block starts inside the clip
+            if p0 >= v.fade_in && p0 + (k as u64) + v.fade_out <= v.len {
+                for j in 0..k {
+                    tl[o + j] += sl[j] * v.gain;
+                    tr[o + j] += sr[j] * v.gain;
+                }
+            } else {
+                for j in 0..k {
+                    let g = v.gain * v.fade_at(p0 + j as u64);
+                    tl[o + j] += sl[j] * g;
+                    tr[o + j] += sr[j] * g;
+                }
             }
         }
         for e in &mut s.effects {
@@ -1147,15 +1191,190 @@ impl Xorshift {
     }
 }
 
+/// Rate conversion for an export, streamed a block at a time: rubato's FFT resampler in 64-bit
+/// floating point, as on import (`convert_channel`), both channels together. Its start-up delay
+/// is trimmed and its length is the exact ratio rounded up, so a converted export lines up with
+/// the project's timeline.
+struct Converter {
+    rs: rubato::Fft<f64>,
+    from: u32,
+    to: u32,
+    /// One input chunk, channel 0 then channel 1; `filled` frames of it are real so far.
+    chunk: usize,
+    inbuf: Vec<f64>,
+    filled: usize,
+    /// Room for one chunk's output, channel 0 then channel 1, and the same as f32 to hand on.
+    cap: usize,
+    outbuf: Vec<f64>,
+    l: Vec<f32>,
+    r: Vec<f32>,
+    skip: usize,
+    fed: u64,
+    made: u64,
+}
+
+type Out<'a> = dyn FnMut(&[f32], &[f32]) -> Result<(), DawError> + 'a;
+
+impl Converter {
+    fn new(from: u32, to: u32) -> Result<Converter, DawError> {
+        use rubato::{Fft, FixedSync, Resampler};
+        let rs = Fft::<f64>::new(from as usize, to as usize, 4096, 2, FixedSync::Input).map_err(|e| Self::fail(from, to, e.to_string()))?;
+        let (chunk, cap, skip) = (rs.input_frames_next(), rs.output_frames_max(), rs.output_delay());
+        Ok(Converter { rs, from, to, chunk, inbuf: vec![0.0; 2 * chunk], filled: 0, cap, outbuf: vec![0.0; 2 * cap], l: vec![0.0; cap], r: vec![0.0; cap], skip, fed: 0, made: 0 })
+    }
+
+    fn fail(from: u32, to: u32, why: String) -> DawError {
+        DawError::new(Code::ConvertFailed, format!("export, {from} Hz to {to} Hz: {why}"))
+    }
+
+    fn push(&mut self, l: &[f32], r: &[f32], out: &mut Out) -> Result<(), DawError> {
+        let mut i = 0;
+        while i < l.len() {
+            let n = (self.chunk - self.filled).min(l.len() - i);
+            for j in 0..n {
+                self.inbuf[self.filled + j] = f64::from(l[i + j]);
+                self.inbuf[self.chunk + self.filled + j] = f64::from(r[i + j]);
+            }
+            (self.filled, self.fed, i) = (self.filled + n, self.fed + n as u64, i + n);
+            if self.filled == self.chunk {
+                self.run(None, u64::MAX, out)?;
+                self.filled = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// The rest: the frames still buffered, then silence through the resampler until the whole
+    /// converted length is out.
+    fn finish(&mut self, out: &mut Out) -> Result<(), DawError> {
+        let expected = (self.fed as f64 * f64::from(self.to) / f64::from(self.from)).ceil() as u64;
+        let mut real = self.filled;
+        while self.made < expected {
+            self.inbuf[real..self.chunk].fill(0.0);
+            self.inbuf[self.chunk + real..].fill(0.0);
+            self.run(Some(real), expected - self.made, out)?;
+            real = 0;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, partial: Option<usize>, limit: u64, out: &mut Out) -> Result<(), DawError> {
+        use rubato::audioadapter_buffers::direct::SequentialSlice;
+        use rubato::{Indexing, Resampler};
+        let (from, to) = (self.from, self.to);
+        let input = SequentialSlice::new(&self.inbuf[..], 2, self.chunk).map_err(|e| Self::fail(from, to, e.to_string()))?;
+        let mut output = SequentialSlice::new_mut(&mut self.outbuf[..], 2, self.cap).map_err(|e| Self::fail(from, to, e.to_string()))?;
+        let idx = Indexing { partial_len: partial, ..Default::default() };
+        let (_, made) = self.rs.process_into_buffer(&input, &mut output, Some(&idx)).map_err(|e| Self::fail(from, to, e.to_string()))?;
+        let dropped = self.skip.min(made);
+        self.skip -= dropped;
+        let take = ((made - dropped) as u64).min(limit) as usize;
+        for j in 0..take {
+            self.l[j] = self.outbuf[dropped + j] as f32;
+            self.r[j] = self.outbuf[self.cap + dropped + j] as f32;
+        }
+        self.made += take as u64;
+        if take > 0 { out(&self.l[..take], &self.r[..take]) } else { Ok(()) }
+    }
+}
+
+/// Where an export's samples go: a WAV writer, or the MP3 encoder and its file. Either one
+/// measures the peak of what it is given and counts the samples it had to clip.
+enum Sink {
+    Wav { w: hound::WavWriter<std::io::BufWriter<File>>, bits: String, dither: bool, full: f32, noise: Xorshift },
+    Mp3 { enc: Box<mp3lame_encoder::Encoder>, file: std::io::BufWriter<File>, buf: Vec<u8> },
+}
+
+impl Sink {
+    fn write(&mut self, l: &[f32], r: &[f32], peak: &mut f32, overs: &mut u64) -> Result<(), String> {
+        match self {
+            Sink::Wav { w, bits, dither, full, noise } => {
+                for k in 0..l.len() {
+                    for s in [l[k], r[k]] {
+                        *peak = peak.max(s.abs());
+                        let res = if bits == "32f" {
+                            w.write_sample(s)
+                        } else {
+                            let d = if *dither { noise.unit() - noise.unit() } else { 0.0 };
+                            let v = (s * *full + d).round();
+                            if v > *full - 1.0 || v < -*full {
+                                *overs += 1;
+                            }
+                            w.write_sample(v.clamp(-*full, *full - 1.0) as i32)
+                        };
+                        res.map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(())
+            }
+            Sink::Mp3 { enc, file, buf } => {
+                for (a, b) in l.iter().zip(r) {
+                    *peak = peak.max(a.abs()).max(b.abs());
+                    *overs += u64::from(a.abs() > 1.0) + u64::from(b.abs() > 1.0);
+                }
+                buf.clear();
+                buf.reserve(mp3lame_encoder::max_required_buffer_size(l.len()));
+                enc.encode_to_vec(mp3lame_encoder::DualPcm { left: l, right: r }, buf).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(file, buf).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom, Write};
+        match self {
+            Sink::Wav { w, .. } => w.finalize().map_err(|e| e.to_string()),
+            Sink::Mp3 { mut enc, mut file, mut buf } => {
+                buf.clear();
+                buf.reserve(7200);
+                enc.flush_to_vec::<mp3lame_encoder::FlushGap>(&mut buf).map_err(|e| e.to_string())?;
+                file.write_all(&buf).map_err(|e| e.to_string())?;
+                // The LAME tag in the first frame tells players how much padding to skip, so the
+                // song starts and ends where it should.
+                let mut tag = Vec::with_capacity(enc.lame_tag_size());
+                if enc.lame_tag_encode_to_vec(&mut tag).is_some() {
+                    file.seek(SeekFrom::Start(enc.id3v2_tag_size() as u64)).map_err(|e| e.to_string())?;
+                    file.write_all(&tag).map_err(|e| e.to_string())?;
+                }
+                file.flush().map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+/// Below this level (-96 dBFS, the smallest step of a 16-bit file) a ringing instrument counts as
+/// silent, and the longest a whole-song export waits for that, in seconds.
+const RING_FLOOR: f32 = 1.584_893_2e-5;
+const RING_CAP: u64 = 60;
+
+/// Sample rates an export can be written at.
+pub(crate) const EXPORT_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+
 fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let file = PathBuf::from(a.need_text("file")?);
+    let mp3 = file.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("mp3"));
     let bits = a.text("bits").unwrap_or("24").to_string();
-    let dither = bits == "16" && a.text("dither") != Some("off");
+    let dither = !mp3 && bits == "16" && a.text("dither") != Some("off");
     let p = &e.project;
+    // MP3 holds 32, 44.1 or 48 kHz: a project at a higher rate becomes 48 kHz unless told.
+    let out_rate = match a.int("rate") {
+        Some(r) => {
+            let r = u32::try_from(r).unwrap_or(0);
+            if !EXPORT_RATES.contains(&r) {
+                return Err(DawError::new(Code::BadArgument, format!("--rate {r}: choose one of {EXPORT_RATES:?}")));
+            }
+            if mp3 && r > 48_000 {
+                return Err(DawError::new(Code::BadArgument, format!("--rate {r}: an MP3 holds 44100 or 48000 Hz at most")));
+            }
+            r
+        }
+        None if mp3 && p.sample_rate > 48_000 => 48_000,
+        None => p.sample_rate,
+    };
     let fpt = p.frames_per_tick();
     let mut m = mixer_for(p, e.work(), BLOCK, None, &e.sources, Part::All, Some(&e.rack))?;
     let start = (super::clips::ticks(a.number("start").unwrap_or(0.0))?.max(0) as f64 * fpt).round() as u64;
-    let end = match a.number("end") {
+    let mut end = match a.number("end") {
         Some(b) => (super::clips::ticks(b)? as f64 * fpt).round() as u64,
         None => m.end_frame().max(set_end(p)),
     };
@@ -1166,22 +1385,42 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         ));
     }
     let fail = |why: String| DawError::new(Code::ExportFailed, format!("{}: {why}", file.display()));
-    let spec = hound::WavSpec {
-        channels: 2,
-        sample_rate: p.sample_rate,
-        bits_per_sample: match bits.as_str() { "16" => 16, "24" => 24, _ => 32 },
-        sample_format: if bits == "32f" { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
-    };
+    // A whole-song export does not cut an instrument that is still ringing where the song would
+    // end (a held pedal, a long release): it plays on until the mix has stayed under RING_FLOOR
+    // for a second, RING_CAP seconds at most (Q23, asked for 2026-11-28).
+    let ring_out = a.number("end").is_none() && e.rack.any_loaded();
+    let (first_end, settle) = (end, u64::from(p.sample_rate));
+    let ring_cap = end + RING_CAP * u64::from(p.sample_rate);
+    let mut quiet = 0u64;
     // Written beside the target and renamed at the end, so a failed export never leaves a
     // half-file under the real name.
-    let tmp = file.with_extension("wav.part");
-    let mut w = hound::WavWriter::create(&tmp, spec).map_err(|err| fail(err.to_string()))?;
-    let full = match bits.as_str() { "16" => 32768.0f32, "24" => 8_388_608.0, _ => 1.0 };
+    let tmp = file.with_extension(if mp3 { "mp3.part" } else { "wav.part" });
+    let sink = if mp3 {
+        let mut b = mp3lame_encoder::Builder::new().ok_or_else(|| fail("the MP3 encoder could not start".into()))?;
+        b.set_num_channels(2).map_err(|err| fail(format!("MP3 encoder: {err}")))?;
+        b.set_sample_rate(out_rate).map_err(|err| fail(format!("MP3 encoder: {err}")))?;
+        b.set_brate(mp3lame_encoder::Bitrate::Kbps320).map_err(|err| fail(format!("MP3 encoder: {err}")))?;
+        b.set_quality(mp3lame_encoder::Quality::Best).map_err(|err| fail(format!("MP3 encoder: {err}")))?;
+        let enc = b.build().map_err(|err| fail(format!("MP3 encoder: {err}")))?;
+        let f = File::create(&tmp).map_err(|err| fail(err.to_string()))?;
+        Sink::Mp3 { enc: Box::new(enc), file: std::io::BufWriter::new(f), buf: Vec::new() }
+    } else {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: out_rate,
+            bits_per_sample: match bits.as_str() { "16" => 16, "24" => 24, _ => 32 },
+            sample_format: if bits == "32f" { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
+        };
+        let w = hound::WavWriter::create(&tmp, spec).map_err(|err| fail(err.to_string()))?;
+        let full = match bits.as_str() { "16" => 32768.0f32, "24" => 8_388_608.0, _ => 1.0 };
+        Sink::Wav { w, bits: bits.clone(), dither, full, noise: Xorshift(0x9E37_79B9_7F4A_7C15) }
+    };
+    let mut sink = Some(sink);
+    let mut conv = if out_rate != p.sample_rate { Some(Converter::new(p.sample_rate, out_rate)?) } else { None };
     let (mut left, mut right, mut sl, mut sr) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK], vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
     // One reader per clip, opened when the clip starts and closed when it ends.
     let mut readers: Vec<Option<Reader>> = m.voices.iter().map(|_| None).collect();
     let spans: Vec<(u64, Src)> = m.voices.iter().map(|v| (v.at + v.len, v.src.clone())).collect();
-    let mut noise = Xorshift(0x9E37_79B9_7F4A_7C15);
     let (mut peak, mut overs) = (0.0f32, 0u64);
     let mut pos = start;
     let t0 = std::time::Instant::now();
@@ -1193,7 +1432,15 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         e.rack.offline(true, p.sample_rate);
     }
     let result = (|| -> Result<(), DawError> {
-        while pos < end {
+        let out = sink.as_mut().expect("made above");
+        let mut put = |l: &[f32], r: &[f32]| out.write(l, r, &mut peak, &mut overs).map_err(fail);
+        loop {
+            if pos >= end {
+                if !ring_out || quiet >= settle || pos >= ring_cap {
+                    break;
+                }
+                end = (pos + BLOCK as u64).min(ring_cap);
+            }
             let n = BLOCK.min((end - pos) as usize);
             render(&mut m, pos, &mut left[..n], &mut right[..n], (&mut sl, &mut sr), |i, from, l, r| {
                 if readers[i].is_none() {
@@ -1206,23 +1453,16 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
                     readers[i] = None;
                 }
             }
-            for k in 0..n {
-                for s in [left[k], right[k]] {
-                    peak = peak.max(s.abs());
-                    let r = if bits == "32f" {
-                        w.write_sample(s)
-                    } else {
-                        let d = if dither { noise.unit() - noise.unit() } else { 0.0 };
-                        let v = (s * full + d).round();
-                        if v > full - 1.0 || v < -full {
-                            overs += 1;
-                        }
-                        w.write_sample(v.clamp(-full, full - 1.0) as i32)
-                    };
-                    r.map_err(|err| fail(err.to_string()))?;
-                }
+            let loud = left[..n].iter().chain(&right[..n]).any(|s| s.abs() >= RING_FLOOR);
+            quiet = if loud { 0 } else { quiet + n as u64 };
+            match &mut conv {
+                Some(c) => c.push(&left[..n], &right[..n], &mut put)?,
+                None => put(&left[..n], &right[..n])?,
             }
             pos += n as u64;
+        }
+        if let Some(c) = &mut conv {
+            c.finish(&mut put)?;
         }
         Ok(())
     })();
@@ -1233,35 +1473,53 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         super::play::pause_live(e, false);
     }
     let p = &e.project;
+    let sink = sink.expect("made above");
     if let Err(err) = result {
-        drop(w);
+        drop(sink);
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    w.finalize().map_err(|err| fail(err.to_string()))?;
+    if let Err(why) = sink.finish() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(why));
+    }
     std::fs::rename(&tmp, &file).map_err(|err| fail(err.to_string()))?;
     let frames = end - start;
     let secs = frames as f64 / f64::from(p.sample_rate);
+    let rang = (end - first_end) as f64 / f64::from(p.sample_rate);
+    let ring_cut = ring_out && end >= ring_cap && quiet < settle;
+    if ring_cut {
+        diag::warn(Code::ExportRingCut, format!("{}: still sounding {RING_CAP} s after the song's end, cut there", file.display()));
+    }
     let tail_s = if a.number("end").is_none() && clips_end > 0 { mixed_end.saturating_sub(clips_end) as f64 / f64::from(p.sample_rate) } else { 0.0 };
     let peak_db = if peak > 0.0 { 20.0 * f64::from(peak).log10() } else { f64::NEG_INFINITY };
     if overs > 0 {
         diag::warn(Code::ExportClipped, format!("{}: {overs} samples clipped, peak {peak_db:+.2} dBFS", file.display()));
     }
-    let format = match bits.as_str() { "16" => if dither { "16-bit, dithered" } else { "16-bit, no dither" }, "24" => "24-bit", _ => "32-bit float" };
+    let format = if mp3 {
+        "MP3, 320 kbps"
+    } else {
+        match bits.as_str() { "16" => if dither { "16-bit, dithered" } else { "16-bit, no dither" }, "24" => "24-bit", _ => "32-bit float" }
+    };
+    let converted = if out_rate != p.sample_rate { format!(", converted from {} Hz", p.sample_rate) } else { String::new() };
     let mut text = format!(
-        "Exported {} ({format}, {} Hz, {secs:.2} s{}, peak {}) in {:.2} s",
+        "Exported {} ({format}, {out_rate} Hz{converted}, {secs:.2} s{}{}, peak {}) in {:.2} s",
         file.display(),
-        p.sample_rate,
         if tail_s > 0.0 { format!(" including a {tail_s:.1} s effects tail") } else { String::new() },
+        if rang > 0.0 { format!(" and {rang:.1} s more while an instrument rang out") } else { String::new() },
         if peak > 0.0 { format!("{peak_db:+.2} dBFS") } else { "silence".to_string() },
         t0.elapsed().as_secs_f64()
     );
     if overs > 0 {
-        text.push_str(&format!("\nW5020: {overs} samples were above full scale and were clipped. Lower the master by {peak_db:.1} dB or export 32-bit float."));
+        let fix = if mp3 { "; MP3 players will clip them" } else { " or export 32-bit float" };
+        text.push_str(&format!("\nW5020: {overs} samples were above full scale and were clipped. Lower the master by {peak_db:.1} dB{fix}."));
+    }
+    if ring_cut {
+        text.push_str(&format!("\nW5025: an instrument was still sounding {RING_CAP} s after the song's end; the file stops there. To choose the end yourself, drag the song's end tab."));
     }
     Ok(Reply::new(
         text,
-        json!({ "file": file, "frames": frames, "seconds": secs, "tail_seconds": tail_s, "format": format, "peak_dbfs": if peak > 0.0 { Some(peak_db) } else { None }, "clipped": overs }),
+        json!({ "file": file, "frames": frames, "seconds": secs, "rate": out_rate, "tail_seconds": tail_s, "ring_seconds": rang, "ring_cut": ring_cut, "format": format, "peak_dbfs": if peak > 0.0 { Some(peak_db) } else { None }, "clipped": overs }),
     ))
 }
 
@@ -1662,11 +1920,12 @@ mod tests {
         wav(&f, 48_000, 2, "32f", &x);
         assert_eq!(peaks_of(&f).unwrap(), vec![255, 128]);
         // The cache file is written once and then used; a changed file invalidates it.
-        let cache = dir.join("cache").join("peaks").join("p.wav.peaks");
-        assert_eq!(cached_peaks(&f).unwrap(), vec![255, 128]);
+        let cache = dir.join("side").join("peaks").join("p.wav.peaks");
+        assert_eq!(cached_peaks(&f, Some(&dir.join("side"))).unwrap(), vec![255, 128]);
         assert_eq!(std::fs::read(&cache).unwrap().len(), 8 + 2);
         wav(&f, 48_000, 2, "32f", &[0.0; 2 * 100]);
-        assert_eq!(cached_peaks(&f).unwrap(), vec![0]);
+        assert_eq!(cached_peaks(&f, Some(&dir.join("side"))).unwrap(), vec![0]);
+        assert_eq!(cached_peaks(&f, None).unwrap(), vec![0], "no working folder: computed, not cached");
     }
 
     /// The converter: exact length for the ratio, pitch kept, and an error far below hearing.
@@ -1726,5 +1985,141 @@ mod tests {
         run(&mut e, &format!("project.export \"{}\" --bits 24", out.display())).unwrap();
         assert_eq!(ints(&out), ints(&cd), "at its own rate the file plays untouched");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn sine_stereo(rate: f64, hz: f64, frames: usize) -> Vec<f32> {
+        (0..2 * frames).map(|k| (0.5 * (2.0 * std::f64::consts::PI * hz * (k / 2) as f64 / rate).sin()) as f32).collect()
+    }
+
+    /// D-045: fades shape the clip where they say, smoothly, and nowhere else; a split keeps them
+    /// on the outer edges, so the sound does not change; a tempo change keeps their length in time.
+    #[test]
+    fn fades_shape_the_clip_edges_only() {
+        let (mut e, dir, inp) = project("fades");
+        let src = inp.join("dc.wav");
+        wav(&src, 48_000, 2, "24", &vec![0.5f32; 2 * 48_000]); // one second, both channels at 0.5
+        import_place(&mut e, &src, "Gtr", 0.0);
+        // 120 BPM: one beat is 24,000 frames. Fade in a quarter of a second, out half a second.
+        run(&mut e, "clip.fade #1 --in 0.5 --out 1").unwrap();
+        let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+        run(&mut e, &format!("project.export \"{}\" --bits 32f", a.display())).unwrap();
+        let x = floats(&a);
+        let l = |k: usize| x[2 * k];
+        assert_eq!(l(0), 0.0, "a fade in starts from silence");
+        assert!((l(6_000) - 0.25).abs() < 1e-6, "half way through the fade in: half level, {}", l(6_000));
+        assert!((1..12_000).all(|k| l(k) >= l(k - 1)), "the fade in only rises");
+        assert!((12_000..24_000).all(|k| l(k) == 0.5), "untouched between the fades");
+        assert!((l(35_999) - 0.25).abs() < 1e-6, "half way through the fade out, {}", l(35_999));
+        assert!((24_001..48_000).all(|k| l(k) <= l(k - 1)), "the fade out only falls");
+        assert_eq!(l(47_999), 0.0, "a fade out ends in silence");
+        assert_eq!(x[1], x[0], "both channels alike");
+
+        run(&mut e, "clip.split #1 1").unwrap();
+        let c = &e.project().clips;
+        assert_eq!((c[0].fade_in, c[0].fade_out, c[1].fade_in, c[1].fade_out), (480, 0, 0, 960), "the outer fades stay, none at the cut");
+        run(&mut e, &format!("project.export \"{}\" --bits 32f", b.display())).unwrap();
+        assert_eq!(floats(&b), x, "a split clip with fades sounds the same");
+
+        run(&mut e, "undo; project.tempo 60").unwrap();
+        let c = &e.project().clips[0];
+        assert_eq!((c.fade_in, c.fade_out), (240, 480), "a quarter and a half second at 60 BPM");
+        run(&mut e, "project.tempo 120").unwrap();
+        assert!(run(&mut e, "clip.fade #1 --in -1").is_err(), "a negative fade is refused");
+        run(&mut e, "clip.fade #1 --in 5").unwrap();
+        let c = &e.project().clips[0];
+        assert_eq!((c.fade_in, c.fade_out), (1920, 0), "a fade longer than the clip is shortened to fit, the other gives way");
+        run(&mut e, "track.add Keys --kind instrument; clip.add Keys 0 4").unwrap();
+        assert!(run(&mut e, "clip.fade #2 --in 1").is_err(), "MIDI clips have no fades");
+    }
+
+    /// D-045: a marked part is cut into its own clip, deleted, or faded, each as one undo step,
+    /// and cutting it alone changes nothing in the sound.
+    #[test]
+    fn marked_parts_split_delete_and_fade() {
+        let (mut e, dir, inp) = project("marked");
+        let src = inp.join("n.wav");
+        wav(&src, 48_000, 2, "24", &noise(2 * 48_000)); // one second: beats 0 to 2
+        import_place(&mut e, &src, "Gtr", 0.0);
+        let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+        run(&mut e, &format!("project.export \"{}\" --bits 32f", a.display())).unwrap();
+        let before = floats(&a);
+
+        let r = run(&mut e, "range.split #1 0.5 1.5").unwrap();
+        assert_eq!(e.project().clips.len(), 3);
+        let inside = r.data["inside"].as_array().unwrap().clone();
+        assert_eq!(inside.len(), 1);
+        let mid = e.project().clips.iter().find(|c| u64::from(c.id) == inside[0].as_u64().unwrap()).unwrap();
+        assert_eq!((mid.start, mid.length), (480, 960), "the marked half second is its own clip");
+        run(&mut e, &format!("project.export \"{}\" --bits 32f", b.display())).unwrap();
+        assert_eq!(floats(&b), before, "cutting changes nothing in the sound");
+        run(&mut e, "undo").unwrap();
+        assert_eq!(e.project().clips.len(), 1, "one undo step");
+
+        run(&mut e, "range.delete #1 0.5 1.5").unwrap();
+        assert_eq!(e.project().clips.len(), 2);
+        run(&mut e, &format!("project.export \"{}\" --bits 32f --end 2", b.display())).unwrap();
+        let after = floats(&b);
+        assert_eq!(&after[..2 * 12_000], &before[..2 * 12_000], "before the marked part: untouched");
+        assert!(after[2 * 12_000..2 * 36_000].iter().all(|v| *v == 0.0), "the marked part is silent");
+        assert_eq!(&after[2 * 36_000..], &before[2 * 36_000..], "after it: untouched, not moved");
+        run(&mut e, "undo").unwrap();
+
+        // Out: marked from half way to past the end, the clip fades out over its last half.
+        run(&mut e, "range.fade #1 1 3 out").unwrap();
+        assert_eq!(e.project().clips[0].fade_out, 960);
+        run(&mut e, "range.fade #1 0 0.5 in").unwrap();
+        assert_eq!(e.project().clips[0].fade_in, 480);
+        assert!(run(&mut e, "range.fade #1 0.5 1 in").is_err(), "no clip starts in the marked part");
+        assert!(run(&mut e, "range.delete #1 3 4").is_err(), "nothing to delete there");
+        assert!(run(&mut e, "range.split #1 1 0.5").is_err(), "the end must come after the start");
+        assert!(run(&mut e, "range.split #9 0 1").is_err(), "no such track");
+    }
+
+    /// D-045: an MP3 export is a real 320 kbps MP3 that decodes back to the mix, at 48 kHz at most.
+    #[test]
+    fn mp3_export_decodes_back_to_the_mix() {
+        let (mut e, dir, inp) = project("mp3");
+        let src = inp.join("sine.wav");
+        wav(&src, 48_000, 2, "24", &sine_stereo(48_000.0, 440.0, 96_000)); // two seconds
+        import_place(&mut e, &src, "Gtr", 0.0);
+        let out = dir.join("song.mp3");
+        let r = run(&mut e, &format!("project.export \"{}\"", out.display())).unwrap();
+        assert_eq!(r.data["rate"], 48_000);
+        assert_eq!(r.data["format"], "MP3, 320 kbps");
+        let bytes = std::fs::metadata(&out).unwrap().len();
+        assert!((80_000..90_000).contains(&bytes), "2 s at 320 kbps is 80,000 bytes plus a few frames: {bytes}");
+        let (ch, rate) = decode_file(&out).unwrap();
+        assert_eq!((rate, ch.len()), (48_000, 2));
+        assert_eq!(ch[0].len(), 96_000, "the LAME tag lets the decoder trim the padding: exactly the mix's length");
+        let peak = ch[0].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((peak - 0.5).abs() < 0.03, "a 0.5 sine comes back near 0.5: {peak}");
+        assert!(!dir.join("song.mp3.part").exists(), "no half-file left behind");
+        assert!(run(&mut e, &format!("project.export \"{}\" --rate 96000", out.display())).is_err(), "an MP3 cannot hold 96 kHz");
+    }
+
+    /// D-045: an export at another rate is converted cleanly and keeps its length exactly.
+    #[test]
+    fn export_converts_to_the_rate_asked_for() {
+        let (mut e, dir, inp) = project("rate");
+        let src = inp.join("sine.wav");
+        wav(&src, 48_000, 2, "24", &sine_stereo(48_000.0, 1000.0, 48_000)); // one second
+        import_place(&mut e, &src, "Gtr", 0.0);
+        let out = dir.join("hi.wav");
+        let r = run(&mut e, &format!("project.export \"{}\" --bits 32f --rate 192000", out.display())).unwrap();
+        assert_eq!(r.data["rate"], 192_000);
+        assert_eq!(hound::WavReader::open(&out).unwrap().spec().sample_rate, 192_000);
+        let x = floats(&out);
+        assert_eq!(x.len(), 2 * 192_000, "one second stays one second");
+        let want = sine_stereo(192_000.0, 1000.0, 192_000);
+        let (mut err, mut sig) = (0.0f64, 0.0f64);
+        for k in 2 * 20_000..2 * 172_000 {
+            err += (f64::from(x[k]) - f64::from(want[k])).powi(2);
+            sig += f64::from(want[k]).powi(2);
+        }
+        let snr = 10.0 * (sig / err).log10();
+        assert!(snr > 100.0, "the converted sine is off by more than -100 dB: {snr:.1} dB");
+        run(&mut e, &format!("project.export \"{}\" --bits 24 --rate 44100", out.display())).unwrap();
+        assert_eq!(ints(&out).len(), 2 * 44_100);
+        assert!(run(&mut e, &format!("project.export \"{}\" --rate 50000", out.display())).is_err(), "only the listed rates");
     }
 }

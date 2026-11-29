@@ -25,6 +25,9 @@ $saveRoot = Join-Path ([IO.Path]::GetTempPath()) "crucible-gui-test-$PID"
 New-Item -ItemType Directory -Force $saveRoot | Out-Null
 $env:CRUCIBLE_TEST_PICK_FILES = $cd
 $env:CRUCIBLE_TEST_PICK_FOLDER = $saveRoot
+# The window's per-user files (projects' working files, unsaved projects' audio, D-046) go to a
+# folder of the test's own, so the real per-user folder is left alone.
+$env:CRUCIBLE_DATA_DIR = "$saveRoot-data"
 # Plugins (D-044): the window looks for them in a folder of the test's own, holding the test
 # instrument (crates\crucible-test-synth, built here if it is not), and keeps its plugin list in
 # a file of the test's own. The machine's real plugins and its real list are left alone.
@@ -44,15 +47,26 @@ try {
   # The window's process id: the last check asks it to close, as the title bar's X does.
   node (Join-Path $PSScriptRoot 'gui-test.mjs') "$Port" $freeze $cd "$($app.Id)" $saveRoot $log
   $code = $LASTEXITCODE
+  # Started with a project file, as a double-click on a .crucible file starts it (D-046): the
+  # window has to open it. The project is the one the run above saved.
+  $proj = Join-Path $saveRoot 'Test Song\Test Song.crucible'
+  if (Test-Path $proj) {
+    if (-not $app.HasExited) { [void]$app.CloseMainWindow(); if (-not $app.WaitForExit(4000)) { Stop-Process -Id $app.Id -Force; [void]$app.WaitForExit(4000) } }
+    $app = Start-Process -FilePath $Exe -ArgumentList "`"$proj`"" -PassThru
+    node (Join-Path $PSScriptRoot 'gui-test-startup.mjs') "$Port" 'Test Song'
+    if ($LASTEXITCODE) { $code = 1 }
+  } elseif ($cd) { 'FAIL  started with a project file: the run saved no project to start with'; $code = 1 }
 } finally {
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
   $env:CRUCIBLE_TEST_PICK_FILES = $null
   $env:CRUCIBLE_TEST_PICK_FOLDER = $null
+  $env:CRUCIBLE_DATA_DIR = $null
   $env:CRUCIBLE_VST3_PATH = $null
   $env:CRUCIBLE_PLUGIN_CATALOG = $null
   if (-not $app.HasExited) { [void]$app.CloseMainWindow(); if (-not $app.WaitForExit(4000)) { Stop-Process -Id $app.Id -Force; [void]$app.WaitForExit(4000) } }
   Remove-Item -Recurse -Force $saveRoot -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $plugins -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force "$saveRoot-data" -ErrorAction SilentlyContinue
 }
 if (Test-Path $log) {
   $bad = Select-String -Path $log -CaseSensitive -Pattern ' ERROR E9003 | PANIC | CRASH ' | Select-Object -First 5

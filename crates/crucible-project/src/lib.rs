@@ -1,12 +1,22 @@
 //! Project store: the project model as plain data, and its files.
 //!
-//! A project is a folder (docs/02-architecture.md, "Project store"):
+//! A project is one file with its audio beside it (D-046; docs/02-architecture.md, "Project
+//! store"):
 //!
 //! ```text
 //! MySong/
-//!   project.json    the model, human-readable, with a format number
-//!   journal.log     commands since the last save, one per line, for crash recovery
+//!   MySong.crucible   the model, human-readable JSON with a format number, and the plugins'
+//!                     settings inside it (base64). The file's name is the project's name.
+//!   audio/            the audio files its clips play
 //! ```
+//!
+//! Working files are kept out of sight in the per-user folder, `projects/<key>/` ([`side_dir`]):
+//! `journal.log` (commands since the last save, one per line, for crash recovery), the waveform
+//! cache and the plugins' settings as loose files. Losing them loses nothing that was saved.
+//!
+//! Before format 8 a project was a folder holding `project.json`, `journal.log`, `plugin-state/`
+//! and `cache/`. Such a folder still opens; its first save writes the one file and moves the old
+//! files into [`OLD_LAYOUT_DIR`] there.
 //!
 //! Rules this file keeps:
 //! - **Plain data.** `Project` is a struct of values. No behaviour beyond small helpers; the
@@ -35,11 +45,21 @@ use std::sync::Arc;
 /// carry their file's length and rate (`frames`, `rate`); an older build would drop them.
 /// 4: tracks carry effects. 5: the project carries where it ends (`end`). 6: instrument tracks
 /// carry their plugin and which keyboards play them (`instrument`, `input`, `input_channel`).
-pub const FORMAT: u32 = 6;
-/// Folder in a project for plugin settings, one file per instrument.
+/// 7: audio clips carry fades (`fade_in`, `fade_out`); an older build would play them without.
+/// 8: the project is one `<name>.crucible` file with the plugins' settings inside (D-046).
+pub const FORMAT: u32 = 8;
+/// A project file's extension.
+pub const EXTENSION: &str = "crucible";
+/// Folder for plugin settings as loose files, one per instrument: in the working folder
+/// ([`side_dir`]) since format 8, in the project folder before.
 pub const STATE_DIR: &str = "plugin-state";
+/// The project file of the layout before format 8.
 pub const PROJECT_FILE: &str = "project.json";
 pub const JOURNAL_FILE: &str = "journal.log";
+/// Where the first save in the new layout moves an old layout's files, inside the project folder.
+pub const OLD_LAYOUT_DIR: &str = "before one-file projects";
+const STATES_KEY: &str = "plugin_states";
+const SIDE_NOTE: &str = "which project.txt";
 
 /// Musical time resolution: ticks per quarter note. Positions are whole ticks, never floats, so
 /// edits never drift. 960 divides by 2, 3, 4, 5, 6, 8, 10, 12, 15 and 16.
@@ -93,7 +113,25 @@ pub struct Clip {
     /// Where the visible part begins inside the content, in ticks. Never below zero.
     pub offset: i64,
     pub gain_db: f64,
+    /// Fade in from the clip's left edge and fade out to its right edge, in ticks. Audio clips
+    /// only; together never longer than the clip.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub fade_in: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub fade_out: i64,
     pub content: Content,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+impl Clip {
+    /// Shorten the fades, if needed, so they fit the clip: the fade out keeps its length first.
+    pub fn fit_fades(&mut self) {
+        self.fade_out = self.fade_out.clamp(0, self.length.max(0));
+        self.fade_in = self.fade_in.clamp(0, (self.length - self.fade_out).max(0));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -290,6 +328,12 @@ impl Project {
         if !c.gain_db.is_finite() {
             return Err(format!("clip #{} has an invalid gain", c.id));
         }
+        if c.fade_in < 0 || c.fade_out < 0 || c.fade_in + c.fade_out > c.length {
+            return Err(format!("clip #{}'s fades would be longer than the clip", c.id));
+        }
+        if !c.is_audio() && (c.fade_in != 0 || c.fade_out != 0) {
+            return Err(format!("clip #{} is a MIDI clip: fades are for audio clips", c.id));
+        }
         match &c.content {
             Content::Audio { source_length, .. } if c.offset + c.length > *source_length => {
                 Err(format!("clip #{} would run past the end of its audio", c.id))
@@ -360,25 +404,86 @@ impl Project {
     }
 }
 
-/// The project file inside a folder. Also accepts a path to the file itself.
-pub fn project_file(path: &Path) -> PathBuf {
-    if path.file_name().is_some_and(|n| n == PROJECT_FILE) { path.to_path_buf() } else { path.join(PROJECT_FILE) }
+/// A project read from disk.
+#[derive(Debug)]
+pub struct Loaded {
+    pub project: Project,
+    /// The file it was read from: `<name>.crucible`, or an old folder's `project.json`.
+    pub file: PathBuf,
+    /// Each instrument's settings, by the name the project knows them under.
+    pub states: States,
+    /// Read from the layout before format 8 (`project.json` and loose files in the folder).
+    pub old_layout: bool,
 }
 
-/// The project folder for a path that may name the folder or the file inside it.
-pub fn project_folder(path: &Path) -> PathBuf {
-    if path.file_name().is_some_and(|n| n == PROJECT_FILE) {
-        path.parent().map(Path::to_path_buf).unwrap_or_default()
-    } else {
-        path.to_path_buf()
+/// Plugin settings by name (`track-3.vststate`): each plugin's own bytes, never looked into.
+pub type States = std::collections::BTreeMap<String, Vec<u8>>;
+
+fn is_project_file(p: &Path) -> bool {
+    p.extension().is_some_and(|x| x.eq_ignore_ascii_case(EXTENSION))
+}
+
+/// The project files (`*.crucible`) in a folder.
+fn project_files(folder: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && is_project_file(p)).collect();
+    found.sort();
+    found
+}
+
+/// The file to read for a path that names a project file, a project's folder, or an old
+/// folder's `project.json`.
+pub fn find(path: &Path) -> Result<PathBuf, DawError> {
+    let none = |why: &str| DawError::new(Code::ProjectReadFailed, format!("{}: {why}", path.display()));
+    if !path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    let mut found = project_files(path);
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 if path.join(PROJECT_FILE).is_file() => Ok(path.join(PROJECT_FILE)),
+        0 => Err(none("there is no Crucible project in this folder")),
+        // A folder may hold several; the one named after the folder is the folder's own.
+        _ => {
+            let own = path.file_name().map(|n| path.join(format!("{}.{EXTENSION}", n.to_string_lossy())));
+            own.filter(|o| found.contains(o)).ok_or_else(|| none("this folder holds several projects: open one of the .crucible files"))
+        }
     }
 }
 
-pub fn load(path: &Path) -> Result<Project, DawError> {
-    let file = project_file(path);
+/// The folder a project file is in: its audio lives in `audio` there.
+pub fn project_folder(path: &Path) -> PathBuf {
+    if path.is_dir() { path.to_path_buf() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() }
+}
+
+/// Where a project's file goes in a folder: `<name>.crucible`.
+pub fn file_in(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{name}.{EXTENSION}"))
+}
+
+/// The out-of-sight folder for a saved project's working files (D-046): its crash journal, its
+/// waveform cache and its plugins' settings as loose files. `<per-user folder>/projects/<key>`,
+/// where the key is made from the project file's full path, so a copy of a project made in the
+/// file manager never shares it. `None` on a system with no per-user folder.
+pub fn side_dir(file: &Path) -> Option<PathBuf> {
+    let full = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    // FNV-1a, written out: the key must not change between versions of Rust or of Crucible.
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in full.to_string_lossy().to_lowercase().replace('\\', "/").bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let dir = crucible_diagnostics::data_dir()?.join("projects").join(format!("{h:016x}"));
+    // A note for people, and for telling which project a folder belongs to. Best effort.
+    if std::fs::create_dir_all(&dir).is_ok() && !dir.join(SIDE_NOTE).exists() {
+        let _ = std::fs::write(dir.join(SIDE_NOTE), format!("Crucible's working files for {}\n", full.display()));
+    }
+    Some(dir)
+}
+
+pub fn load(path: &Path) -> Result<Loaded, DawError> {
+    let file = find(path)?;
     let fail = |why: String| DawError::new(Code::ProjectReadFailed, format!("{}: {why}", file.display()));
     let text = std::fs::read_to_string(&file).map_err(|e| fail(e.to_string()))?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| fail(format!("not valid JSON ({e})")))?;
+    let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| fail(format!("not valid JSON ({e})")))?;
     let format = value.get("format").and_then(|f| f.as_u64()).ok_or_else(|| fail("no format number".into()))?;
     if format > u64::from(FORMAT) {
         return Err(DawError::new(
@@ -386,31 +491,54 @@ pub fn load(path: &Path) -> Result<Project, DawError> {
             format!("{} is format {format}; this build reads up to format {FORMAT}", file.display()),
         ));
     }
+    let old_layout = !is_project_file(&file);
+    let mut states = States::new();
+    if let Some(serde_json::Value::Object(inside)) = value.as_object_mut().and_then(|o| o.remove(STATES_KEY)) {
+        for (name, text) in inside {
+            let bytes = text.as_str().and_then(base64::decode).ok_or_else(|| fail(format!("the plugin settings '{name}' are damaged")))?;
+            states.insert(name, bytes);
+        }
+    }
     let mut project: Project = serde_json::from_value(value).map_err(|e| fail(e.to_string()))?;
     project.validate().map_err(fail)?;
     // Older files are upgraded in memory, so the next save writes this build's format number.
     // Before 2026-11-22 the old number was written back, which would have let an older build
     // open (and silently drop) data it does not know.
     project.format = FORMAT;
-    Ok(project)
+    if old_layout {
+        // Before format 8 the settings were loose files in the folder.
+        let dir = project_folder(&file).join(STATE_DIR);
+        for name in project.tracks.iter().filter_map(|t| t.instrument.as_ref()?.state.clone()) {
+            if let Ok(bytes) = std::fs::read(dir.join(&name)) {
+                states.insert(name, bytes);
+            }
+        }
+    } else if let Some(stem) = file.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty()) {
+        // The file is the project: renaming it in the file manager renames the project.
+        project.name = stem;
+    }
+    Ok(Loaded { project, file, states, old_layout })
 }
 
-/// Save atomically into `folder`, creating it if needed. Refuses a non-empty folder that is not
-/// already a Crucible project, so a typo cannot scatter files into an unrelated folder.
-pub fn save(project: &Project, folder: &Path) -> Result<(), DawError> {
+/// Save atomically as `<name>.crucible` in `folder`, creating it if needed. Refuses a non-empty
+/// folder that is not already a Crucible project, so a typo cannot scatter files into an
+/// unrelated folder. Returns the file written.
+pub fn save(project: &Project, folder: &Path, states: &States) -> Result<PathBuf, DawError> {
     check_target(folder)?;
-    write(project, folder)
+    let file = file_in(folder, &project.name);
+    write(project, &file, states)?;
+    Ok(file)
 }
 
-/// Whether a project may be saved into `folder`: one that does not exist yet, an empty one, or a
-/// Crucible project.
+/// Whether a project may be saved into `folder`: one that does not exist yet, an empty one, or
+/// one that holds a Crucible project (of either layout).
 pub fn check_target(folder: &Path) -> Result<(), DawError> {
     let fail = |why: String| DawError::new(Code::ProjectSaveFailed, format!("{}: {why}", folder.display()));
     if folder.exists() {
         if !folder.is_dir() {
             return Err(fail("exists and is not a folder".into()));
         }
-        let is_project = folder.join(PROJECT_FILE).exists();
+        let is_project = folder.join(PROJECT_FILE).exists() || !project_files(folder).is_empty();
         let empty = std::fs::read_dir(folder).map_err(|e| fail(e.to_string()))?.next().is_none();
         if !is_project && !empty {
             return Err(fail("the folder already holds other files and is not a Crucible project".into()));
@@ -419,12 +547,21 @@ pub fn check_target(folder: &Path) -> Result<(), DawError> {
     Ok(())
 }
 
-/// Write `project.json` atomically into `folder`, creating it if needed. [`check_target`] first.
-pub fn write(project: &Project, folder: &Path) -> Result<(), DawError> {
-    let fail = |why: String| DawError::new(Code::ProjectSaveFailed, format!("{}: {why}", folder.display()));
-    std::fs::create_dir_all(folder).map_err(|e| fail(format!("creating the folder: {e}")))?;
-    let json = serde_json::to_string_pretty(project).map_err(|e| fail(e.to_string()))?;
-    let tmp = folder.join(format!("{PROJECT_FILE}.tmp"));
+/// Write the project file atomically, creating its folder if needed: the model as readable JSON,
+/// then the plugins' settings as base64 under `plugin_states`. [`check_target`] first.
+pub fn write(project: &Project, file: &Path, states: &States) -> Result<(), DawError> {
+    let fail = |why: String| DawError::new(Code::ProjectSaveFailed, format!("{}: {why}", file.display()));
+    let folder = project_folder(file);
+    std::fs::create_dir_all(&folder).map_err(|e| fail(format!("creating the folder: {e}")))?;
+    let mut value = serde_json::to_value(project).map_err(|e| fail(e.to_string()))?;
+    if !states.is_empty()
+        && let Some(o) = value.as_object_mut()
+    {
+        let inside: serde_json::Map<String, serde_json::Value> = states.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(base64::encode(v)))).collect();
+        o.insert(STATES_KEY.into(), serde_json::Value::Object(inside));
+    }
+    let json = serde_json::to_string_pretty(&value).map_err(|e| fail(e.to_string()))?;
+    let tmp = folder.join(format!("{}.tmp", file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     let write = || -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(json.as_bytes())?;
@@ -433,12 +570,75 @@ pub fn write(project: &Project, folder: &Path) -> Result<(), DawError> {
         Ok(())
     };
     write().map_err(|e| fail(format!("writing {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, folder.join(PROJECT_FILE)).map_err(|e| fail(format!("replacing {PROJECT_FILE}: {e}")))?;
+    std::fs::rename(&tmp, file).map_err(|e| fail(format!("replacing the project file: {e}")))?;
     Ok(())
 }
 
+/// After a project from the old layout was saved as one file: move what the old layout left in
+/// the folder (`project.json`, its journal, `plugin-state`, `cache`) into [`OLD_LAYOUT_DIR`]
+/// there. Nothing is deleted. Returns what could not be moved, in words.
+pub fn retire_old_layout(folder: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    let old: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        name == PROJECT_FILE || name == JOURNAL_FILE || name == STATE_DIR || name == "cache" || (name.starts_with("journal-set-aside-") && name.ends_with(".log"))
+    }).collect();
+    if old.is_empty() {
+        return problems;
+    }
+    let keep = folder.join(OLD_LAYOUT_DIR);
+    if let Err(e) = std::fs::create_dir_all(&keep) {
+        return vec![format!("{}: {e}", keep.display())];
+    }
+    for p in old {
+        let to = keep.join(p.file_name().unwrap_or_default());
+        if let Err(e) = std::fs::rename(&p, &to) {
+            problems.push(format!("{} could not be moved to {}: {e}", p.display(), keep.display()));
+        }
+    }
+    problems
+}
+
+/// Base64 (RFC 4648, with padding) for the plugin settings inside a project file. Twenty lines
+/// instead of a dependency.
+mod base64 {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for c in bytes.chunks(3) {
+            let n = u32::from(c[0]) << 16 | u32::from(*c.get(1).unwrap_or(&0)) << 8 | u32::from(*c.get(2).unwrap_or(&0));
+            for k in 0..4 {
+                out.push(if k <= c.len() { ABC[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    pub fn decode(text: &str) -> Option<Vec<u8>> {
+        let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if clean.len() % 4 != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+        for q in clean.chunks(4) {
+            let pad = q.iter().rev().take_while(|b| **b == b'=').count();
+            if pad > 2 || q[..4 - pad].contains(&b'=') {
+                return None;
+            }
+            let mut n = 0u32;
+            for b in q {
+                n = n << 6 | if *b == b'=' { 0 } else { ABC.iter().position(|a| a == b)? as u32 };
+            }
+            out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+        }
+        Some(out)
+    }
+}
+
 /// Append-only list of the commands applied since the last save. Each line is flushed to the
-/// operating system as it is written, so it survives a crash of the program.
+/// operating system as it is written, so it survives a crash of the program. `folder` in these
+/// functions is the project's working folder ([`side_dir`]).
 pub struct Journal {
     file: File,
 }
@@ -523,11 +723,81 @@ mod tests {
         let mut p = Project { name: "Song".into(), ..Default::default() };
         p.add_track("Piano".into(), TrackKind::Instrument);
         p.tracks[0].pan = -0.5;
-        save(&p, &dir).unwrap();
-        assert!(!dir.join("project.json.tmp").exists());
-        assert_eq!(load(&dir).unwrap(), p);
-        assert_eq!(load(&dir.join(PROJECT_FILE)).unwrap(), p);
-        save(&p, &dir).unwrap(); // overwrite in place
+        let file = save(&p, &dir, &States::new()).unwrap();
+        assert_eq!(file, dir.join("Song.crucible"));
+        assert!(!dir.join("Song.crucible.tmp").exists());
+        assert_eq!(load(&dir).unwrap().project, p, "by its folder");
+        let back = load(&file).unwrap();
+        assert!(back.project == p && back.file == file && !back.old_layout && back.states.is_empty(), "by its file");
+        save(&p, &dir, &States::new()).unwrap(); // overwrite in place
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-046: the file is the project. Plugin settings travel inside it, byte for byte; renaming
+    /// the file renames the project; a folder with several projects opens the one asked for.
+    #[test]
+    fn one_file_holds_the_project_and_its_plugin_settings() {
+        let dir = temp("onefile");
+        let mut p = Project { name: "Song".into(), ..Default::default() };
+        p.add_track("Keys".into(), TrackKind::Instrument);
+        let mut states = States::new();
+        states.insert("track-1.vststate".into(), (0..=255u8).chain([0, 255, 7]).collect());
+        states.insert("track-2.vststate".into(), Vec::new());
+        states.insert("track-3.vststate".into(), vec![1]);
+        states.insert("track-4.vststate".into(), vec![1, 2]);
+        let file = save(&p, &dir, &states).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("{\n") && text.contains("\"name\": \"Song\""), "readable JSON");
+        assert_eq!(load(&file).unwrap().states, states, "settings come back byte for byte");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing else is written beside it");
+
+        let renamed = dir.join("Song v2.crucible");
+        std::fs::rename(&file, &renamed).unwrap();
+        assert_eq!(load(&dir).unwrap().project.name, "Song v2", "the file's name is the project's name");
+        save(&p, &dir, &States::new()).unwrap();
+        assert_eq!(load(&dir).unwrap_err().code, Code::ProjectReadFailed, "two projects in a folder named after neither: say which");
+        assert_eq!(load(&renamed).unwrap().project.name, "Song v2");
+
+        let a = side_dir(&file).unwrap();
+        assert_eq!(side_dir(&file).unwrap(), a, "the working folder of a file is always the same one");
+        assert_ne!(side_dir(&renamed).unwrap(), a, "and never shared with another file");
+        assert!(a.join(SIDE_NOTE).is_file());
+        for d in [a, side_dir(&renamed).unwrap()] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-046: a folder from before format 8 still opens, settings and all, and its old files are
+    /// moved aside, not deleted, once it has been saved as one file.
+    #[test]
+    fn an_old_folder_opens_and_is_tidied_after_saving() {
+        let dir = temp("oldlayout");
+        std::fs::create_dir_all(dir.join(STATE_DIR)).unwrap();
+        std::fs::create_dir_all(dir.join("cache").join("peaks")).unwrap();
+        std::fs::create_dir_all(dir.join("audio")).unwrap();
+        let mut p = Project { name: "Old".into(), format: 7, ..Default::default() };
+        p.add_track("Keys".into(), TrackKind::Instrument);
+        p.tracks[0].instrument = Some(Instrument { class_id: "AB".into(), name: "Synth".into(), vendor: "V".into(), version: String::new(), state: Some("track-1.vststate".into()) });
+        std::fs::write(dir.join(PROJECT_FILE), serde_json::to_string_pretty(&p).unwrap()).unwrap();
+        std::fs::write(dir.join(STATE_DIR).join("track-1.vststate"), [9u8, 8, 7]).unwrap();
+        std::fs::write(dir.join(JOURNAL_FILE), "").unwrap();
+        std::fs::write(dir.join("audio").join("a.wav"), "x").unwrap();
+
+        let old = load(&dir).unwrap();
+        assert!(old.old_layout && old.file == dir.join(PROJECT_FILE) && old.project.format == FORMAT);
+        assert_eq!(old.states.get("track-1.vststate"), Some(&vec![9u8, 8, 7]));
+        assert_eq!(load(&dir.join(PROJECT_FILE)).unwrap().project.name, "Old", "the old file's own path still opens it");
+
+        let file = save(&old.project, &dir, &old.states).unwrap();
+        assert!(retire_old_layout(&dir).is_empty());
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["Old.crucible", "audio", OLD_LAYOUT_DIR], "one file, its audio, and the old files kept aside");
+        assert!(dir.join(OLD_LAYOUT_DIR).join(PROJECT_FILE).is_file() && dir.join(OLD_LAYOUT_DIR).join(STATE_DIR).join("track-1.vststate").is_file());
+        let new = load(&dir).unwrap();
+        assert!(!new.old_layout && new.file == file && new.states == old.states && new.project == old.project);
+        assert!(retire_old_layout(&dir).is_empty(), "nothing left to move the second time");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -537,22 +807,25 @@ mod tests {
         let mut p = Project::default();
         let t = p.add_track("Keys".into(), TrackKind::Instrument);
         let notes = vec![Note { pitch: 60, start: 0, length: PPQ, velocity: 100 }];
-        let clip = Clip { id: 0, track: t, name: "A".into(), start: 4 * PPQ, length: 8 * PPQ, offset: 0, gain_db: 0.0, content: Content::Midi { notes } };
+        let clip = Clip { id: 0, track: t, name: "A".into(), start: 4 * PPQ, length: 8 * PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes } };
         p.check_clip(&clip).unwrap();
         p.add_clip(clip);
-        save(&p, &dir).unwrap();
-        assert_eq!(load(&dir).unwrap(), p);
+        save(&p, &dir, &States::new()).unwrap();
+        assert_eq!(load(&dir).unwrap().project, p);
 
         // An audio clip may not go on an instrument track.
         let audio = Content::Audio { source: "x.wav".into(), source_length: 10, frames: 0, rate: 0 };
-        let bad = Clip { id: 9, track: t, name: "x".into(), start: 0, length: 10, offset: 0, gain_db: 0.0, content: audio };
+        let bad = Clip { id: 9, track: t, name: "x".into(), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: audio };
         assert!(p.check_clip(&bad).unwrap_err().contains("audio clip"));
 
+        let old_dir = temp("format1");
+        std::fs::create_dir_all(&old_dir).unwrap();
         let old = r#"{"format":1,"name":"Old","sample_rate":48000,"tempo_bpm":120.0,"time_signature":[4,4],"master_gain_db":0.0,"tracks":[],"next_track_id":1}"#;
-        std::fs::write(dir.join(PROJECT_FILE), old).unwrap();
-        let p1 = load(&dir).unwrap();
-        assert!(p1.clips.is_empty() && p1.next_clip_id == 1);
+        std::fs::write(old_dir.join(PROJECT_FILE), old).unwrap();
+        let p1 = load(&old_dir).unwrap().project;
+        assert!(p1.clips.is_empty() && p1.next_clip_id == 1 && p1.name == "Old");
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&old_dir);
     }
 
     #[test]
@@ -560,19 +833,27 @@ mod tests {
         let dir = temp("foreign");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("notes.txt"), "mine").unwrap();
-        assert_eq!(save(&Project::default(), &dir).unwrap_err().code, Code::ProjectSaveFailed);
+        assert_eq!(save(&Project::default(), &dir, &States::new()).unwrap_err().code, Code::ProjectSaveFailed);
+        assert_eq!(load(&dir).unwrap_err().code, Code::ProjectReadFailed, "no project in the folder");
 
-        std::fs::write(dir.join(PROJECT_FILE), r#"{"format": 99}"#).unwrap();
+        let file = dir.join("X.crucible");
+        std::fs::write(&file, r#"{"format": 99}"#).unwrap();
         assert_eq!(load(&dir).unwrap_err().code, Code::ProjectTooNew);
-        std::fs::write(dir.join(PROJECT_FILE), "{ not json").unwrap();
+        std::fs::write(&file, "{ not json").unwrap();
         assert_eq!(load(&dir).unwrap_err().code, Code::ProjectReadFailed);
 
         let mut bad = Project::default();
         bad.add_track("A".into(), TrackKind::Audio);
         bad.next_track_id = 1;
-        std::fs::write(dir.join(PROJECT_FILE), serde_json::to_string(&bad).unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_string(&bad).unwrap()).unwrap();
         let e = load(&dir).unwrap_err();
         assert!(e.code == Code::ProjectReadFailed && e.message.contains("next_track_id"), "{e}");
+
+        let mut damaged = serde_json::to_value(Project::default()).unwrap();
+        damaged["plugin_states"] = serde_json::json!({ "track-1.vststate": "not base64!" });
+        std::fs::write(&file, damaged.to_string()).unwrap();
+        let e = load(&dir).unwrap_err();
+        assert!(e.code == Code::ProjectReadFailed && e.message.contains("damaged"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

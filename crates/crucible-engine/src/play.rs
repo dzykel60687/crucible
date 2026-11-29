@@ -1572,6 +1572,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Q23 (2026-11-28): a whole-song export does not cut an instrument that is still ringing
+    /// two seconds after its last note. It plays on until the sound is gone; one that never
+    /// stops is cut after a minute, and says so.
+    #[test]
+    fn an_export_lets_an_instrument_ring_out() {
+        let mut e = band();
+        let dir = std::env::temp_dir().join(format!("crucible-play-ring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = |name: &str| format!("\"{}\"", dir.join(name).display().to_string().replace('\\', "/"));
+        // Key 5 is in the test instrument's bottom octave: released at beat 1 (frame 24,000), it
+        // falls 60 dB in five seconds, so it is under -96 dBFS about 6.8 s after that.
+        run(&mut e, "clip.add Keys 0 1; note.add 1 5 0 1");
+        let r = run(&mut e, &format!("project.export {} --bits 32f", out("ring.wav")));
+        let x: Vec<f32> = hound::WavReader::open(dir.join("ring.wav")).unwrap().samples::<f32>().map(Result::unwrap).collect();
+        let frames = x.len() / 2;
+        assert!((395_000..=410_000).contains(&frames), "the export runs on until a second after the ring has gone: {frames} frames");
+        assert!(r.data["ring_seconds"].as_f64().unwrap() > 5.0 && r.data["ring_cut"] == false, "{}", r.data);
+        let peak = |from: usize, to: usize| x[2 * from..2 * to].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak(120_000, 130_000) > 0.005, "it still sounds where the export used to stop: {}", peak(120_000, 130_000));
+        assert!(peak(frames - 40_000, frames) < 1.6e-5, "the file ends in what counts as silence: {}", peak(frames - 40_000, frames));
+
+        // An explicit end is obeyed as before.
+        let r = run(&mut e, &format!("project.export {} --bits 32f --end 4", out("cut.wav")));
+        assert_eq!(r.data["frames"], 96_000);
+
+        // Key 0 never stops: the export gives up a minute after the song's end, with a warning.
+        run(&mut e, "note.edit 1 5 0 --to-pitch 0");
+        let r = run(&mut e, &format!("project.export {} --bits 32f", out("drone.wav")));
+        assert_eq!(r.data["frames"], 120_000 + 60 * 48_000, "{}", r.text);
+        assert!(r.data["ring_cut"] == true && r.text.contains("W5025"), "{}", r.text);
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_instrument_keeps_its_settings_through_save_open_and_undo() {
         let mut e = band();
@@ -1600,10 +1635,12 @@ mod tests {
         run(&mut e, "undo");
         assert!((level(&mut e) - KEY / 2.0).abs() < 0.005, "undo brought the plugin back without its settings");
 
-        // Saved, closed, opened: the settings come from the project's folder.
+        // Saved, closed, opened: the settings are inside the project's one file (D-046).
         run(&mut e, &format!("project.save {}", q(dir.join("song"))));
-        let file = e.project().tracks[0].instrument.as_ref().unwrap().state.clone().expect("the project names the settings file");
-        assert_eq!(std::fs::read(dir.join("song").join(crucible_project::STATE_DIR).join(&file)).unwrap(), state);
+        let file = e.project().tracks[0].instrument.as_ref().unwrap().state.clone().expect("the project names the settings");
+        let project_file = e.file().unwrap().to_path_buf();
+        assert_eq!(crucible_project::load(&project_file).unwrap().states.get(&file), Some(&state), "the settings are in the project's file");
+        assert_eq!(std::fs::read_dir(dir.join("song")).unwrap().count(), 1, "nothing but the project's file is written into its folder");
         assert!(!e.is_dirty());
         run(&mut e, "project.new --discard");
         assert!(!e.rack.any_loaded(), "the old project's plugin is still loaded");
@@ -1611,14 +1648,14 @@ mod tests {
         assert!((level(&mut e) - KEY / 2.0).abs() < 0.005, "the settings did not come back with the project");
 
         // A machine without the plugin: the track says so, and a save elsewhere keeps the settings.
-        let json = std::fs::read_to_string(dir.join("song/project.json")).unwrap();
+        let json = std::fs::read_to_string(&project_file).unwrap();
         let id = e.project().tracks[0].instrument.as_ref().unwrap().class_id.clone();
-        std::fs::write(dir.join("song/project.json"), json.replace(&id, "00000000000000000000000000000BAD")).unwrap();
+        std::fs::write(&project_file, json.replace(&id, "00000000000000000000000000000BAD")).unwrap();
         run(&mut e, &format!("project.new --discard; project.open {}", q(dir.join("song"))));
         let status = run(&mut e, "instrument.status");
         assert_eq!(status.data["instruments"][0]["state"], "missing", "{}", status.text);
         run(&mut e, &format!("project.save {}", q(dir.join("copy"))));
-        assert_eq!(std::fs::read(dir.join("copy").join(crucible_project::STATE_DIR).join(&file)).unwrap(), state, "the missing plugin's settings were not kept");
+        assert_eq!(crucible_project::load(&dir.join("copy")).unwrap().states.get(&file), Some(&state), "the missing plugin's settings were not kept");
 
         // A plugin that is not there at all is refused, and the track stays as it was.
         let err = e.execute(&["instrument.set".into(), "Keys".into(), "no such plugin".into()]).unwrap_err();

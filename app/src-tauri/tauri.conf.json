@@ -31,6 +31,14 @@
       "msi"
     ],
     "publisher": "Crucible",
+    "fileAssociations": [
+      {
+        "ext": ["crucible"],
+        "name": "Crucible project",
+        "description": "Crucible project",
+        "role": "Editor"
+      }
+    ],
     "category": "Music",
     "shortDescription": "Crucible, a small digital audio workstation",
     "icon": [

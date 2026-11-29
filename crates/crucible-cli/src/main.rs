@@ -28,7 +28,8 @@ Crucible: command line
 
 Global options, before the command:
   --json               print one JSON object per command on stdout (for scripts and tests)
-  --project <folder>   open this project first, and save it afterwards if anything changed
+  --project <file>     open this project first (its .crucible file, or its folder), and save it
+                       afterwards if anything changed
 
 Examples:
   crucible diag

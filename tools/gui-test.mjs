@@ -9,7 +9,7 @@
 // PLATFORM: any (Node 22 or later). The window's debugging port is WebView2's on Windows; the
 // same protocol is offered by WebKitGTK and WKWebView inspectors when the ports start.
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 // The window's process id, the folder the folder picker "chooses" in this run (gui-test.ps1 puts
@@ -333,6 +333,17 @@ if (cdFile && saveRoot) {
   check('playback stops by itself at the end of the song', !(await js(`document.getElementById('t-play').classList.contains('on')`)) && (await status()).playing === false, await position())
   check('...with the playhead at the end (the file is 2.0 s long)', (await position()) === '0:02.0', await position())
   if ((await status()).playing) await exec('transport.stop')
+  // Peak over the ceiling reads with a plus (it said "1.6" for +1.6 dB, 2026-11-28). The file
+  // peaks at -12 dBFS; 12.5 dB more puts it just over, about as loud as a mastered song.
+  await exec('track.gain #1 12.5')
+  await sleep(300)
+  await click('#t-play')
+  await sleep(700)
+  for (let i = 0; i < 60 && await js(`document.getElementById('t-play').classList.contains('on')`); i++) await sleep(150)
+  const over = await js(`({ peak: document.getElementById('peak').textContent, hot: document.getElementById('clip').classList.contains('hot') })`)
+  check('a peak over the ceiling reads with a plus, and the clip light is on', /^\+\d+\.\d$/.test(over.peak) && over.hot, JSON.stringify(over))
+  if ((await status()).playing) await exec('transport.stop')
+  await exec('track.gain #1 0')
 
   // 12. The end of the song can be dragged further out by its tab on the ruler.
   let v = await view()
@@ -350,6 +361,9 @@ if (cdFile && saveRoot) {
   for (let i = 0; i < 8; i++) await wheel(body.x, body.y, 600, 2)
   v = await view()
   check('Ctrl+wheel zooms out until the whole song is on screen', v.x === 0 && v.end > 0 && v.end <= tl.w, `the end is drawn at ${v.end} px of ${Math.round(tl.w)}, ${v.ppb} px per beat`)
+  // The song is 2000 beats at 120 BPM, 16:40. The ruler said bar numbers ("179"), read as minutes.
+  const ruler = (await js(`document.getElementById('timeline').dataset.ruler ?? ''`)).split(' ').filter(Boolean)
+  check('the ruler reads minutes and seconds, no part past 59', ruler.length > 2 && ruler.every((l) => /^(\d+:)?[0-5]?\d:[0-5]\d(\.\d)?$/.test(l)) && ruler.includes('10:00'), ruler.join(' ').slice(0, 160))
   for (let i = 0; i < 3; i++) await wheel(tl.x + 40, body.y, -600, 2)
   const zoomed = await view()
   await dragWith(body.x, body.y, body.x - 160, body.y, 2)
@@ -359,6 +373,75 @@ if (cdFile && saveRoot) {
   const barred = await view()
   check('the scroll bar along the bottom moves through the song', barred.x > v.x + 200, `scroll ${v.x} to ${barred.x} px`)
   await typeInConsole('project.end 0')
+
+  // 13b. Marking part of a track (D-045, asked for 2026-11-28): a drag in a clip's body marks,
+  // a drag on its name strip moves, a top corner fades; the marked part's menu splits, fades and
+  // deletes, each one undo step. The clip from step 10 is beats 0 to 4 on the first track.
+  await wheel(body.x, body.y, -50000)
+  for (let i = 0; i < 14 && (await view()).ppb < 60; i++) await wheel(tl.x + 20, body.y, -600, 2)
+  await wheel(body.x, body.y, -50000)
+  const vw = await view()
+  const bx = (beat) => tl.x + beat * vw.ppb - vw.x
+  const rowTop = tl.y + 30, inBody = rowTop + rowH / 2 + 10, inStrip = rowTop + 11
+  const clips0 = (await project()).clips
+  const mark = () => js(`document.getElementById('timeline').dataset.range ?? ''`)
+  const menuText = () => js(`[...document.querySelectorAll('#layer .menu button')].map((b) => (b.disabled ? '(off) ' : '') + b.querySelector('span').textContent).join(' | ')`)
+  const pick = async (text) => click('#layer .menu button', await js(`[...document.querySelectorAll('#layer .menu button')].findIndex((b) => b.textContent.includes(${JSON.stringify(text)}))`))
+  const rightAt = async (x, y) => {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+    await mouse('mousePressed', x, y, { button: 'right' }); await sleep(90); await mouse('mouseReleased', x, y, { button: 'right' }); await sleep(200)
+  }
+  await drag(bx(1.02), inBody, bx(2.02), inBody)
+  let clipsNow = (await project()).clips
+  check('a drag in a clip marks part of it and leaves the clip where it was', (await mark()) === `${clips0[0].track} 1 2` && clipsNow.length === 1 && clipsNow[0].start === clips0[0].start, `marked "${await mark()}", ${clipsNow.length} clips`)
+  await rightAt(bx(1.5), inBody)
+  let items = await menuText()
+  check('...right-clicking the marked part offers split, fades, export and delete', ['Split into its own clip', 'Fade in over it', 'Fade out over it', 'Export it', 'Delete it'].every((t) => items.includes(t)) && /\(off\) Fade in/.test(items), items)
+  problems = await popupProblems()
+  check('...and that menu is sound', problems.length === 0, problems.join('; '))
+  await pick('Split into its own clip')
+  await sleep(400)
+  clipsNow = (await project()).clips
+  check('"Split into its own clip" cuts it out as a clip of its own', clipsNow.length === 3 && clipsNow.some((c) => c.start === 960 && c.length === 960), JSON.stringify(clipsNow.map((c) => [c.start, c.length])))
+  await key('z', 'KeyZ', 90, 2)
+  await sleep(300)
+  check('...and one Ctrl+Z puts it back', (await project()).clips.length === 1)
+  await drag(bx(1.02), inBody, bx(2.02), inBody)
+  await key('Delete', 'Delete', 46)
+  await sleep(400)
+  clipsNow = (await project()).clips
+  check('Del deletes the marked part, leaving a gap', clipsNow.length === 2 && !clipsNow.some((c) => c.start < 1920 && c.start + c.length > 960) && (await mark()) === '', JSON.stringify(clipsNow.map((c) => [c.start, c.length])))
+  await key('z', 'KeyZ', 90, 2)
+  await sleep(300)
+  await drag(bx(3.02), inBody, bx(5.02), inBody)
+  await rightAt(bx(3.5), inBody)
+  await pick('Fade out over it')
+  await sleep(400)
+  check('"Fade out over it", marked to past the clip\'s end, fades its last beat', (await project()).clips[0].fade_out === 960, `fade out ${(await project()).clips[0].fade_out} ticks`)
+  await key('Escape', 'Escape', 27)
+  check('Escape lets go of the marked part', (await mark()) === '')
+  await drag(bx(0) + 4, inStrip, bx(1.02), inStrip)
+  check("dragging a clip's top-left corner fades it in", (await project()).clips[0].fade_in === 960, `fade in ${(await project()).clips[0].fade_in} ticks`)
+  await drag(bx(2.02), inStrip, bx(3.02), inStrip)
+  clipsNow = (await project()).clips
+  check('dragging the name strip still moves the clip', clipsNow[0].start === clips0[0].start + 960, `start ${clipsNow[0].start}`)
+  for (let i = 0; i < 3; i++) await key('z', 'KeyZ', 90, 2)
+  await sleep(300)
+
+  // Export: WAV or MP3, a sample rate, and the marked part as a range.
+  await key('E', 'KeyE', 69, 10)
+  await sleep(400)
+  const exp = () => js(`(() => { const d = document.querySelector('#layer .dialog'); if (!d) return null
+    return { mp3: !!d.querySelector('[data-g="fmt"] [data-v="mp3"]'), rates: [...d.querySelectorAll('[data-g="rate"] button')].map((b) => (b.disabled ? '-' : '') + b.dataset.v).join(' '),
+      bitsOff: [...d.querySelectorAll('[data-g="bits"] button')].every((b) => b.disabled), file: d.querySelector('input.input').value } })()`)
+  let ex = await exp()
+  check('Export offers WAV or MP3 and the sample rates', ex?.mp3 && /48000/.test(ex.rates) && /192000/.test(ex.rates) && !ex.bitsOff, JSON.stringify(ex))
+  await click('#layer [data-g="fmt"] [data-v="mp3"]')
+  ex = await exp()
+  check('...MP3 has no bit depth and holds 48 kHz at most', ex.bitsOff && /-96000/.test(ex.rates) && /-192000/.test(ex.rates) && !/-48000/.test(ex.rates), JSON.stringify(ex))
+  problems = await popupProblems()
+  check('...and the export dialog is sound', problems.length === 0, problems.join('; '))
+  await escape()
 
   // 14. Save: a name, and a folder chosen with Browse. The audio goes along.
   await key('s', 'KeyS', 83, 2)
@@ -378,7 +461,15 @@ if (cdFile && saveRoot) {
   await sleep(1500)
   st = await pageState()
   check('Save makes a folder named after the project there', st.folder === `${saveRoot}\\Test Song` && st.name === 'Test Song' && st.dirty === false, `${st.name} in ${st.folder}${st.dirty ? ', still unsaved' : ''}`)
-  check('...and takes the audio along', existsSync(`${saveRoot}\\Test Song\\project.json`) && existsSync(`${saveRoot}\\Test Song\\audio\\cd-44k1.wav`))
+  check('...and takes the audio along', existsSync(`${saveRoot}\\Test Song\\Test Song.crucible`) && existsSync(`${saveRoot}\\Test Song\\audio\\cd-44k1.wav`))
+  // D-046: the project is one file with its audio beside it, and nothing else in the folder.
+  const inFolder = readdirSync(`${saveRoot}\\Test Song`).sort()
+  check('the project is one .crucible file with its audio folder, nothing else', JSON.stringify(inFolder) === JSON.stringify(['Test Song.crucible', 'audio']), inFolder.join(', '))
+  await typeInConsole('track.add Journaled')
+  await sleep(300)
+  check('...also after an unsaved change (the crash journal is kept out of sight)', readdirSync(`${saveRoot}\\Test Song`).length === 2, readdirSync(`${saveRoot}\\Test Song`).join(', '))
+  await key('z', 'KeyZ', 90, 2)
+  await sleep(300)
 
   // 15. Effects from the track itself, and an editor with sliders, typed values and ranges.
   const track1 = (await pageState()).tracks[0]
@@ -472,8 +563,9 @@ await escape()
   if (me) {
     await inst()
     await exec(`instrument.note #${me.track} 60 --velocity 1`)
-    await sleep(500)
-    const st = await inst()
+    // The device can take longer than half a second to open (silent once, 2026-11-28): up to 4 s.
+    let st = await inst()
+    for (let i = 0; i < 16 && st.instruments.at(-1).peak?.[0] == null; i++) { await sleep(250); st = await inst() }
     await exec(`instrument.note #${me.track} 60 --off`)
     const pk = st.instruments.at(-1).peak
     check('a key makes the instrument sound through the audio device', st.output.open && pk && pk[0] !== null && pk[0] < -40 && pk[0] > -70, JSON.stringify({ output: st.output, peak: pk, silent: st.silent }).slice(0, 260))
@@ -494,8 +586,10 @@ await escape()
     check('an export holds the notes of a track whose instrument is loaded, at the level the plugin made', exported?.ok && Math.abs(exported.data.peak_dbfs + 14.1) < 0.2, (exported?.text ?? JSON.stringify(made.at(-1) ?? null)).slice(0, 200))
     await inst()
     await exec(`instrument.note #${me.track} 60 --velocity 1`)
-    await sleep(500)
-    const after = await inst()
+    // The device can take longer than half a second to come back after the export (failed once
+    // in three runs, 2026-11-28): wait up to 4 s for the sound.
+    let after = await inst()
+    for (let i = 0; i < 16 && after.instruments.at(-1).peak?.[0] == null; i++) { await sleep(250); after = await inst() }
     await exec(`instrument.note #${me.track} 60 --off`)
     const pk = after.instruments.at(-1).peak
     check('...and the instrument plays live again afterwards', pk && pk[0] !== null && pk[0] < -40, JSON.stringify({ me: after.instruments.at(-1), out: after.output, silent: after.silent }).slice(0, 400))
@@ -510,6 +604,10 @@ await escape()
   const noMenu = await js(`!document.querySelector('#layer .menu')`)
   check('a left-click on the instrument opens its window, with no menu', me?.editor === true && noMenu, `editor ${me?.editor}, menu ${!noMenu}`)
   await exec(`instrument.hide #${me?.track}`)
+  // Wait for the window to be gone before asking for the menu, whose label says Open or Close
+  // (it read "Close" once, 2026-11-28, when asked too soon).
+  await until((v) => v && !v.editor, 30)
+  await sleep(400)
   await rightClick('#header-rows .tinst', await last('#header-rows .tinst'))
   const items = await js(`document.querySelector('#layer .menu')?.textContent ?? ''`)
   check('...and the right-click menu has its window, a test note, the keyboard, change and removal', ["Open Crucible Test Tone's window", 'test note', 'Keyboard and channel', 'Change instrument', 'Remove instrument', 'Rename', 'Effects'].every((t) => items.includes(t)), items.slice(0, 260))

@@ -22,14 +22,16 @@ export interface Track {
 export interface Note { pitch: number; start: number; length: number; velocity: number }
 /** Audio: `frames` and `rate` are 0 for a placeholder with no file (the demo song). */
 export type Content = { kind: 'audio'; source: string; source_length: number; frames: number; rate: number } | { kind: 'midi'; notes: Note[] }
-export interface Clip { id: number; track: number; name: string; start: number; length: number; offset: number; gain_db: number; content: Content }
+export interface Clip { id: number; track: number; name: string; start: number; length: number; offset: number; gain_db: number; content: Content
+  /** Fades in ticks (D-045); absent means none. */
+  fade_in?: number; fade_out?: number }
 export interface Project {
   format: number; name: string; sample_rate: number; tempo_bpm: number; time_signature: [number, number]
   master_gain_db: number; tracks: Track[]; next_track_id: number; clips: Clip[]; next_clip_id: number
   /** Where the song ends, in ticks, if it was moved past the last sound (D-043). 0 = at the last sound. */
   end?: number
 }
-export interface State { project: Project; folder: string | null; dirty: boolean; undo: string | null; redo: string | null; journal: boolean; revision: number }
+export interface State { project: Project; folder: string | null; /** The project's .crucible file (D-046). */ file?: string | null; dirty: boolean; undo: string | null; redo: string | null; journal: boolean; revision: number }
 export interface Reply { ok: boolean; command: string; text?: string; data?: any; code?: string; message?: string; title?: string; help?: string }
 export interface Result { replies: Reply[]; state: State }
 /** What the engine sends after a command (Engine::sync): the whole state, or only changed clips. */

@@ -8,7 +8,7 @@ import { fxLabel, loadKinds, openEffectEditor, openEffectPicker } from './effect
 import { inst, instButton, instClick, instItems, keyButton, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
 import { cycleLayout, loadLayout } from './layout'
 import { deleteSelectedNote, drawMeters, renderPanel, renderTabs, selectTab, setCommandNames } from './panels'
-import { bpb, changed, clip, created, dbToPos, dragNumber, esc, flush, fmtDb, onChange, owe, pointerHeld, posToDb, redraw, run, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
+import { bpb, changed, clip, created, dbToPos, dragNumber, esc, flush, fmtClock, fmtDb, onChange, owe, pointerHeld, posToDb, redraw, run, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
 import { advance, device, settling, togglePlay as transportToggle, tp } from './transport'
 import { clampScroll, draw, dropTarget, follow, hooks, pasteTarget, rowH, trackColor, zoom } from './timeline'
 import { frameDrawn, startTrail } from './trail'
@@ -36,7 +36,7 @@ top.innerHTML = `
   <div class="field position" title="Position: minutes and seconds"><span class="k">Position</span><span class="v"></span></div>
   <span class="spacer"></span>
   <div class="safety">
-    <div class="field headroom" title="Highest peak since play started. Click to reset."><span class="k">Peak</span><span class="v" style="display:flex;align-items:center;gap:8px"><span id="peak"></span><span class="clip-light" id="clip"></span></span></div>
+    <div class="field headroom" title="Loudest moment since Play, in dB below the ceiling: 0 is the ceiling, a minus number is room to spare, a plus number (and the red light) is too loud and clips. Click to reset."><span class="k">Peak</span><span class="v" style="display:flex;align-items:center;gap:8px"><span id="peak"></span><span class="clip-light" id="clip"></span></span></div>
   </div>
   <span class="sep"></span>
   <div class="device" id="device"><span class="dot"></span><span id="dev-text"></span><span class="xruns" id="xruns"></span></div>
@@ -76,9 +76,10 @@ function updateReadouts() {
   // Minutes, seconds and tenths, nothing else (asked for 2026-11-26; it showed bar.beat.sixteenth
   // first, which means little for a song that was not made to a click).
   const tenths = Math.floor(tp.pos * 600 / state.project.tempo_bpm + 1e-6)
-  const pos = `${Math.floor(tenths / 600)}:${String(Math.floor(tenths / 10) % 60).padStart(2, '0')}.${tenths % 10}`
+  const pos = fmtClock(tenths)
   if (el.pos.textContent !== pos) el.pos.textContent = pos
-  el.peak.textContent = Number.isFinite(tp.peakDb) ? `${tp.peakDb.toFixed(1)}` : '—'
+  // Over the ceiling shows a plus: "1.6" read as safe when it was 1.6 dB too loud (2026-11-28).
+  el.peak.textContent = Number.isFinite(tp.peakDb) ? `${tp.peakDb > 0.05 ? '+' : ''}${tp.peakDb.toFixed(1)}` : '—'
   el.clip.classList.toggle('hot', tp.clipped)
   const drops = tp.dropouts ? `${tp.dropouts} dropout${tp.dropouts === 1 ? '' : 's'}` : ''
   if (el.xruns.textContent !== drops) el.xruns.textContent = drops
@@ -97,7 +98,7 @@ function projectMenu(at: { x: number; y: number }) {
     { label: 'Save', kbd: 'Ctrl+S', action: save, disabled: !state.dirty && !!state.folder },
     { label: 'Save as…', kbd: 'Ctrl+Shift+S', action: saveAs },
     { label: 'Import audio…', kbd: 'Ctrl+I', action: () => { const t = pasteTarget(); importPick(t.track, t.at) } },
-    { label: 'Export…', kbd: 'Ctrl+Shift+E', action: openExport },
+    { label: 'Export…', kbd: 'Ctrl+Shift+E', action: () => openExport() },
     'sep',
     { label: 'Undo', small: state.undo ?? 'nothing', action: () => run('undo'), disabled: !state.undo },
     { label: 'Redo', small: state.redo ?? 'nothing', action: () => run('redo'), disabled: !state.redo },
@@ -303,6 +304,7 @@ function pasteClips(trackId?: number | null, at?: number) {
 function duplicateClips() { const s = selIds(); if (s.length) runSelecting(`clip.copy ${ids(s)}`) }
 function deleteClips() { const s = selIds(); if (s.length) { run(`clip.remove ${ids(s)}`); selectClips([]) } }
 function splitClips() {
+  if (ui.range) return splitRange()
   const at = Math.round(tp.pos * PPQ)
   let s = selIds()
   if (!s.length) s = state.project.clips.filter((c) => c.track === ui.selTrack && c.start < at && c.start + c.length > at).map((c) => c.id)
@@ -320,6 +322,42 @@ function nudge(dir: number, bar: boolean) {
 }
 function renameClip(c: Clip) {
   textPrompt('Rename clip', c.name, (name) => run(`clip.rename #${c.id} ${q(name)}`))
+}
+
+// ------------------------------------------------------------------ the marked part (D-045)
+const rangeLine = (cmd: string, extra = '') => {
+  const r = ui.range!
+  return `${cmd} ${r.tracks.map((t) => `#${t}`).join(',')} ${+r.start.toFixed(6)} ${+r.end.toFixed(6)}${extra}`
+}
+async function splitRange() {
+  if (!ui.range) return
+  const last = (await run(rangeLine('range.split'))).at(-1)
+  if (last?.ok) { ui.range = null; selectClips(last.data.inside ?? []); changed() }
+}
+async function deleteRange() {
+  if (!ui.range) return
+  if ((await run(rangeLine('range.delete'))).at(-1)?.ok) { ui.range = null; changed() }
+}
+/** Whether an audio clip on the marked tracks starts (in) or ends (out) inside the marked part. */
+function rangeFades(side: 'in' | 'out'): boolean {
+  const r = ui.range
+  return !!r && state.project.clips.some((c) => {
+    if (!r.tracks.includes(c.track) || c.content.kind !== 'audio') return false
+    const at = (side === 'in' ? c.start : c.start + c.length) / PPQ
+    return side === 'in' ? at >= r.start && at < r.end : at > r.start && at <= r.end
+  })
+}
+hooks.rangeMenu = (at) => {
+  if (!ui.range) return
+  const fin = rangeFades('in'), fout = rangeFades('out')
+  menu(at, [
+    { label: 'Split into its own clip', kbd: 'Ctrl+E', action: splitRange },
+    { label: 'Fade in over it', action: () => run(rangeLine('range.fade', ' in')), disabled: !fin, small: fin ? undefined : "Mark from before a clip's start" },
+    { label: 'Fade out over it', action: () => run(rangeLine('range.fade', ' out')), disabled: !fout, small: fout ? undefined : "Mark to past a clip's end" },
+    { label: 'Export it…', action: () => openExport('marked') },
+    'sep',
+    { label: 'Delete it', kbd: 'Del', danger: true, action: deleteRange },
+  ])
 }
 
 hooks.openClip = (c) => { selectClips([c.id]); selectTab(c.content.kind === 'midi' ? 'piano' : 'clip') }
@@ -534,10 +572,11 @@ addEventListener('keydown', (e) => {
     case 'Delete': case 'Backspace':
       handled()
       if (ui.focus === 'piano' && deleteSelectedNote()) break
-      if (ui.selClips.size) deleteClips()
+      if (ui.range) deleteRange()
+      else if (ui.selClips.size) deleteClips()
       else if (sel) toast('info', 'Ctrl+Delete removes the track', 'Delete on its own removes selected clips.')
       break
-    case 'Escape': if (ui.selClips.size) { selectClips([]); changed() } break
+    case 'Escape': if (ui.range) { ui.range = null; changed() } else if (ui.selClips.size) { selectClips([]); changed() } break
     case 'ArrowLeft': case 'ArrowRight': if (nudge(e.key === 'ArrowLeft' ? -1 : 1, e.shiftKey)) handled(); break
     case 'F2': if (sel) { handled(); rename(track(sel)!) } break
     case 'ArrowUp': case 'ArrowDown': {
@@ -569,6 +608,15 @@ async function start() {
   document.fonts?.ready.then(() => changed()) // canvases redraw once the bundled fonts are in
   const help = await run('help', { quiet: true })
   setCommandNames([...(help[0]?.text ?? '').matchAll(/^\s{2}([a-z][\w.]*)/gm)].map((m) => m[1]))
+  // Started by a double-click on a project file (D-046): open it.
+  if (inTauri) {
+    const [asked] = await run('ui.startup_file', { quiet: true })
+    const file = asked?.ok ? asked.data?.file : null
+    if (file) {
+      const r = await run(`project.open ${q(file)}`)
+      if (r.every((x) => x.ok)) { ui.selTrack = state.project.tracks[0]?.id ?? null; toast('info', r.at(-1)?.text?.split('\n')[0] ?? 'Opened') }
+    }
+  }
   changed()
 }
 start()

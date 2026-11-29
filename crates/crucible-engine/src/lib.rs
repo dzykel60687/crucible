@@ -94,6 +94,11 @@ pub struct Engine {
     project: Project,
     /// Where the project was last saved or opened from. `None` until the first save.
     folder: Option<PathBuf>,
+    /// The project's file there, `<name>.crucible` (D-046), as last opened or saved; an old
+    /// folder's `project.json` until its first save.
+    file: Option<PathBuf>,
+    /// Opened from the layout before format 8: the next save tidies the folder.
+    old_layout: bool,
     /// Until then, the folder its imported audio goes to (D-042). Made on the first import.
     scratch: Option<scratch::Scratch>,
     /// The project as last saved or opened, to tell whether there are unsaved changes.
@@ -156,6 +161,8 @@ impl Engine {
         Engine {
             project: Project::default(),
             folder: None,
+            file: None,
+            old_layout: false,
             scratch: None,
             saved: Project::default(),
             undo: Vec::new(),
@@ -222,6 +229,21 @@ impl Engine {
         work_dir(&self.folder, &self.scratch)
     }
 
+    /// The project's file, once it has one.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Where the project's working files are (D-046): its crash journal, waveform cache and
+    /// plugins' settings as loose files. Out of sight in the per-user folder for a saved
+    /// project; the unsaved project's own folder before the first save.
+    pub(crate) fn side(&self) -> Option<PathBuf> {
+        match &self.file {
+            Some(f) => Some(side_of(f)),
+            None => self.work().map(Path::to_path_buf),
+        }
+    }
+
     /// Like [`Engine::work`], making the unsaved project's folder if there is none yet.
     pub(crate) fn work_folder(&mut self) -> Result<PathBuf, DawError> {
         if self.work().is_none() {
@@ -269,6 +291,7 @@ impl Engine {
             "order": order,
             "project": project,
             "folder": self.folder,
+            "file": self.file,
             "dirty": self.is_dirty(),
             "undo": self.undo.last().map(|s| &s.command),
             "redo": self.redo.last().map(|s| &s.command),
@@ -411,10 +434,12 @@ impl Engine {
         self.project.track_index(id).ok_or_else(|| DawError::new(Code::TrackNotFound, format!("no track has id #{id}")))
     }
 
-    fn reset(&mut self, project: Project, folder: Option<PathBuf>) {
+    fn reset(&mut self, project: Project, file: Option<PathBuf>) {
         self.saved = project.clone();
         self.project = project;
-        self.folder = folder;
+        self.folder = file.as_deref().map(store::project_folder);
+        self.file = file;
+        self.old_layout = false;
         self.scratch = None;
         self.undo.clear();
         self.redo.clear();
@@ -482,7 +507,7 @@ static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "project.open",
         args: &[
-            req("folder", Kind::Text, "project folder (or its project.json)"),
+            req("folder", Kind::Text, "the project's .crucible file, or its folder"),
             DISCARD,
             opt("no-recover", Kind::Bool, "set a crash journal aside instead of replaying it"),
         ],
@@ -492,8 +517,8 @@ static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "project.save",
-        args: &[opt("folder", Kind::Text, "where to save; needed the first time, or to save a copy elsewhere")],
-        help: "Save the project. Atomic: a crash mid-save keeps the previous save.",
+        args: &[opt("folder", Kind::Text, "the folder to save in (or a .crucible file there); needed the first time, or to save a copy elsewhere")],
+        help: "Save the project as <name>.crucible, with its audio in an audio folder beside it. Atomic: a crash mid-save keeps the previous save.",
         effect: Effect::File,
         run: project_save,
     },
@@ -515,7 +540,7 @@ static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "project.rename",
         args: &[req("name", Kind::Text, "new project name")],
-        help: "Rename the project. The folder keeps its name.",
+        help: "Rename the project. Its file takes the new name at the next save; the folder keeps its name.",
         effect: Effect::Edit,
         run: project_rename,
     },
@@ -663,21 +688,36 @@ fn project_new(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 fn project_open(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     e.refuse_if_dirty(a)?;
     let path = PathBuf::from(a.need_text("folder")?);
-    let project = store::load(&path)?;
-    let folder = store::project_folder(&path);
-    let name = project.name.clone();
-    e.reset(project, Some(folder.clone()));
+    let loaded = store::load(&path)?;
+    let (file, folder) = (loaded.file.clone(), store::project_folder(&loaded.file));
+    let side = side_of(&file);
+    // The plugins' settings come out of the file into the working folder, where the plugins
+    // are loaded from. An old folder's journal moves there too, once.
+    let mut text = String::new();
+    for (name, bytes) in &loaded.states {
+        let dir = side.join(store::STATE_DIR);
+        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(name), bytes)) {
+            diag::warn(Code::StateSaveFailed, format!("{}: {err}", dir.join(name).display()));
+            text.push_str(&format!("\nE4007: a plugin's saved settings could not be set out for loading ({err}); it starts with its defaults."));
+        }
+    }
+    if loaded.old_layout && side != folder && store::pending_journal(&side).is_empty() && !store::pending_journal(&folder).is_empty() {
+        let _ = std::fs::create_dir_all(&side).and_then(|()| std::fs::copy(folder.join(store::JOURNAL_FILE), side.join(store::JOURNAL_FILE)));
+    }
+    let name = loaded.project.name.clone();
+    e.reset(loaded.project, Some(file.clone()));
+    e.old_layout = loaded.old_layout;
     e.history.clear();
 
-    let pending = store::pending_journal(&folder);
-    let mut text = format!("Opened '{name}' from {}", folder.display());
+    let pending = store::pending_journal(&side);
+    text.insert_str(0, &format!("Opened '{name}' from {}", file.display()));
     let mut recovered = 0;
     if !pending.is_empty() {
         if a.flag("no-recover") == Some(true) {
-            let aside = store::set_journal_aside(&folder)?;
+            let aside = store::set_journal_aside(&side)?;
             text.push_str(&format!("\n{} unsaved changes from an earlier session were set aside in {}", pending.len(), aside.display()));
         } else {
-            recovered = e.recover(&folder, &pending);
+            recovered = e.recover(&side, &pending);
             text.push_str(&format!(
                 "\nRecovered {recovered} of {} unsaved changes from an earlier session that did not save. Save to keep them, or undo them.",
                 pending.len()
@@ -685,14 +725,29 @@ fn project_open(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         }
     }
     if e.journal.is_none() {
-        e.journal = Some(Journal::open(&folder)?);
+        // No journal is no reason not to open the project: say so and go on (W5024).
+        match std::fs::create_dir_all(&side).map_err(|err| DawError::new(Code::JournalOff, format!("{}: {err}", side.display()))).and_then(|()| Journal::open(&side)) {
+            Ok(j) => e.journal = Some(j),
+            Err(err) => {
+                diag::warn(Code::JournalOff, &err.message);
+                text.push_str(&format!("\nW5024: {}. Crash recovery is off until the next save.", err.message));
+            }
+        }
     }
-    Ok(Reply::new(text, json!({ "name": name, "folder": folder, "recovered": recovered, "pending": pending.len() })))
+    Ok(Reply::new(text, json!({ "name": name, "folder": folder, "file": file, "recovered": recovered, "pending": pending.len() })))
 }
 
 fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let target = match a.text("folder") {
-        Some(f) => store::project_folder(Path::new(f)),
+        // A .crucible file names the folder it is in and the project.
+        Some(f) if Path::new(f).extension().is_some_and(|x| x.eq_ignore_ascii_case(store::EXTENSION)) => {
+            if let Some(stem) = Path::new(f).file_stem() {
+                e.project.name = clean_name(&stem.to_string_lossy())?;
+            }
+            Path::new(f).parent().map(Path::to_path_buf).unwrap_or_default()
+        }
+        Some(f) if Path::new(f).file_name().is_some_and(|n| n == store::PROJECT_FILE) => Path::new(f).parent().map(Path::to_path_buf).unwrap_or_default(),
+        Some(f) => PathBuf::from(f),
         None => e.folder.clone().ok_or_else(|| {
             DawError::new(Code::BadArgument, "this project has never been saved; give a folder: project.save <folder>")
         })?,
@@ -720,27 +775,49 @@ fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     {
         e.project.name = n.to_string_lossy().into_owned();
     }
-    // Each instrument's settings go into the project's folder, and the project notes the file.
-    let from = e.work().map(Path::to_path_buf);
-    let problems = rack::save_states(e, &target, from.as_deref());
-    store::write(&e.project, &target)?;
+    // Each instrument's settings are written out as the plugin gives them, then go into the
+    // project's file (D-046).
+    let file = store::file_in(&target, &e.project.name);
+    let (side, from) = (side_of(&file), e.side());
+    let mut problems = rack::save_states(e, &side, from.as_deref());
+    let mut states = store::States::new();
+    for inst in e.project.tracks.iter().filter_map(|t| t.instrument.as_ref()) {
+        let Some(name) = &inst.state else { continue };
+        match std::fs::read(side.join(store::STATE_DIR).join(name)) {
+            Ok(bytes) => drop(states.insert(name.clone(), bytes)),
+            Err(err) => problems.push(format!("{}'s saved settings could not be read back ({err}); the file is saved without them", inst.name)),
+        }
+    }
+    store::write(&e.project, &file, &states)?;
     // Saved. Nothing after this line may fail the save: 0.0.4 returned an error here when the
     // journal could not be reset, and the window kept saying the project was unsaved.
-    let before = e.folder.replace(target.clone());
+    let before = e.file.replace(file.clone());
+    e.folder = Some(target.clone());
     e.saved = e.project.clone();
+    // The same project under a new name in the same folder: its old file would be a second,
+    // stale project there. A folder from before format 8: its old files are moved aside.
+    if let Some(old) = before.as_deref().filter(|o| *o != file && o.extension().is_some_and(|x| x.eq_ignore_ascii_case(store::EXTENSION)) && o.parent().is_some_and(|d| same_folder(d, &target)))
+        && let Err(err) = std::fs::remove_file(old)
+    {
+        diag::warn(Code::ProjectSaveFailed, format!("the project's file under its old name, {}, could not be removed: {err}", old.display()));
+    }
+    for p in store::retire_old_layout(&target) {
+        diag::warn(Code::ProjectSaveFailed, &p);
+    }
+    e.old_layout = false;
     // Let go of the old journal before starting the new one, so no handle of ours holds the file.
     e.journal = None;
     let mut journal_off = None;
-    match Journal::start(&target) {
+    match std::fs::create_dir_all(&side).map_err(|err| DawError::new(Code::JournalOff, format!("{}: {err}", side.display()))).and_then(|()| Journal::start(&side)) {
         Ok(j) => e.journal = Some(j),
         Err(err) => {
             diag::warn(err.code, &err.message);
             journal_off = Some(err.message);
         }
     }
-    // Save as: the old folder's unsaved changes went into the new copy, so they must not come
-    // back into the old project the next time it opens.
-    if let Some(old) = before.filter(|f| !same_folder(f, &target))
+    // Save as, or a new name: the old file's unsaved changes went into the new one, so they
+    // must not come back into the old project the next time it opens.
+    if let Some(old) = before.as_deref().map(side_of).filter(|s| *s != side)
         && let Err(err) = store::clear_journal(&old)
     {
         diag::warn(err.code, &err.message);
@@ -750,17 +827,23 @@ fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if e.player.is_none() {
         e.scratch = None;
     }
-    let mut text = format!("Saved '{}' to {}{copied}", e.project.name, target.display());
+    let mut text = format!("Saved '{}' to {}{copied}", e.project.name, file.display());
     for p in &problems {
         text.push_str(&format!("\nE4007: {p}"));
     }
     if let Some(m) = &journal_off {
         text.push_str(&format!("\nW5024: {m}. Crash recovery is off until the next save."));
     }
-    Ok(Reply::new(text, json!({ "name": e.project.name, "folder": target, "problems": problems, "journal_off": journal_off })))
+    Ok(Reply::new(text, json!({ "name": e.project.name, "folder": target, "file": file, "problems": problems, "journal_off": journal_off })))
 }
 
 /// Whether two paths name the same folder. A folder that does not exist yet is never the same.
+/// A project file's working folder (D-046): out of sight in the per-user folder, or, on a system
+/// without one, the project's own folder as before format 8.
+pub(crate) fn side_of(file: &Path) -> PathBuf {
+    store::side_dir(file).unwrap_or_else(|| store::project_folder(file))
+}
+
 fn same_folder(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
@@ -823,11 +906,14 @@ fn project_tempo(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         let c = e.project.clip_mut(i);
         let to_ticks = |frames: f64| (frames / new).round() as i64;
         let (from, len) = (c.offset as f64 * old, c.length as f64 * old);
+        let (fade_in, fade_out) = (c.fade_in as f64 * old, c.fade_out as f64 * old);
         if let Content::Audio { source_length, frames, .. } = &mut c.content {
             *source_length = (*frames as f64 / new).ceil().max(1.0) as i64;
             c.offset = to_ticks(from).min(*source_length - 1);
             c.length = to_ticks(len).clamp(1, *source_length - c.offset);
         }
+        (c.fade_in, c.fade_out) = (to_ticks(fade_in), to_ticks(fade_out));
+        c.fit_fades();
     }
     Ok(Reply::new(format!("Tempo {} BPM", e.project.tempo_bpm), json!({ "tempo_bpm": e.project.tempo_bpm })))
 }
@@ -1034,6 +1120,13 @@ mod tests {
         d
     }
 
+    /// Remove a saved project's working folder (D-046), so the tests leave nothing behind.
+    fn tidy(e: &Engine) {
+        if let Some(f) = e.file() {
+            let _ = std::fs::remove_dir_all(side_of(f));
+        }
+    }
+
     #[test]
     fn edits_undo_redo_and_failed_commands_change_nothing() {
         let mut e = Engine::new();
@@ -1081,7 +1174,62 @@ mod tests {
         assert_eq!(e.project().tempo_bpm, 96.0);
         // The unsaved "track.add Extra" was journaled and comes back after the reopen.
         assert_eq!(e.project().tracks.len(), 2, "journal replayed");
+        tidy(&e);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-046 (Dzyan, 2026-11-28: "project as one crucible file"): a saved project is one file
+    /// named after it, with nothing else beside it but its audio; it opens by the file or by the
+    /// folder; a new name moves the file; an old folder is tidied by its first save.
+    #[test]
+    fn a_project_is_one_file() {
+        let dir = temp("onefile");
+        let mut e = Engine::new();
+        let r = run(&mut e, &format!("track.add Keys; project.save \"{}\"", dir.display())).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let file = dir.join(format!("{name}.crucible"));
+        assert_eq!(e.file(), Some(file.as_path()));
+        assert!(r.text.contains(".crucible"), "{}", r.text);
+        let listing = |d: &Path| { let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|x| x.unwrap().file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
+        assert_eq!(listing(&dir), [format!("{name}.crucible")], "one file, no journal or cache beside it");
+        run(&mut e, "track.add Bass").unwrap();
+        assert_eq!(listing(&dir), [format!("{name}.crucible")], "an unsaved change is journaled out of sight");
+        assert_eq!(store::pending_journal(&side_of(&file)).len(), 1);
+        tidy(&e);
+        drop(e);
+
+        // By the file itself, as a double-click gives it.
+        let mut e = Engine::new();
+        let r = run(&mut e, &format!("project.open \"{}\" --no-recover", file.display())).unwrap();
+        assert_eq!(r.data["file"], file.display().to_string());
+        assert_eq!(e.project().tracks.len(), 1);
+
+        // A new name: the file follows on the next save, and the old one does not stay behind.
+        run(&mut e, "project.rename Second; project.save").unwrap();
+        assert_eq!(listing(&dir), ["Second.crucible"]);
+        // Saving to a named file: the file's name is the project's.
+        run(&mut e, &format!("project.save \"{}\"", dir.join("Third.crucible").display())).unwrap();
+        assert_eq!((e.project().name.as_str(), listing(&dir)), ("Third", vec!["Third.crucible".to_string()]));
+        tidy(&e);
+
+        // A folder from before format 8, with unsaved changes in its journal.
+        let old = temp("onefile-old");
+        std::fs::create_dir_all(&old).unwrap();
+        let mut p = Project { name: "Old".into(), format: 7, ..Default::default() };
+        p.add_track("Drums".into(), store::TrackKind::Audio);
+        std::fs::write(old.join(store::PROJECT_FILE), serde_json::to_string(&p).unwrap()).unwrap();
+        std::fs::write(old.join(store::JOURNAL_FILE), "track.add --name Vox\n").unwrap();
+        let mut e = Engine::new();
+        let r = run(&mut e, &format!("project.open \"{}\"", old.display())).unwrap();
+        assert_eq!((r.data["recovered"].as_u64(), e.project().tracks.len()), (Some(1), 2), "{}", r.text);
+        run(&mut e, "project.save").unwrap();
+        assert_eq!(listing(&old), ["Old.crucible".to_string(), store::OLD_LAYOUT_DIR.to_string()]);
+        assert!(old.join(store::OLD_LAYOUT_DIR).join(store::PROJECT_FILE).is_file(), "the old file is kept, moved aside");
+        let again = store::load(&old).unwrap();
+        assert!(!again.old_layout && again.project.tracks.len() == 2 && again.project.format == store::FORMAT);
+        tidy(&e);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&old);
     }
 
     /// Dzyan, 2026-11-28, on a network share: the second save said E5009, every save after it
@@ -1093,29 +1241,33 @@ mod tests {
         let mut e = Engine::new();
         run(&mut e, &format!("track.add A; project.save \"{}\"", dir.display())).unwrap();
         run(&mut e, "track.add B; project.save; track.add C; project.save; track.add D").unwrap();
-        let pending = store::pending_journal(&dir);
+        let side = e.side().unwrap();
+        let pending = store::pending_journal(&side);
         assert!(pending.len() == 1 && pending[0].contains(" D"), "journal after two saves: {pending:?}");
         run(&mut e, "project.save").unwrap();
-        assert!(store::pending_journal(&dir).is_empty());
+        assert!(store::pending_journal(&side).is_empty());
 
         // Another program holds the journal open, and it cannot be written: the save still counts.
         drop(e);
         let mut e = Engine::new();
         run(&mut e, &format!("project.open \"{}\"", dir.display())).unwrap();
         e.journal = None;
-        std::fs::remove_file(dir.join(store::JOURNAL_FILE)).unwrap();
-        std::fs::create_dir(dir.join(store::JOURNAL_FILE)).unwrap();
+        std::fs::remove_file(side.join(store::JOURNAL_FILE)).unwrap();
+        std::fs::create_dir(side.join(store::JOURNAL_FILE)).unwrap();
         let r = run(&mut e, "track.add E; project.save").unwrap();
         assert!(!e.is_dirty(), "saved");
         assert!(r.text.contains("W5024"), "{}", r.text);
-        assert!(store::load(&dir).unwrap().tracks.iter().any(|t| t.name == "E"));
-        std::fs::remove_dir(dir.join(store::JOURNAL_FILE)).unwrap();
+        assert!(store::load(&dir).unwrap().project.tracks.iter().any(|t| t.name == "E"));
+        std::fs::remove_dir(side.join(store::JOURNAL_FILE)).unwrap();
 
         // Save as: the old folder's unsaved changes went with the copy and do not come back.
         let copy = temp("resave-copy");
         run(&mut e, "project.save").unwrap();
         run(&mut e, &format!("track.add F; project.save \"{}\"", copy.display())).unwrap();
-        assert!(store::pending_journal(&dir).is_empty(), "old folder's journal emptied");
+        assert!(store::pending_journal(&side).is_empty(), "the old project's journal emptied");
+        assert_ne!(e.side().unwrap(), side, "the copy has working files of its own");
+        tidy(&e);
+        let _ = std::fs::remove_dir_all(&side);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&copy);
     }
@@ -1135,15 +1287,18 @@ mod tests {
         assert_eq!(e2.project(), &expected);
         assert!(e2.is_dirty());
         run(&mut e2, "project.save").unwrap();
-        assert!(store::pending_journal(&dir).is_empty());
+        let side = e2.side().unwrap();
+        assert!(store::pending_journal(&side).is_empty());
+        drop(e2);
 
         // A damaged journal line: replay stops there, keeps the journal, and reports it.
-        std::fs::write(dir.join(store::JOURNAL_FILE), "track.add Ok\ntrack.gain --track #999 --db 1\ntrack.add Lost\n").unwrap();
+        std::fs::write(side.join(store::JOURNAL_FILE), "track.add Ok\ntrack.gain --track #999 --db 1\ntrack.add Lost\n").unwrap();
         let mut e3 = Engine::new();
         let r = run(&mut e3, &format!("project.open \"{}\"", dir.display())).unwrap();
         assert_eq!(r.data["recovered"], 1);
-        assert!(dir.join("journal-set-aside-1.log").exists());
-        assert_eq!(store::pending_journal(&dir).len(), 1, "replayed part re-journaled");
+        assert!(side.join("journal-set-aside-1.log").exists());
+        assert_eq!(store::pending_journal(&side).len(), 1, "replayed part re-journaled");
+        tidy(&e3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

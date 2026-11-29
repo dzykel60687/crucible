@@ -22,6 +22,9 @@ hound = "3.5"
 # Pure Rust, MPL-2.0. Only the two decoders are compiled in.
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "flac"] }
 rubato = "5.1.0"
+# MP3 export (D-045, Dzyan 2026-11-28): LAME, compiled in from the C source the crate carries.
+# LGPL-3.0 (LAME itself LGPL), GPLv3-compatible; approved outside the licence list by Dzyan.
+mp3lame-encoder = "0.3"
 
 [dev-dependencies]
 # The test instrument (D-044): cargo builds the plugin before these tests run.

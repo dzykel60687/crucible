@@ -41,7 +41,9 @@ use std::time::{Duration, Instant};
 /// The largest block a plugin is asked for while playing live. The device's requests are cut
 /// into pieces of this size.
 pub(crate) const LIVE_BLOCK: usize = 1024;
-/// How long an instrument is given to ring out after its last note when a whole song is exported.
+/// How long an instrument is given, at least, to ring out after its last note when a whole song
+/// is exported. If it still sounds then, the export plays on until it is silent (`audio.rs`,
+/// `RING_FLOOR`).
 const RELEASE_SECONDS: f64 = 2.0;
 /// Seconds a plugin gets to describe itself when the person points at its file.
 const PROBE_SECONDS: u64 = 60;
@@ -602,7 +604,7 @@ pub(crate) fn closing() {
 }
 
 fn state_file(e: &Engine, i: &Instrument) -> Option<PathBuf> {
-    Some(e.work()?.join(STATE_DIR).join(i.state.as_ref()?))
+    Some(e.side()?.join(STATE_DIR).join(i.state.as_ref()?))
 }
 
 /// Bring the loaded plugins in step with the project. Called after every command that is not a
@@ -645,9 +647,10 @@ pub(crate) fn sync(e: &mut Engine) -> bool {
     true
 }
 
-/// Write every loaded plugin's settings into `target` and note the file in the project, for
-/// `project.save`. A plugin that is not loaded keeps the file it had; saving somewhere new takes
-/// that file along. Returns what could not be saved, in words.
+/// Write every loaded plugin's settings into `target` (the project's working folder, D-046) and
+/// note the file in the project, for `project.save`, which then puts them inside the project's
+/// file. A plugin that is not loaded keeps the file it had; saving somewhere new takes that file
+/// along from `from`, the working folder until now. Returns what could not be saved, in words.
 pub(crate) fn save_states(e: &mut Engine, target: &Path, from: Option<&Path>) -> Vec<String> {
     let mut problems = Vec::new();
     let dir = target.join(STATE_DIR);

@@ -875,7 +875,8 @@ From his first session with whole songs (4 and 9 minutes, at 192 kHz):
   runs to the end he set. The line is drawn at the last clip; with a reverb or echo, playback
   rings on a little past it.
 - **The position reads minutes:seconds.tenths** and nothing else ("arbitrary position numbers are
-  not useful"). The ruler still counts bars: open question Q below.
+  not useful"). The ruler counted bars until 2026-11-28; it reads minutes and seconds since (Q14,
+  answered), with the grid lines still on bars and beats.
 - **FX on the track itself**, where the pan readout was (pan stays on the mixer strip): the
   track's effects, and adding one.
 - **The effect editor**: every number is a slider with its value beside it, to drag or type, and
@@ -978,6 +979,81 @@ notes, and the Axiom was found and played it. One change at his word: a click me
 left-click on a track's instrument opens the plugin's window and nothing else; everything else
 (its window, a test note, keyboard and channel, change, remove) is in the track's right-click
 menu, on the instrument or anywhere on the track, instead of a second menu of its own.
+
+## D-045. Marking part of a track, fades, MP3 export and the export rate. *Asked for by Dzyan 2026-11-28; MP3 with LAME Decided by him; the mouse design is Claude's, Proposed.*
+
+He asked for "basic functions": mark part of a track by dragging over it, cut it, and fade in and
+out; then MP3 export ("most players want that due to size"; "sure, as long as MP3 exporter is
+very high quality, compact and efficient") and an export at 192 kHz as well as 48 kHz.
+
+- **One drag, two jobs, told apart by where it starts.** A drag on a clip's name strip moves it
+  (Ctrl copies), as before; a drag in its body marks part of the track, across tracks if the
+  pointer goes up or down. A plain click in the body selects the clip and puts the playhead
+  there. Like a window: move it by its title bar. He was asked and did not choose; this was the
+  recommendation (other options: top half marks and bottom half moves; a Mark tool; drag on the
+  ruler). Easy to change.
+- **The marked part** is window state (`ui.range`), not project data: tracks and a start and end
+  in beats, snapped like everything else (Alt is free). Its menu: Split into its own clip, Fade in
+  over it, Fade out over it, Export it, Delete it. Del deletes it, Ctrl+E splits it, Escape lets go.
+  Each is one engine command and one undo step: `range.split`, `range.delete` (leaves a gap,
+  moves nothing), `range.fade <in|out>`.
+- **Fades** are part of an audio clip (`fade_in`, `fade_out` in ticks, file format 7), set by
+  `clip.fade` or by dragging a handle in either top corner. One shape: a raised cosine, smooth at
+  both ends, computed with the deterministic maths so every machine fades alike. The waveform
+  shows the faded level. A split keeps the outer fades and adds none at the cut; a trim shortens
+  them to fit; a tempo change keeps their length in time. MIDI clips have none.
+- **No automatic fades at cuts.** Asked (5 ms, visible) and not answered; a cut away from silence
+  can click until a fade is drawn. Q21.
+- **MP3 export:** LAME through `mp3lame-encoder` (LGPL-3.0; LAME's C source compiled in, no
+  install, offline), 320 kbps, its best quality setting, joint stereo, with the LAME tag so a
+  player trims the encoder's padding (the test decodes it back to exactly the mix's length). MP3
+  holds 48 kHz at most: a project at a higher rate is written at 48 kHz unless told 44.1.
+- **Export rate:** 44.1, 48, 88.2, 96, 176.4 or 192 kHz, `--rate`. Another rate than the project's
+  is converted while exporting, streamed through rubato's FFT resampler in 64-bit (as on import),
+  start-up delay trimmed, length exact. Explicit in the dialog, so not a silent resample. Told
+  him plainly: a 192 kHz export of a 48 kHz project holds nothing more, in a file four times the
+  size; and that 48 kHz (96 at most) is Claude's advice for his projects, with Keyscape and
+  Omnisphere played live.
+
+**Addendum, the same day ("fix instrument tail"):** a whole-song export no longer cuts an
+instrument that is still ringing two seconds after its last note (a held pedal, a long release).
+It plays on until the mix has stayed under -96 dBFS, the smallest step of a 16-bit file, for one
+second, and for 60 seconds at most; one still sounding then is cut with W5025. An export with an
+explicit end, a marked part or selected clips ends where it was told. A short release exports
+exactly as before, so playback still equals the export. Playback itself still stops at the song's
+end. Tested with the test instrument's bottom octave, which now rings on after release.
+
+Rejected: a menu of fade shapes (one good shape first; Q22); a separate Range tool
+button (one more control in the top bar); VBR MP3 (320 kbps CBR is what "best MP3" means to
+the people he sends files to; V0 is smaller and could be a choice later).
+
+## D-046. A project is one `.crucible` file with its audio beside it. *Decided by Dzyan 2026-11-28 ("project as one crucible file"); the details are Claude's recommendation from Q18.*
+
+He saw a folder of loose files (`project.json`, a journal, caches) with a blank icon and asked
+for one project file, as Reaper has its `.rpp`.
+
+- **The file is the project:** `<Name>.crucible`, readable JSON (format 8), with every plugin's
+  settings inside it as base64. Its name is the project's name: renaming the file in the file
+  manager renames the project, and renaming the project moves the file at the next save.
+- **Audio stays beside it** in `audio/`, not inside: every save would otherwise rewrite
+  gigabytes, and a crash or a dropped share mid-save could take the whole song.
+- **Nothing else in the folder.** The crash journal, the waveform cache and the plugins'
+  settings as loose files live in the per-user folder, `projects/<key>/`, keyed by the file's
+  full path (so a copy made in the file manager never shares them). A journal on the local disk
+  also ends the class of fault 0.0.4 had on his network share.
+- **Opening:** by the file (the Open dialog shows `.crucible` files), by a double-click (the
+  installer registers the extension with Crucible's icon; the window opens the file it is
+  started with), or by the folder from a command line.
+- **Old projects still open.** A folder from before format 8 is read as it is; the first save
+  writes the one file and moves `project.json`, its journal, `plugin-state` and `cache` into
+  `before one-file projects/` in the same folder. Nothing is deleted. 0.0.5 and older cannot
+  read format 8; the moved files are the way back.
+- **Save as** still makes a folder per project, `<place>/<Name>/<Name>.crucible`, so two
+  projects' audio never mix. A folder holding several project files opens the one named.
+
+Not done: a second window when a project file is double-clicked while Crucible is running (it
+starts a second Crucible, which cannot have the same sound device); clearing out working folders
+of projects that no longer exist; DAWproject export (Q18) for moving songs to other DAWs.
 
 ---
 

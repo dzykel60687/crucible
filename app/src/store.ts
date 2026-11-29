@@ -16,6 +16,8 @@ export const ui = {
   focus: 'timeline' as 'timeline' | 'piano',
   tab: 'mixer' as Tab,
   panelOpen: true,
+  /** The marked part (D-045): a stretch of time on some tracks, in beats, or null. */
+  range: null as { tracks: number[]; start: number; end: number } | null,
   pxPerBeat: 28,
   scrollX: 0,
   scrollY: 0,
@@ -105,6 +107,14 @@ export async function run(line: string, opts: { quiet?: boolean; handles?: strin
   }
   changed()
   return replies
+}
+
+/** Tenths of a second as m:ss.t, or h:mm:ss.t past an hour: no part ever passes 59. */
+export function fmtClock(tenths: number, withTenths = true): string {
+  const t = Math.max(0, Math.round(tenths))
+  const s = Math.floor(t / 10) % 60, m = Math.floor(t / 600) % 60, h = Math.floor(t / 36000)
+  const rest = `${String(s).padStart(2, '0')}${withTenths ? `.${t % 10}` : ''}`
+  return h ? `${h}:${String(m).padStart(2, '0')}:${rest}` : `${m}:${rest}`
 }
 
 export function bpb(): number {

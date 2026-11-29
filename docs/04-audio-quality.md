@@ -34,6 +34,10 @@ These need no ears, so a coding session can run them unattended.
 | Silence | An empty project renders digital silence, all zeros. |
 | No allocation | The audio callback, run under the allocation detector, allocates nothing. |
 | Round-trip format | 24-bit in, 24-bit out, no dither: identical. 32-bit float in and out: identical. |
+| Fades (D-045) | A fade starts and ends in exact silence, only rises (in) or falls (out), is half level half way, and touches nothing between; a split with fades sounds the same. |
+| MP3 (D-045) | A 320 kbps MP3 decodes back to exactly the mix's length (LAME tag) and level. |
+| Export rate (D-045) | A 48 kHz project exported at 192 kHz: exact length, a sine within -100 dB of the ideal one. |
+| Ring-out (D-045) | A whole-song export keeps an instrument's ring until it is under -96 dBFS for a second; an endless one is cut at 60 s with W5025. |
 
 **Status 2026-11-22** (`crucible-engine/src/audio.rs` tests, run by `cargo test`): null test and
 round-trip pass for 16-bit (dither off), 24-bit and 32-bit float; determinism passes, including

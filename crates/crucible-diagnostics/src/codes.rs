@@ -185,6 +185,8 @@ codes! {
         "The message says why. Send a report (Settings, Diagnostics, Create report file), and use the file at its own rate meanwhile.";
     JournalOff = "W5024", "Saved, but crash recovery is off until the next save",
         "The project itself is saved. Its crash journal (journal.log beside it) could not be written, so changes made from here are lost if Crucible crashes before you save again. The message gives the reason: usually the folder is read-only, or another program holds the file.";
+    ExportRingCut = "W5025", "The export stopped while an instrument was still sounding",
+        "A whole-song export lets an instrument ring out until it is silent, for 60 seconds at most. This one was still sounding then (an endless pad, a noisy patch), so the file stops there. To choose where it ends, drag the song's end tab on the ruler, or mark the part to export.";
 
     // ---- 9: crashes and bugs
     NativeCrash = "E9001", "The program crashed",

@@ -50,6 +50,11 @@ thread_local! {
 /// `~/Library/Application Support/Crucible` on macOS, `~/.local/share/Crucible` on Linux. Holds
 /// this machine's settings, and the logs when the program's own folder cannot be written.
 pub fn data_dir() -> Option<PathBuf> {
+    // Tests point this somewhere of their own (`.cargo/config.toml`, `tools/gui-test.ps1`), so
+    // they leave nothing in the real folder.
+    if let Some(d) = std::env::var_os("CRUCIBLE_DATA_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
     dirs::data_local_dir().map(|d| d.join("Crucible"))
 }
 

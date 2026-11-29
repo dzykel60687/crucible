@@ -3,9 +3,12 @@
 //
 // Mouse model (D-027). Every gesture previews locally while the button is down and sends ONE
 // engine command on release, so a drag is one undo step and nothing is half-applied:
-//   click clip            select it (Shift adds, Ctrl toggles)
-//   drag clip body        move the selection in time and across tracks (snaps; Alt = free)
-//   Ctrl + drag           copy instead of move
+//   click clip            select it (Shift adds, Ctrl toggles); in its body, also the playhead
+//   drag the name strip   move the selection in time and across tracks (snaps; Alt = free)
+//   Ctrl + drag it        copy instead of move
+//   drag in the body      mark part of the track, across tracks too (D-045): right-click it to
+//                         split, delete or fade it; Del deletes it, Ctrl+E splits it
+//   drag a top corner     fade in (left) or out (right), audio clips (D-045)
 //   drag clip edge        trim that edge (content stays put in time)
 //   drag on empty space   rubber-band select (Shift adds); a plain click there moves the playhead
 //   double-click empty    new 1-bar MIDI clip on an instrument track
@@ -22,7 +25,7 @@
 import { tp } from './transport'
 import { clipPeaks, levelAt } from './wave'
 import { beats, ids, PPQ, type Clip } from './engine'
-import { bpb, changed, clip, created, lastSound, redraw, run, selectClips, songEnd, state, ui } from './store'
+import { bpb, changed, clip, created, fmtClock, lastSound, redraw, run, selectClips, songEnd, state, ui } from './store'
 
 // Track colours: cool and muted, so the accent and the red record/clip warnings stand out.
 export const COLORS = ['#5aa2ff', '#a78bfa', '#2dd4bf', '#e6b450', '#f47c96', '#7bd88f', '#94a3ff', '#c9a27e']
@@ -36,6 +39,7 @@ const PILL = { x: 14, w: 124, h: 26 } // the "Add audio" button on an audio trac
 export const hooks = {
   openClip: (_c: Clip) => {},
   clipMenu: (_c: Clip, _at: { x: number; y: number }) => {},
+  rangeMenu: (_at: { x: number; y: number }) => {},
   emptyMenu: (_trackId: number | null, _beat: number, _at: { x: number; y: number }) => {},
   addAudio: (_trackId: number) => {},
 }
@@ -65,6 +69,8 @@ new ResizeObserver(() => {
 }).observe(cv)
 
 const x = (beat: number) => beat * ui.pxPerBeat - ui.scrollX
+/** Seconds between the ruler's labels: the first that leaves room for one. */
+const RULER_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]
 const beatAt = (px: number) => (px + ui.scrollX) / ui.pxPerBeat
 const rowTop = (i: number) => RULER_H + i * C.rowH - ui.scrollY
 const rowAt = (py: number) => Math.floor((py - RULER_H + ui.scrollY) / C.rowH)
@@ -113,7 +119,25 @@ type Drag =
   | { kind: 'hbar'; grab: number }
   | { kind: 'end'; beat: number }
   | { kind: 'pill'; track: number }
+  | { kind: 'range'; id: number; a: number; row0: number; x0: number; y0: number; started: boolean; shift: boolean; ctrl: boolean }
+  | { kind: 'fade'; id: number; side: 'in' | 'out'; len: number }
 let drag: Drag | null = null
+
+// ------------------------------------------------------------------ fades (D-045)
+/** The fade curve the engine uses (audio.rs `fade_curve`): a raised cosine, 0 to 1. */
+const fadeCurve = (p: number) => (p <= 0 ? 0 : p >= 1 ? 1 : 0.5 - 0.5 * Math.cos(Math.PI * p))
+/** A clip's fades in beats, with a fade being dragged shown where it is. */
+function fadesOf(c: Clip): [number, number] {
+  let fi = (c.fade_in ?? 0) / PPQ, fo = (c.fade_out ?? 0) / PPQ
+  if (drag?.kind === 'fade' && drag.id === c.id) { if (drag.side === 'in') fi = drag.len; else fo = drag.len }
+  return [fi, fo]
+}
+/** The fade gain at `pos` beats into a clip `len` beats long. */
+function fadeAt(pos: number, len: number, fi: number, fo: number): number {
+  return (fi > 0 && pos < fi ? fadeCurve(pos / fi) : 1) * (fo > 0 && len - pos < fo ? fadeCurve((len - pos) / fo) : 1)
+}
+/** How tall the name strip of a clip is: where a drag moves the clip instead of marking. */
+const stripH = (h: number) => (h > 40 ? 16 : Math.round(h / 3))
 
 function rr(x0: number, y0: number, w: number, h: number, r: number) {
   ctx.beginPath()
@@ -192,6 +216,21 @@ export function draw() {
     ctx.textAlign = 'left'
   })
 
+  // The marked part (D-045): a lit band on each of its tracks, with edges.
+  const mark = ui.range
+  if (mark) {
+    const mx0 = x(mark.start), mx1 = x(mark.end)
+    tracks.forEach((t, i) => {
+      if (!mark.tracks.includes(t.id)) return
+      const y = rowTop(i) + 2
+      if (y > H || y + C.rowH < RULER_H) return
+      ctx.fillStyle = C.accent + '30'; ctx.fillRect(mx0, y, mx1 - mx0, C.rowH - 5)
+      ctx.fillStyle = C.accent; ctx.fillRect(Math.round(mx0), y, 1.5, C.rowH - 5); ctx.fillRect(Math.round(mx1) - 1, y, 1.5, C.rowH - 5)
+    })
+  }
+  const markText = mark ? `${mark.tracks.join(',')} ${+mark.start.toFixed(4)} ${+mark.end.toFixed(4)}` : ''
+  if (cv.dataset.range !== markText) cv.dataset.range = markText
+
   if (drag?.kind === 'marquee') {
     const [x0, x1] = [Math.min(drag.x0, drag.x1), Math.max(drag.x0, drag.x1)]
     const [y0, y1] = [Math.min(drag.y0, drag.y1), Math.max(drag.y0, drag.y1)]
@@ -205,11 +244,20 @@ export function draw() {
   ctx.fillStyle = C.surface; ctx.fillRect(0, 0, W, RULER_H)
   ctx.fillStyle = C.line; ctx.fillRect(0, RULER_H - 1, W, 1)
   ctx.font = `500 10.5px ${C.mono}`; ctx.textBaseline = 'middle'
-  for (let bar = Math.floor(first / per / labelStep) * labelStep; bar * per <= last; bar += labelStep) {
-    const px = Math.round(x(bar * per))
+  // The ruler reads minutes and seconds at round steps (Q14, 2026-11-28: the bar numbers read as
+  // minutes, "179"). The grid lines stay on bars and beats, where Snap puts things.
+  const secPerBeat = 60 / state.project.tempo_bpm, pxPerSec = ui.pxPerBeat / secPerBeat
+  const step = RULER_STEPS.find((s) => s * pxPerSec >= 56) ?? RULER_STEPS[RULER_STEPS.length - 1]
+  const labels: string[] = []
+  for (let i = Math.max(0, Math.floor(beatAt(0) * secPerBeat / step)); i * step <= beatAt(W) * secPerBeat; i++) {
+    const px = Math.round(x(i * step / secPerBeat)), label = fmtClock(i * step * 10, step < 1)
     ctx.fillStyle = C.lineS; ctx.fillRect(px, 14, 1, RULER_H - 14)
-    ctx.fillStyle = C.dim; ctx.fillText(String(bar + 1), px + 5, 20)
+    ctx.fillStyle = C.dim; ctx.fillText(label, px + 5, 20)
+    labels.push(label)
   }
+  // The labels, for the GUI test: written only when they change.
+  const ruler = labels.join(' ')
+  if (cv.dataset.ruler !== ruler) cv.dataset.ruler = ruler
 
   // The song's end (D-043): playback stops here. Past it the timeline is dimmed; the tab on the
   // ruler drags it further out.
@@ -266,14 +314,15 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
     if (cw > 30) ctx.fillText(c.name, cx + 6, y + 8.5, cw - 12)
   }
   const by = y + titleH + 2, bh = h - titleH - 5
+  const [fi, fo] = c.content.kind === 'audio' ? fadesOf(c) : [0, 0]
   ctx.fillStyle = col
   ctx.beginPath() // one path, one fill: far cheaper than a fillRect per pixel or note
   if (c.content.kind === 'audio') {
     const pk = clipPeaks(c) // null while an imported file's peaks load: the clip draws empty for a moment
     const mid = by + bh / 2, gain = Math.pow(10, c.gain_db / 20)
     for (let px = Math.max(cx, 0); pk && px < Math.min(cx + cw, W); px++) {
-      const b0 = (px - cx) / ui.pxPerBeat + offset
-      const a = Math.min(1, levelAt(pk, b0, b0 + 1 / ui.pxPerBeat) * gain) * bh * 0.48
+      const pos = (px - cx) / ui.pxPerBeat, b0 = pos + offset
+      const a = Math.min(1, levelAt(pk, b0, b0 + 1 / ui.pxPerBeat) * gain * fadeAt(pos, len, fi, fo)) * bh * 0.48
       ctx.rect(px, mid - a, 1, a * 2 || 1)
     }
   } else if (c.content.notes.length) {
@@ -291,6 +340,31 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
     }
   }
   ctx.fill()
+  // Fades (D-045): the curve over the clip, the faded part shaded, and a handle in each top corner.
+  if (c.content.kind === 'audio') {
+    const curve = (from: number, to: number, rising: boolean) => {
+      const w = (to - from) * ui.pxPerBeat
+      if (w < 1) return
+      const x0 = x(start + from), n = Math.max(2, Math.min(64, Math.round(w / 3)))
+      const yAt = (k: number) => by + bh - fadeCurve(rising ? k / n : 1 - k / n) * bh
+      ctx.beginPath(); ctx.moveTo(x0, by)
+      for (let k = 0; k <= n; k++) ctx.lineTo(x0 + (w * k) / n, yAt(k))
+      ctx.lineTo(x0 + w, by); ctx.closePath()
+      ctx.fillStyle = '#00000059'; ctx.fill()
+      ctx.beginPath()
+      for (let k = 0; k <= n; k++) ctx[k ? 'lineTo' : 'moveTo'](x0 + (w * k) / n, yAt(k))
+      ctx.strokeStyle = C.text + 'cc'; ctx.lineWidth = 1.25; ctx.stroke()
+    }
+    curve(0, fi, true)
+    curve(len - fo, len, false)
+    if (cw > 24) {
+      for (const hx of [x(start + fi), x(start + len - fo)]) {
+        ctx.fillStyle = C.text; ctx.globalAlpha = alpha * 0.9
+        ctx.fillRect(Math.round(Math.min(Math.max(hx - 3.5, cx + 1), cx + cw - 8)), y + 1, 7, 7)
+      }
+      ctx.globalAlpha = alpha
+    }
+  }
   ctx.restore()
   ctx.globalAlpha = 1
 }
@@ -321,7 +395,7 @@ function dropFits(idList: number[], dRows: number): boolean {
 }
 
 // ------------------------------------------------------------------ hit testing
-type Hit = { clip?: Clip; edge?: 'start' | 'end'; row: number }
+type Hit = { clip?: Clip; edge?: 'start' | 'end'; fade?: 'in' | 'out'; strip?: boolean; row: number }
 function hit(px: number, py: number): Hit {
   const row = rowAt(py)
   const t = state.project.tracks[row]
@@ -333,7 +407,15 @@ function hit(px: number, py: number): Hit {
     const x0 = x(c.start / PPQ), x1 = x((c.start + c.length) / PPQ)
     if (px < x0 || px > x1) continue
     const room = x1 - x0 > EDGE * 3
-    return { clip: c, row, edge: room && px - x0 <= EDGE ? 'start' : room && x1 - px <= EDGE ? 'end' : undefined }
+    const y = rowTop(row) + 4, strip = py - y <= stripH(C.rowH - 9)
+    // A fade handle sits in each top corner of an audio clip, at the end of its fade (D-045).
+    if (strip && c.content.kind === 'audio' && x1 - x0 > 24) {
+      const fi = (c.fade_in ?? 0) / PPQ, fo = (c.fade_out ?? 0) / PPQ
+      const hin = Math.max(x0 + 4, x((c.start / PPQ) + fi)), hout = Math.min(x1 - 4, x((c.start + c.length) / PPQ - fo))
+      if (Math.abs(px - hin) <= 6) return { clip: c, row, fade: 'in', strip }
+      if (Math.abs(px - hout) <= 6) return { clip: c, row, fade: 'out', strip }
+    }
+    return { clip: c, row, strip, edge: room && px - x0 <= EDGE ? 'start' : room && x1 - px <= EDGE ? 'end' : undefined }
   }
   return { row }
 }
@@ -382,6 +464,18 @@ cv.addEventListener('pointerdown', (e) => {
   const h = hit(e.offsetX, e.offsetY)
   if (h.row >= 0) ui.selTrack = state.project.tracks[h.row].id
   const c = h.clip
+  ui.range = null // any press on the tracks lets go of the marked part; a drag in a clip makes a new one
+  if (c && h.fade) {
+    if (!ui.selClips.has(c.id)) selectClips([c.id])
+    drag = { kind: 'fade', id: c.id, side: h.fade, len: ((h.fade === 'in' ? c.fade_in : c.fade_out) ?? 0) / PPQ }
+    changed()
+    return
+  }
+  if (c && !h.edge && !h.strip) {
+    drag = { kind: 'range', id: c.id, a: snap(beatAt(e.offsetX), e.altKey), row0: h.row, x0: e.offsetX, y0: e.offsetY, started: false, shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey }
+    changed()
+    return
+  }
   if (!c) {
     const pill = pillAt(e.offsetX, e.offsetY)
     if (pill !== null) { drag = { kind: 'pill', track: pill }; changed(); return }
@@ -416,8 +510,10 @@ cv.addEventListener('pointermove', (e) => {
     if (e.buttons) return
     const atEnd = overEnd(e.offsetX, e.offsetY)
     const h = e.offsetY < RULER_H ? null : hit(e.offsetX, e.offsetY)
-    cv.style.cursor = overBar(e.offsetY) ? 'default' : atEnd ? 'ew-resize' : e.offsetY < RULER_H ? 'text' : h?.edge ? 'ew-resize' : h?.clip ? 'grab' : pillAt(e.offsetX, e.offsetY) !== null ? 'pointer' : 'default'
-    const tip = atEnd ? 'The end of the song: playback stops here. Drag it right to give the song more room.' : ''
+    cv.style.cursor = overBar(e.offsetY) ? 'default' : atEnd ? 'ew-resize' : e.offsetY < RULER_H ? 'text' : h?.fade ? 'col-resize' : h?.edge ? 'ew-resize' : h?.clip ? (h.strip ? 'grab' : 'text') : pillAt(e.offsetX, e.offsetY) !== null ? 'pointer' : 'default'
+    const tip = atEnd ? 'The end of the song: playback stops here. Drag it right to give the song more room.'
+      : h?.fade ? `Drag to fade ${h.fade}`
+      : h?.clip && !h.edge ? (h.strip ? 'Drag to move the clip (Ctrl: copy). Double-click to open it.' : 'Drag to mark part of it, then right-click the marked part. Drag the name strip to move the clip.') : ''
     if (cv.title !== tip) cv.title = tip
     return
   }
@@ -432,6 +528,28 @@ cv.addEventListener('pointermove', (e) => {
   if (drag.kind === 'end') { drag.beat = Math.max(lastSound(), snap(beatAt(e.offsetX), e.altKey)); cv.style.cursor = 'ew-resize'; redraw(); return }
   if (drag.kind === 'scrub') { tp.pos = Math.max(0, snap(beatAt(e.offsetX), e.altKey)); redraw(); return }
   if (drag.kind === 'marquee') { drag.x1 = e.offsetX + ui.scrollX; drag.y1 = e.offsetY + ui.scrollY; marqueeSelect(drag); redraw(); return }
+  if (drag.kind === 'range') {
+    if (!drag.started && Math.hypot(e.offsetX - drag.x0, e.offsetY - drag.y0) < 4) return
+    if (!drag.started) { drag.started = true; selectClips([]) }
+    const b = Math.max(0, snap(beatAt(e.offsetX), e.altKey))
+    const ts = state.project.tracks, r1 = Math.max(0, Math.min(ts.length - 1, rowAt(e.offsetY)))
+    const [lo, hi] = [Math.min(drag.row0, r1), Math.max(drag.row0, r1)]
+    ui.range = b === drag.a ? null : { tracks: ts.slice(lo, hi + 1).map((t) => t.id), start: Math.min(drag.a, b), end: Math.max(drag.a, b) }
+    cv.style.cursor = 'text'
+    changed()
+    return
+  }
+  if (drag.kind === 'fade') {
+    const c = clip(drag.id)
+    if (c) {
+      const [fi, fo] = [(c.fade_in ?? 0) / PPQ, (c.fade_out ?? 0) / PPQ], len = c.length / PPQ
+      const b = snap(beatAt(e.offsetX), e.altKey)
+      drag.len = drag.side === 'in' ? Math.min(Math.max(0, b - c.start / PPQ), len - fo) : Math.min(Math.max(0, (c.start + c.length) / PPQ - b), len - fi)
+    }
+    cv.style.cursor = 'col-resize'
+    redraw()
+    return
+  }
   if (drag.kind === 'trim') {
     const c = clip(drag.id)
     if (c) drag.edge = clampTrim(c, drag.side, snap(beatAt(e.offsetX), e.altKey))
@@ -469,6 +587,28 @@ const finish = async (e: PointerEvent) => {
       // A plain click on empty space: put the playhead there.
       tp.pos = Math.max(0, snap(beatAt(d.x0 - ui.scrollX), e.altKey))
     }
+    changed()
+    return
+  }
+  if (d.kind === 'range') {
+    if (d.started) {
+      // Marked: the playhead goes to its start, so Play plays it.
+      if (ui.range && !tp.playing) tp.pos = ui.range.start
+      changed()
+      return
+    }
+    // A plain click in a clip's body selects it (Shift adds, Ctrl toggles) and puts the playhead there.
+    if (d.ctrl) selectClips(ui.selClips.has(d.id) ? [...ui.selClips].filter((i) => i !== d.id) : [...ui.selClips, d.id])
+    else if (d.shift) selectClips([...ui.selClips, d.id])
+    else selectClips([d.id])
+    if (!tp.playing) tp.pos = d.a
+    changed()
+    return
+  }
+  if (d.kind === 'fade') {
+    const c = clip(d.id)
+    const was = c ? ((d.side === 'in' ? c.fade_in : c.fade_out) ?? 0) / PPQ : d.len
+    if (c && Math.abs(was - d.len) > 1e-9) await run(`clip.fade #${c.id} --${d.side} ${+d.len.toFixed(6)}`)
     changed()
     return
   }
@@ -515,6 +655,11 @@ cv.addEventListener('dblclick', async (e) => {
 cv.addEventListener('contextmenu', (e) => {
   e.preventDefault()
   const h = hit(e.offsetX, e.offsetY)
+  const m = ui.range, under = state.project.tracks[h.row]
+  if (m && under && m.tracks.includes(under.id) && beatAt(e.offsetX) >= m.start && beatAt(e.offsetX) <= m.end) {
+    hooks.rangeMenu({ x: e.clientX, y: e.clientY })
+    return
+  }
   if (h.clip) {
     if (!ui.selClips.has(h.clip.id)) selectClips([h.clip.id])
     changed()

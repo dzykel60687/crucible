@@ -168,7 +168,7 @@
                 <File Id="Path" Source="{{main_binary_path}}" KeyPath="yes" Checksum="yes"/>
                 {{#each file_associations as |association| ~}}
                 {{#each association.ext as |ext| ~}}
-                <ProgId Id="{{../../product_name}}.{{ext}}" Advertise="yes" Description="{{association.description}}">
+                <ProgId Id="{{../../product_name}}.{{ext}}" Advertise="yes" Icon="ProductIcon" Description="{{association.description}}">
                     <Extension Id="{{ext}}" Advertise="yes">
                         <Verb Id="open" Command="Open with {{../../product_name}}" Argument="&quot;%1&quot;" />
                     </Extension>

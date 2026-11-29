@@ -18,6 +18,9 @@ const MAX_NOTES: usize = 100_000;
 const CLIPS: crate::command::Arg = req("clips", Kind::Text, "clip id (#4) or several (#4,#7)");
 const CLIP: crate::command::Arg = req("clip", Kind::Text, "clip id, e.g. #4");
 const TRACK: crate::command::Arg = req("track", Kind::Track, "name, position (1, 2, ...) or id (#3)");
+const MARK_TRACKS: crate::command::Arg = req("tracks", Kind::Text, "track ids, e.g. #1 or #1,#3");
+const MARK_START: crate::command::Arg = req("start", Kind::Number, "where the marked part starts, in beats");
+const MARK_END: crate::command::Arg = req("end", Kind::Number, "where it ends, in beats");
 
 pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec {
@@ -70,6 +73,34 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
         help: "Split clips at a position. Clips that do not cross it are left alone.",
         effect: Effect::Edit,
         run: clip_split,
+    },
+    Spec {
+        name: "clip.fade",
+        args: &[CLIPS, opt("in", Kind::Number, "fade-in length in beats (0 removes it)"), opt("out", Kind::Number, "fade-out length in beats (0 removes it)")],
+        help: "Fade audio clips in from their left edge and out to their right edge. Fades are shortened to fit the clip.",
+        effect: Effect::Edit,
+        run: clip_fade,
+    },
+    Spec {
+        name: "range.split",
+        args: &[MARK_TRACKS, MARK_START, MARK_END],
+        help: "Cut the clips on these tracks at both ends of the marked part, so it becomes its own clips.",
+        effect: Effect::Edit,
+        run: range_split,
+    },
+    Spec {
+        name: "range.delete",
+        args: &[MARK_TRACKS, MARK_START, MARK_END],
+        help: "Remove the marked part of the clips on these tracks, leaving a gap.",
+        effect: Effect::Edit,
+        run: range_delete,
+    },
+    Spec {
+        name: "range.fade",
+        args: &[MARK_TRACKS, MARK_START, MARK_END, req("side", Kind::Choice(&["in", "out"]), "in: clips starting inside it fade in to its end; out: clips ending inside it fade out from its start")],
+        help: "Fade audio clips in or out over the marked part.",
+        effect: Effect::Edit,
+        run: range_fade,
     },
     Spec { name: "clip.rename", args: &[CLIP, req("name", Kind::Text, "new name")], help: "Rename a clip.", effect: Effect::Edit, run: clip_rename },
     Spec {
@@ -220,7 +251,7 @@ fn clip_json(c: &Clip) -> serde_json::Value {
         Content::Midi { notes } => ("midi", json!({ "notes": notes.len() })),
     };
     json!({ "id": c.id, "track": c.track, "name": c.name, "kind": kind, "start": beats(c.start), "length": beats(c.length),
-            "offset": beats(c.offset), "gain_db": c.gain_db, "content": extra })
+            "offset": beats(c.offset), "gain_db": c.gain_db, "fade_in": beats(c.fade_in), "fade_out": beats(c.fade_out), "content": extra })
 }
 
 /// A beat count for people: at most three decimals, no trailing zeros (31.921, not 31.920833333333334).
@@ -259,7 +290,7 @@ fn clip_add(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         TrackKind::Audio => Content::Audio { source: format!("{name}.wav"), source_length: length, frames: 0, rate: 0 },
         TrackKind::Instrument => Content::Midi { notes: Vec::new() },
     };
-    let clip = Clip { id: e.project.next_clip_id, track, name, start, length, offset: 0, gain_db: 0.0, content };
+    let clip = Clip { id: e.project.next_clip_id, track, name, start, length, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content };
     e.project.check_clip(&clip).map_err(refuse)?;
     let id = e.project.add_clip(clip);
     let c = &e.project.clips[e.project.clips.len() - 1];
@@ -334,42 +365,189 @@ fn clip_trim(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         let c = e.project.clip_mut(i);
         c.length = end - c.start;
     }
+    e.project.clip_mut(i).fit_fades();
     check(e, i)?;
     let c = &e.project.clips[i];
     Ok(Reply::new(format!("Clip #{} now {} to {} beats", c.id, beats(c.start), beats(c.end())), clip_json(c)))
 }
 
+/// Split clip `i` at timeline tick `at`, if it crosses it: the left part stays clip `i`, the
+/// right part is a new clip, whose id is returned. The left keeps the fade in, the right the fade
+/// out; nothing is faded at the cut.
+fn split_one(e: &mut Engine, i: usize, at: i64) -> Option<u32> {
+    let c = Clip::clone(&e.project.clips[i]);
+    if at <= c.start || at >= c.end() {
+        return None;
+    }
+    let cut = at - c.start;
+    let mut right = c.clone();
+    right.start = at;
+    right.offset = c.offset + cut;
+    right.length = c.length - cut;
+    right.fade_in = 0;
+    right.fit_fades();
+    let left = e.project.clip_mut(i);
+    left.length = cut;
+    left.fade_out = 0;
+    left.fit_fades();
+    // MIDI: each side keeps only the notes that start inside it, shortened to its edge.
+    if let Content::Midi { notes } = &c.content {
+        let keep = |from: i64, to: i64| -> Vec<Note> {
+            notes.iter().filter(|n| n.start >= from && n.start < to).map(|n| Note { length: n.length.min(to - n.start), ..*n }).collect()
+        };
+        let split_point = c.offset + cut;
+        let left_notes: Vec<Note> = notes.iter().filter(|n| n.start < split_point).map(|n| Note { length: n.length.min(split_point - n.start), ..*n }).collect();
+        e.project.clip_mut(i).content = Content::Midi { notes: left_notes };
+        right.content = Content::Midi { notes: keep(split_point, i64::MAX) };
+    }
+    Some(e.project.add_clip(right))
+}
+
 fn clip_split(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let idx = clip_indices(e, a.need_text("clips")?)?;
     let at = ticks(a.need_number("at")?)?;
-    let mut created = Vec::new();
-    for i in idx {
-        let c = Clip::clone(&e.project.clips[i]);
-        if at <= c.start || at >= c.end() {
-            continue;
-        }
-        let cut = at - c.start;
-        let mut right = c.clone();
-        right.start = at;
-        right.offset = c.offset + cut;
-        right.length = c.length - cut;
-        e.project.clip_mut(i).length = cut;
-        // MIDI: each side keeps only the notes that start inside it, shortened to its edge.
-        if let Content::Midi { notes } = &c.content {
-            let keep = |from: i64, to: i64| -> Vec<Note> {
-                notes.iter().filter(|n| n.start >= from && n.start < to).map(|n| Note { length: n.length.min(to - n.start), ..*n }).collect()
-            };
-            let split_point = c.offset + cut;
-            let left_notes: Vec<Note> = notes.iter().filter(|n| n.start < split_point).map(|n| Note { length: n.length.min(split_point - n.start), ..*n }).collect();
-            e.project.clip_mut(i).content = Content::Midi { notes: left_notes };
-            right.content = Content::Midi { notes: keep(split_point, i64::MAX) };
-        }
-        created.push(e.project.add_clip(right));
-    }
+    let created: Vec<u32> = idx.into_iter().filter_map(|i| split_one(e, i, at)).collect();
     if created.is_empty() {
         return Err(refuse(format!("no given clip crosses beat {}", beats(at))));
     }
     Ok(Reply::new(format!("Split {} at beat {}", plural(created.len(), "clip"), beats(at)), json!({ "created": created })))
+}
+
+fn clip_fade(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let idx = clip_indices(e, a.need_text("clips")?)?;
+    let (fin, fout) = (a.number("in"), a.number("out"));
+    if fin.is_none() && fout.is_none() {
+        return Err(DawError::new(Code::BadArgument, "give --in, --out or both, in beats (0 removes a fade)"));
+    }
+    let fin = fin.map(|b| range("fade in", b, 0.0, 1.0e6, " beats")).transpose()?.map(ticks).transpose()?;
+    let fout = fout.map(|b| range("fade out", b, 0.0, 1.0e6, " beats")).transpose()?.map(ticks).transpose()?;
+    if let Some(&i) = idx.iter().find(|&&i| !e.project.clips[i].is_audio()) {
+        return Err(refuse(format!("clip #{} is a MIDI clip: fades are for audio clips", e.project.clips[i].id)));
+    }
+    for &i in &idx {
+        let c = e.project.clip_mut(i);
+        // The fade being set wins; the other one gives way if both would not fit.
+        if let Some(t) = fout {
+            c.fade_out = t.min(c.length);
+            c.fade_in = c.fade_in.min(c.length - c.fade_out);
+        }
+        if let Some(t) = fin {
+            c.fade_in = t.min(c.length);
+            c.fade_out = c.fade_out.min(c.length - c.fade_in);
+        }
+    }
+    let one = &e.project.clips[idx[0]];
+    let text = if idx.len() == 1 {
+        format!("Clip #{} fades: in {} beats, out {} beats", one.id, short(beats(one.fade_in)), short(beats(one.fade_out)))
+    } else {
+        format!("Set the fades of {}", plural(idx.len(), "clip"))
+    };
+    Ok(Reply::new(text, json!({ "clips": idx.iter().map(|&i| clip_json(&e.project.clips[i])).collect::<Vec<_>>() })))
+}
+
+// ---------------------------------------------------------------- marked parts (ranges)
+//
+// A marked part is a stretch of time on some tracks: `#1,#3 <start> <end>`, in beats. Each
+// command is one undo step, however many clips it cuts.
+
+/// Track ids named by `#1,#3` (ids, as clips are named). Order kept, duplicates dropped.
+fn track_ids(e: &Engine, raw: &str) -> Result<Vec<u32>, DawError> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let id: u32 = part.trim_start_matches('#').parse().map_err(|_| DawError::new(Code::TrackNotFound, format!("'{part}' is not a track id")))?;
+        if e.project.track_index(id).is_none() {
+            return Err(DawError::new(Code::TrackNotFound, format!("no track has id #{id}")));
+        }
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    if out.is_empty() {
+        return Err(DawError::new(Code::TrackNotFound, "no track ids given"));
+    }
+    Ok(out)
+}
+
+/// The marked part's tracks and its start and end in ticks.
+fn marked(e: &Engine, a: &Args) -> Result<(Vec<u32>, i64, i64), DawError> {
+    let tracks = track_ids(e, a.need_text("tracks")?)?;
+    let (s, t) = (ticks(a.need_number("start")?)?.max(0), ticks(a.need_number("end")?)?);
+    if t <= s {
+        return Err(DawError::new(Code::BadArgument, "the end of the marked part must come after its start"));
+    }
+    Ok((tracks, s, t))
+}
+
+/// Cut every clip on `tracks` at `s` and `t`. Returns the clips made and the ids of the clips
+/// now wholly inside the marked part.
+fn cut_marked(e: &mut Engine, tracks: &[u32], s: i64, t: i64) -> (Vec<u32>, Vec<u32>) {
+    let mut made = Vec::new();
+    for at in [s, t] {
+        // Clips added by the first cut sit at the end of the list; they are cut by the second.
+        for i in 0..e.project.clips.len() {
+            if tracks.contains(&e.project.clips[i].track)
+                && let Some(id) = split_one(e, i, at)
+            {
+                made.push(id);
+            }
+        }
+    }
+    let inside = e.project.clips.iter().filter(|c| tracks.contains(&c.track) && c.start >= s && c.end() <= t).map(|c| c.id).collect();
+    (made, inside)
+}
+
+fn range_split(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let (tracks, s, t) = marked(e, a)?;
+    let (made, inside) = cut_marked(e, &tracks, s, t);
+    if inside.is_empty() {
+        return Err(refuse("there is no clip in the marked part"));
+    }
+    Ok(Reply::new(
+        format!("Cut the marked part, beats {} to {}, into its own {}", short(beats(s)), short(beats(t)), if inside.len() == 1 { "clip".to_string() } else { plural(inside.len(), "clip") }),
+        json!({ "created": made, "inside": inside }),
+    ))
+}
+
+fn range_delete(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let (tracks, s, t) = marked(e, a)?;
+    let (_, inside) = cut_marked(e, &tracks, s, t);
+    if inside.is_empty() {
+        return Err(refuse("there is no clip in the marked part"));
+    }
+    e.project.clips.retain(|c| !inside.contains(&c.id));
+    Ok(Reply::new(format!("Deleted beats {} to {} on {}", short(beats(s)), short(beats(t)), plural(tracks.len(), "track")), json!({ "removed": inside })))
+}
+
+fn range_fade(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let (tracks, s, t) = marked(e, a)?;
+    let fade_in = a.need_text("side")? == "in";
+    let mut faded = Vec::new();
+    for i in 0..e.project.clips.len() {
+        let c = &e.project.clips[i];
+        if !tracks.contains(&c.track) || !c.is_audio() {
+            continue;
+        }
+        // In: the clip starts inside the marked part and fades in to its end. Out: the clip ends
+        // inside it and fades out from its start.
+        let (hit, len) = if fade_in { (s <= c.start && c.start < t, t.min(c.end()) - c.start) } else { (s < c.end() && c.end() <= t, c.end() - s.max(c.start)) };
+        if !hit {
+            continue;
+        }
+        let c = e.project.clip_mut(i);
+        if fade_in {
+            c.fade_in = len.min(c.length);
+            c.fade_out = c.fade_out.min(c.length - c.fade_in);
+        } else {
+            c.fade_out = len.min(c.length);
+            c.fade_in = c.fade_in.min(c.length - c.fade_out);
+        }
+        faded.push(c.id);
+    }
+    if faded.is_empty() {
+        let edge = if fade_in { "start" } else { "end" };
+        return Err(refuse(format!("no audio clip's {edge} is inside the marked part: mark from before a clip's {edge} to fade it")));
+    }
+    Ok(Reply::new(format!("Faded {} {}", if fade_in { "in" } else { "out" }, plural(faded.len(), "clip")), json!({ "faded": faded })))
 }
 
 fn clip_rename(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -608,6 +786,8 @@ fn project_demo(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         length: b(len),
         offset: b(2),
         gain_db: 0.0,
+        fade_in: 0,
+        fade_out: 0,
         content: Content::Audio { source: format!("{name}.wav"), source_length: b(len + 4), frames: 0, rate: 0 },
     };
     let midi = |track: u32, name: &str, start: i64, len: i64, notes: Vec<Note>| Clip {
@@ -618,6 +798,8 @@ fn project_demo(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         length: b(len),
         offset: 0,
         gain_db: 0.0,
+        fade_in: 0,
+        fade_out: 0,
         content: Content::Midi { notes },
     };
     let chords = |bars: i64, rnd: &mut dyn FnMut() -> f64, long_only: bool| -> Vec<Note> {

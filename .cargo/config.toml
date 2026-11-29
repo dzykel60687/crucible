@@ -17,3 +17,6 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [env]
 CPAL_ASIO_DIR = { value = "third-party/asiosdk", relative = true }
 LIBCLANG_PATH = { value = "../crucible-sdk/llvm/LLVM/bin", relative = true }
+# Programs started by cargo (tests, `cargo run`) keep Crucible's per-user files here instead of
+# in the real per-user folder: projects' working files, unsaved projects' audio, settings.
+CRUCIBLE_DATA_DIR = { value = "target/crucible-data", relative = true }

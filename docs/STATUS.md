@@ -7,11 +7,24 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Released: 0.0.5** on GitHub (`v0.0.5`, pre-release, 2026-11-28), from that test. Saving on a network
+- **Released: 0.0.5** on GitHub (`v0.0.5`, pre-release, 2026-11-28, commit `6a6ee45`, anonymous download hash matched), from that test. Saving on a network
   share works again (0.0.4 failed every save after the first there: the journal was deleted while
   held open); a left-click on a track's instrument opens its window, the right-click menu has the
   rest; the log records memory before and after a plugin is destroyed. Findings:
   `docs/test-reports/2026-11-28-home-desktop-findings.md`.
+- **After 0.0.5, uncommitted (2026-11-28):** Peak over the ceiling reads with a plus ("+1.6";
+  it showed "1.6", which he read as safe) and its tooltip says what the number means; the ruler
+  reads minutes and seconds (Q14 answered: "179" was a bar number), grid lines still on beats.
+  GUI test checks both; its two instrument-sound checks wait up to 4 s for the device (each failed once, timing).
+  **Marking part of a track, fades, MP3 and the export rate (D-045, at his ask):** a drag in a
+  clip's body marks part of the track (across tracks too), its name strip still moves it; the
+  marked part's menu splits it into its own clip, fades in or out over it, exports it or deletes
+  it (`range.split`, `range.delete`, `range.fade`, one undo step each; Del, Ctrl+E, Escape);
+  audio clips fade in and out from handles in their top corners (`clip.fade`, file format 7, one
+  smooth curve, shown in the waveform); MP3 export with LAME at 320 kbps (`mp3lame-encoder`,
+  LGPL, his yes); export at 44.1 to 192 kHz, converted while exporting; a whole-song export lets
+  an instrument ring out until it is silent instead of two seconds (W5025 new). Test sheet:
+  `docs/test-reports/2026-11-28-marking-fades-mp3.md`.
 - **Instruments and MIDI keyboards (D-044, 2026-11-27, released in 0.0.4):** the picker
   finds the VST3 instruments installed (scans by itself, then looks for new ones each time it
   opens; "Add a folder" for others); an instrument track loads one, opens its window floating
@@ -111,14 +124,28 @@ Update this file at the end of every session. Keep it short. Newest log entry on
   commands below.
 - **Dzyan's next step:** run `docs/test-reports/2026-11-20-M0-stepB-checklist.md` on the Lynx machine.
 
+## In progress overnight, 2026-11-28 to 29 (delete when done)
+
+His words, going to bed: "project as one crucible file. and add recording functionality. then
+commit and push." Read as the yes to release 0.0.6 too (the open question was "Commit, push and
+release 0.0.6", and "push" meant that on 2026-11-27 and 28). Order: (1) D-046 one-file project:
+`<Name>.crucible` (JSON, format 8, plugin settings inside as base64) with `audio/` beside it;
+journal, peaks and plugin-state files in `<data dir>/projects/<hash of the file's path>/`; old
+`project.json` folders still open and are moved into a backup subfolder on the next save;
+`.crucible` registered by the installer; the window opens the file it is started with.
+(2) Recording: keyboard into a MIDI clip first (verifiable here), then audio from the interface
+if it can be verified by machine. (3) Commit, build from the commit, GUI test, tag `v0.0.6`,
+push, pre-release, hash check.
+
 ## Blockers that need Dzyan
 
 | # | Blocker | His action |
 |---|---|---|
-| 1 | **Install 0.0.5 (saving on his share works again)** | From the releases page, over 0.0.4; save twice on `A:\` and click the instrument |
+| 0 | **Release 0.0.6** (marking parts, fades, MP3, export rate, instrument ring-out, Peak "+", ruler in minutes) | Yes or no; then `docs/test-reports/2026-11-28-marking-fades-mp3.md` |
+| 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
 | 2 | **Home desktop: 2026-11-26 changes, ASIO on the UMC202HD, then instruments with Keyscape, free instruments and the Axiom** | Close Reaper. `docs/test-reports/2026-11-26-second-session-changes.md`, `2026-11-25-home-desktop-umc202hd.md`, then `2026-11-27-instruments-and-keyboard.md`; then Settings, Diagnostics, Create report file, and send it |
-| 2a | **Choices** (Q14 to Q16, Q18, Q19) | Ruler in minutes or bars; Ctrl+drag everywhere or empty space only; convert audio while playing (4x less memory); a project as one `.crucible` file with audio beside it; recording: MIDI first or audio too |
-| 2b | **Two checks from 2026-11-28** | Notepad's Save as on `A:\`: also slow the first time? Keyscape alone in Reaper: how much memory, and how much stays after removing it? On the work laptop: `Remove-Item -Recurse -Force C:\localhost` |
+| 2a | **Choices** (Q15, Q16, Q18, Q19, Q21, Q22; Q23 holds quality notes and the 2 s instrument-tail gap) | Ctrl+drag everywhere or empty space only; convert audio while playing (4x less memory); a project as one `.crucible` file with audio beside it; recording: MIDI first or audio too; a 5 ms fade on every cut (Q21); more fade shapes (Q22) |
+| 2b | **One check from 2026-11-28** | Keyscape alone in Reaper: how much memory, and how much stays after removing it? (`C:\localhost` removed by him; the network check done) |
 | 3 | **The export that "plays no sound"** | Does `Crucible.wav` play in Reaper, or with Reaper closed? Its peak was +1.15 dBFS, so the file is not silent |
 | 4 | **Listen: playback and effects** | `docs/test-reports/2026-11-23-devlaptop-live-playback-and-asio.md` steps 1 to 5 |
 | 5 | **Lynx machine: ASIO, and Omnisphere when it is there** | Same report steps 6 and 7; then the instruments sheet there. The old `m0-play` checklist is optional now |
@@ -296,9 +323,27 @@ desktop Keyscape loaded, played from the Axiom and exported. His findings, evalu
   the tool would not remove a folder at the root of C:, so Dzyan was asked to.
 - Verified by machine: 89 unit tests, clippy, the window test on the 0.0.5 build. Not verified:
   the fix on his share (`A:\`), the click change by his hand.
-- 0.0.5 released at his word ("Go ahead and push"), tag `v0.0.5`. Explained in chat at his ask:
+- 0.0.5 released at his word ("Go ahead and push"): commit `6a6ee45`, tag `v0.0.5`, built from the commit, window test 89/89, anonymous download hash matched. Explained in chat at his ask:
   a fader's 0.0 dB means "unchanged", the meter reads the level; bit depth vs sample rate vs MP3
   bitrate; why the mix runs in 32-bit float; clipping does not change file size.
+- Then his screenshot: the song alone peaked "1.6" with the red light on. The readout had no
+  plus sign; fixed (uncommitted), with a GUI check. He asked for MP3 export (Q20: LAME, LGPL,
+  needs his yes), questioned 48 kHz (answered: a 48 kHz rate holds sound up to 24 kHz; hearing
+  ends near 20 kHz; one rate from recording to export), and asked how to decide left and right.
+- Then "basic functions": mark part of a track by dragging, cut it, fade in and out; and MP3
+  ("Sure, as long as MP3 exporter is very high quality, compact and efficient") and 192 and 48 kHz
+  exports. Built as D-045. Asked how a drag tells moving from marking and whether cuts get a 5 ms
+  fade; he answered neither, so the recommendation (name strip moves, body marks) was built and
+  automatic fades were left out (Q21). Told him plainly that 48 kHz (96 at most) suits his
+  projects, that 32-bit float is for files still being worked on, 24-bit for finished ones, MP3
+  for sharing. Verified by machine: 93 unit tests (4 new: fades, marked parts, MP3 decodes back
+  to the exact length, rate conversion within -100 dB), clippy, the window test with 13 new
+  checks (104 in all). Notices regenerated (LAME added). Not verified: anything by ear, the mouse by hand.
+- He pasted a Gemini conversation on sample rates and bit depth; checked it (right in its
+  conclusion; wrong that a 32-bit float file saves a clipped 24-bit recording, and on three
+  smaller points; Gemini then agreed). His rules from it: default 48 kHz, never limit or force a
+  rate, never assume one sound card (Q23, Q24). "Fix instrument tail": done (D-045 addendum,
+  94 unit tests). He removed `C:\localhost` and said the network test is done.
 
 ### 2026-11-27, instruments and MIDI keyboards before M0 (Claude Opus 5.5 and Fable 5.2)
 
