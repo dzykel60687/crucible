@@ -192,7 +192,7 @@ fn pick(tokens: &[String], window: &tauri::WebviewWindow) -> Result<Reply, DawEr
         };
         Reply::new(text, if files { json!({ "files": picked }) } else { json!({ "folder": picked.first() }) })
     };
-    // The GUI test (tools/gui-test.ps1) cannot work the system's picker. It puts its answer in
+    // The GUI test (tools/gui-test.ts) cannot work the system's picker. It puts its answer in
     // the environment before it starts the window and gets it back here. With `--ask` the real
     // picker is shown all the same; the test checks that it appears, and closes it.
     let canned = std::env::var_os(if project { "CRUCIBLE_TEST_PICK_PROJECT" } else if files { "CRUCIBLE_TEST_PICK_FILES" } else { "CRUCIBLE_TEST_PICK_FOLDER" });

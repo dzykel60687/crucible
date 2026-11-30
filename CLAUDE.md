@@ -35,7 +35,7 @@ When two of these conflict, the lower number wins. Details: `docs/01-vision-and-
    or hardware**. Never say audio works unless he confirmed it. Write his test steps into
    `docs/test-reports/` using the template there.
    **The window is tested by machine before he sees it** (D-038): after any change to it, run
-   `pwsh -File tools\gui-test.ps1` and do not report the change as working until it passes. It
+   `node tools/gui-test.ts` and do not report the change as working until it passes. It
    clicks the real program the way a hand does. Every GUI bug he or you find gets a check there.
 4. **Scope rule.** Build only what the current milestone in `docs/06-roadmap.md` names.
    A new feature idea goes into `docs/09-open-questions.md`, not into the code.
@@ -72,6 +72,14 @@ When two of these conflict, the lower number wins. Details: `docs/01-vision-and-
    built Doom and Quake: plain data and plain functions, few dependencies, no layers that only
    pass calls along, measured budgets. Every user action is a command in a table (D-022); the GUI
    calls commands and never implements behaviour of its own. A change that breaks a budget is a bug.
+12. **Two languages** (D-048, Dzyan 2026-11-29: "As few languages as we can manage ... Rust and
+   Typescript were all we should have needed"). Everything in the repository is Rust or
+   TypeScript, plus the window's CSS and its one HTML page. Development tools too: test helpers,
+   generators and release steps go into `tools/devtool` (Rust, never shipped) or `tools/*.ts`
+   (run by Node directly). No PowerShell, Python or JavaScript files. The installed program
+   needs nothing but Windows: never Node, Python or a runtime of any kind; Node is a build tool
+   for the window only. A new library needs a reason, and a library that drags in another
+   language or runtime is refused.
 
 ## How Dzyan wants to be talked to
 

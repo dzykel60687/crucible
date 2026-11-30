@@ -190,6 +190,67 @@ export const fmtPan = (p: number) => (Math.abs(p) < 0.005 ? 'C' : `${p < 0 ? 'L'
 
 /** Vertical drag on an element changes a number; the command runs once, on release. */
 /** A click without movement calls `click` instead (e.g. to type a value). */
+/** Replace an element's text with a text box until Enter, Escape or a click elsewhere. */
+export function inlineEdit(target: HTMLElement, value: string, done: (v: string) => void) {
+  const input = document.createElement('input')
+  input.className = 'input'
+  input.value = value
+  input.style.cssText = 'height:24px;width:90px;padding:0 6px;font:inherit'
+  const prev = target.innerHTML
+  target.replaceChildren(input)
+  input.focus(); input.select()
+  let finished = false
+  const finish = (ok: boolean) => {
+    if (finished) return
+    finished = true
+    target.innerHTML = prev
+    if (ok && input.value.trim() && input.value.trim() !== value) done(input.value.trim())
+    else changed()
+  }
+  input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false) }
+  input.onblur = () => finish(true)
+  input.onpointerdown = (e) => e.stopPropagation()
+}
+
+/** A volume fader or slider (Dzyan, 2026-11-29: "way too sensitive, way too easy to drag too
+ *  far, and hard to get back to exact value"). The drag moves it relative to where it was and
+ *  slowly: the whole travel takes 600 pixels of mouse movement whatever the control's size
+ *  (Shift: ten times finer). Values land on tenths of a dB, and 0.0 dB holds within half a dB of
+ *  it. The wheel steps half a dB (Shift: a tenth) and sends one command once it stops turning.
+ *  Double-click: 0 dB. */
+export function faderDrag(el: HTMLElement, axis: 'x' | 'y', get: () => number, preview: (db: number) => void, commit: (db: number) => void) {
+  const TRAVEL = 600
+  const settle = (db: number, fine: boolean) => { const v = Math.round(db * 10) / 10; return !fine && Math.abs(v) <= 0.5 ? 0 : v }
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    e.preventDefault(); e.stopPropagation()
+    try { el.setPointerCapture(e.pointerId) } catch { /* synthetic event: the drag still works over the element */ }
+    const start = dbToPos(get()), at0 = axis === 'x' ? e.clientX : -e.clientY
+    let db = get()
+    const mv = (m: PointerEvent) => {
+      const d = (axis === 'x' ? m.clientX : -m.clientY) - at0
+      db = settle(posToDb(Math.min(1, Math.max(0, start + d / (TRAVEL * (m.shiftKey ? 10 : 1))))), m.shiftKey)
+      preview(db)
+    }
+    const up = () => {
+      el.removeEventListener('pointermove', mv); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up)
+      if (db !== get()) commit(db)
+    }
+    el.addEventListener('pointermove', mv); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up)
+  })
+  let turning: number | null = null, timer = 0
+  el.addEventListener('wheel', (e) => {
+    e.preventDefault(); e.stopPropagation()
+    // Shift turns the wheel sideways in Chromium: deltaX then.
+    const dir = (e.deltaY || e.deltaX) < 0 ? 1 : -1
+    turning = Math.min(12, Math.max(-60, Math.round(((turning ?? get()) + dir * (e.shiftKey ? 0.1 : 0.5)) * 10) / 10))
+    preview(turning)
+    clearTimeout(timer)
+    timer = window.setTimeout(() => { const v = turning!; turning = null; if (v !== get()) commit(v) }, 400)
+  }, { passive: false })
+  el.addEventListener('dblclick', (e) => { e.stopPropagation(); commit(0) })
+}
+
 export function dragNumber(el: HTMLElement, get: () => number, opts: { min: number; max: number; perPx: number; step: number; preview: (v: number) => void; commit: (v: number) => void; reset?: number; click?: () => void }) {
   el.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return

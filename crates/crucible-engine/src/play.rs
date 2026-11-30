@@ -1248,7 +1248,8 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     // Keys noted by the audio thread since the last visit join the take.
     let stage = pl.rig.stage.clone();
     crate::record::poll(e, &stage.tap);
-    let recording = e.take.as_ref().map(|t| json!({ "from_beat": t.from as f64 / fpb, "notes": t.presses() }));
+    let now = e.player.as_ref().map_or(0, |pl| pl.session.position());
+    let recording = e.take.as_ref().map(|t| json!({ "from_beat": t.from as f64 / fpb, "notes": t.presses(), "tracks": crate::record::so_far(e, now) }));
     let Some(pl) = &e.player else { return Ok(Reply::text("Stopped")) };
     let sh = &pl.session.sh;
     let frame = pl.session.position();

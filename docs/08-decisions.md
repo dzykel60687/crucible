@@ -980,6 +980,13 @@ left-click on a track's instrument opens the plugin's window and nothing else; e
 (its window, a test note, keyboard and channel, change, remove) is in the track's right-click
 menu, on the instrument or anywhere on the track, instead of a second menu of its own.
 
+*Addendum, 2026-11-29 (his second test, two Keyscapes):* a click on a track's keyboard button
+adds or removes that track and leaves the others as they are, so one keyboard can play several
+instruments; Ctrl+click is "this track only" (it was the other way round). Loading an instrument
+still gives it the keyboards alone. A plugin's window has no minimise button of its own: it went
+to a stub at the bottom of the screen that a click on the instrument did not bring back; now it
+hides and returns with Crucible's window, and a click on the instrument restores and raises it.
+
 ## D-045. Marking part of a track, fades, MP3 export and the export rate. *Asked for by Dzyan 2026-11-28; MP3 with LAME Decided by him; the mouse design is Claude's, Proposed.*
 
 He asked for "basic functions": mark part of a track by dragging over it, cut it, and fade in and
@@ -1092,6 +1099,34 @@ in the loop: first a small capture test he runs on the UMC202HD, then the featur
 
 Also not built: a metronome and a count-in; recording over a loop; punching in over part of
 an existing clip; an input level meter (comes with sound recording).
+
+## D-048. Rust and TypeScript only, development tools included. *Decided by Dzyan 2026-11-29.*
+
+He saw GitHub's language bar list JavaScript, PowerShell, Python and HTML beside Rust and
+TypeScript: "We don't want this program ever depending on node, python or weird libraries. As
+few languages as we can manage, seems like Rust and Typescript were all we should have needed."
+
+Checked first. The installed program never depended on them: the 0.0.6 installer holds two
+programs, the licence and the notices, and needs only Windows (WebView2 is part of it). The other
+languages were development tools: the GUI test (JavaScript, 740 lines) and its launcher and two
+Win32 helpers (PowerShell), the notices generator (PowerShell), the icon drawer and the
+logo-options page (Python, HTML).
+
+- **`tools/devtool`** (Rust, a workspace member, never shipped): `icon` draws every app icon size
+  from the shapes and prints the top-bar SVG (identical, byte for byte, to the Python's);
+  `notices` writes THIRD-PARTY-NOTICES.txt (the same 271 crates and 163 texts), now from the
+  shipped programs only; `close-window`, `freeze-thread` and `memory` are the GUI test's and the
+  memory budget's Win32 calls. Its libraries were already in the build.
+- **`tools/gui-test.ts`**: the GUI test and its launcher in one TypeScript file, which Node 24
+  runs directly (`node tools/gui-test.ts`). Same checks, plus the session log scan and the
+  start-by-file check that the launcher did.
+- Removed: the five PowerShell files, the two JavaScript files, `app/icon.py`, `app/app-icon.png`,
+  `docs/logo-options/options.py` and its `index.html` (the logo is chosen; the SVGs stay).
+- Left: `app/index.html` (the page the window loads; a web window needs one) and the CSS.
+- Node stays as a build tool for the window (TypeScript must be compiled), never at run time.
+- CLAUDE.md rule 12 keeps it so.
+
+What GitHub will show after this: Rust, TypeScript, CSS and a sliver of HTML.
 
 ---
 

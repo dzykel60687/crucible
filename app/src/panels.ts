@@ -3,7 +3,7 @@ import { tp } from './transport'
 import { clipPeaks, levelAt } from './wave'
 import { icon } from './icons'
 import { effectMenu, fxLabel, openEffectEditor, openEffectPicker } from './effects'
-import { bpb, changed, clip, dbToPos, dragNumber, esc, fmtDb, fmtPan, posToDb, run, state, toggleMute, toggleSolo, ui, type Tab } from './store'
+import { bpb, changed, clip, dbToPos, dragNumber, esc, faderDrag, fmtDb, fmtPan, inlineEdit, run, state, toggleMute, toggleSolo, ui, type Tab } from './store'
 import { trackColor } from './timeline'
 import { beats, PPQ, q, type Clip, type Track } from './engine'
 
@@ -106,20 +106,10 @@ function strip(t: Track | null): HTMLElement {
     dbEl.textContent = `${fmtDb(db)} dB`
   }
   const target = t ? `track.gain #${t.id}` : 'master.gain'
-  fader.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return
-    e.preventDefault(); e.stopPropagation()
-    try { fader.setPointerCapture(e.pointerId) } catch { /* synthetic event */ }
-    let db = gain
-    const startPos = dbToPos(gain), y0 = e.clientY, h = fader.clientHeight - 12
-    const mv = (m: PointerEvent) => { db = posToDb(Math.min(1, Math.max(0, startPos + (y0 - m.clientY) / h * (m.shiftKey ? 0.1 : 1)))); place(db) }
-    const up = () => {
-      fader.removeEventListener('pointermove', mv); fader.removeEventListener('pointerup', up); fader.removeEventListener('pointercancel', up)
-      if (db !== gain) run(`${target} ${db}`)
-    }
-    fader.addEventListener('pointermove', mv); fader.addEventListener('pointerup', up); fader.addEventListener('pointercancel', up)
-  })
-  fader.addEventListener('dblclick', () => run(`${target} 0`))
+  faderDrag(fader, 'y', () => gain, place, (db) => run(`${target} ${db}`))
+  // The number under the fader: click it and type the exact value.
+  dbEl.style.cursor = 'text'
+  dbEl.addEventListener('click', () => inlineEdit(dbEl, fmtDb(gain), (v) => run(`${target} ${q(v.replace(/\s*db$/i, ''))}`)))
 
   if (t) {
     const knob = el.querySelector<SVGSVGElement>('.pan-knob')!
@@ -407,7 +397,7 @@ function piano(view: HTMLElement) {
   cv.addEventListener('pointermove', (e) => {
     if (e.buttons) return
     const hn = e.offsetX >= KEYS && e.offsetY >= RUL ? noteAt(e.offsetX, e.offsetY) : null
-    cv.style.cursor = hn?.edge ? 'ew-resize' : hn ? 'grab' : pianoTool === 'draw' && e.offsetX >= KEYS && e.offsetY >= RUL ? 'crosshair' : 'default'
+    cv.style.cursor = hn?.edge ? 'var(--cur-x)' : hn ? 'grab' : pianoTool === 'draw' && e.offsetX >= KEYS && e.offsetY >= RUL ? 'crosshair' : 'default'
   })
 }
 

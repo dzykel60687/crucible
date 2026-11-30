@@ -8,8 +8,8 @@ import { fxLabel, loadKinds, openEffectEditor, openEffectPicker } from './effect
 import { inst, instButton, instClick, instItems, keyButton, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
 import { cycleLayout, loadLayout } from './layout'
 import { deleteSelectedNote, drawMeters, renderPanel, renderTabs, selectTab, setCommandNames } from './panels'
-import { bpb, changed, clip, created, dbToPos, dragNumber, esc, flush, fmtClock, fmtDb, onChange, owe, pointerHeld, posToDb, redraw, run, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
-import { advance, device, settling, togglePlay as transportToggle, toggleRecord as transportRecord, tp } from './transport'
+import { bpb, changed, clip, created, dbToPos, dragNumber, esc, faderDrag, flush, fmtClock, fmtDb, inlineEdit, onChange, owe, pointerHeld, redraw, run, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
+import { advance, device, resetPeak, settling, togglePlay as transportToggle, toggleRecord as transportRecord, tp } from './transport'
 import { clampScroll, draw, dropTarget, follow, hooks, pasteTarget, recordingTracks, rowH, trackColor, zoom } from './timeline'
 import { frameDrawn, startTrail } from './trail'
 
@@ -37,7 +37,7 @@ top.innerHTML = `
   <div class="field position" title="Position: minutes and seconds"><span class="k">Position</span><span class="v"></span></div>
   <span class="spacer"></span>
   <div class="safety">
-    <div class="field headroom" title="Loudest moment since Play, in dB below the ceiling: 0 is the ceiling, a minus number is room to spare, a plus number (and the red light) is too loud and clips. Click to reset."><span class="k">Peak</span><span class="v" style="display:flex;align-items:center;gap:8px"><span id="peak"></span><span class="clip-light" id="clip"></span></span></div>
+    <div class="field headroom" title="The loudest moment of the last second and a half, in dB below the ceiling: 0 is the ceiling, a minus number is room to spare, a plus number is too loud and clips. The red light stays on after any over until you click it."><span class="k">Peak</span><span class="v" style="display:flex;align-items:center;gap:8px"><span id="peak"></span><span class="clip-light" id="clip"></span></span></div>
   </div>
   <span class="sep"></span>
   <div class="device" id="device"><span class="dot"></span><span id="dev-text"></span><span class="xruns" id="xruns"></span></div>
@@ -132,7 +132,7 @@ if (inTauri) {
 $('#t-start').onclick = () => { tp.pos = 0; changed() }
 el.play.onclick = togglePlay
 el.rec.onclick = toggleRecord
-$('.headroom').onclick = () => { tp.peakDb = -Infinity; tp.clipped = false; changed() }
+$('.headroom').onclick = () => { resetPeak(); changed() }
 $('#device').onclick = () => openSettings('Audio')
 $('#gear').onclick = () => openSettings()
 
@@ -148,26 +148,6 @@ $('#f-sig').onclick = (e) => {
   menu({ x: r.left, y: r.bottom + 4 }, sigs.map((s) => ({ label: s, action: () => run(`project.signature ${s.replace('/', ' ')}`) })))
 }
 
-function inlineEdit(target: HTMLElement, value: string, done: (v: string) => void) {
-  const input = document.createElement('input')
-  input.className = 'input'
-  input.value = value
-  input.style.cssText = 'height:24px;width:90px;padding:0 6px;font:inherit'
-  const prev = target.innerHTML
-  target.replaceChildren(input)
-  input.focus(); input.select()
-  let finished = false
-  const finish = (ok: boolean) => {
-    if (finished) return
-    finished = true
-    target.innerHTML = prev
-    if (ok && input.value.trim() && input.value.trim() !== value) done(input.value.trim())
-    else changed()
-  }
-  input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false) }
-  input.onblur = () => finish(true)
-  input.onpointerdown = (e) => e.stopPropagation()
-}
 
 // ------------------------------------------------------------------ track headers
 const rows = $('#header-rows')
@@ -213,26 +193,11 @@ function renderHeaders() {
     // Effects from the track itself (asked for 2026-11-26); pan is on the mixer strip.
     $('.fx', row).onclick = (e) => { e.stopPropagation(); const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); fxMenu(id, { x: r.left, y: r.bottom + 4 }) }
     const g = $('.gain', row), hf = $('.hfader', row)
-    // The slider is the mixer's fader lying down: the same travel, the same command.
-    hf.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return
-      e.preventDefault(); e.stopPropagation()
-      try { hf.setPointerCapture(e.pointerId) } catch { /* synthetic event */ }
-      const start = dbToPos(t.gain_db), x0 = e.clientX, w = Math.max(1, hf.clientWidth - 8)
-      let db = t.gain_db
-      const mv = (m: PointerEvent) => {
-        db = posToDb(Math.min(1, Math.max(0, start + (m.clientX - x0) / w * (m.shiftKey ? 0.1 : 1))))
-        hf.style.setProperty('--p', String(dbToPos(db)))
-        g.textContent = `${fmtDb(db)} dB`
-      }
-      const up = () => {
-        hf.removeEventListener('pointermove', mv); hf.removeEventListener('pointerup', up); hf.removeEventListener('pointercancel', up)
-        if (db !== t.gain_db) run(`track.gain #${id} ${db}`)
-      }
-      hf.addEventListener('pointermove', mv); hf.addEventListener('pointerup', up); hf.addEventListener('pointercancel', up)
-    })
-    hf.addEventListener('dblclick', (e) => { e.stopPropagation(); run(`track.gain #${id} 0`) })
-    dragNumber(g, () => t.gain_db, { min: -60, max: 24, perPx: 0.25, step: 0.1, reset: 0, preview: (v) => (g.textContent = `${fmtDb(v)} dB`), commit: (v) => run(`track.gain #${id} ${+v.toFixed(1)}`) })
+    // The slider is the mixer's fader lying down: the same law, the same command, calm to drag.
+    faderDrag(hf, 'x', () => t.gain_db, (db) => { hf.style.setProperty('--p', String(dbToPos(db))); g.textContent = `${fmtDb(db)} dB` }, (db) => run(`track.gain #${id} ${db}`))
+    // The number: drag it up or down, or click it and type the exact value.
+    dragNumber(g, () => t.gain_db, { min: -60, max: 24, perPx: 0.1, step: 0.1, reset: 0, preview: (v) => (g.textContent = `${fmtDb(v)} dB`), commit: (v) => run(`track.gain #${id} ${+v.toFixed(1)}`),
+      click: () => inlineEdit(g, fmtDb(t.gain_db), (v) => run(`track.gain #${id} ${q(v.replace(/\s*db$/i, ''))}`)) })
   })
   rows.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((b) => (b.onclick = () => addTrack(b.dataset.add as 'audio' | 'instrument')))
 }

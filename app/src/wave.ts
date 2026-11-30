@@ -3,11 +3,14 @@
 import { exec, q, type Clip } from './engine'
 import { changed, state } from './store'
 
-/** `data[k] * scale` is the level (0..1) of the k-th slice; `perBeat` slices per beat of content. */
+/** `data[k] * scale` is the level of the k-th slice, 1 at full scale and up to 2 (+6 dBFS) for a
+ *  file that goes over; `perBeat` slices per beat of content. */
 export interface Peaks { data: ArrayLike<number>; perBeat: number; scale: number }
 
 const FRAMES_PER_PEAK = 256 // as in crucible-engine/src/audio.rs
 const cache = new Map<string, Uint8Array | 'loading' | 'failed'>()
+/** The byte for full scale in the outlines the engine sends (`full` in its reply). */
+let full = 127.5
 let cacheFolder: string | null = null
 
 function decode(b64: string): Uint8Array {
@@ -26,12 +29,13 @@ export function clipPeaks(c: Clip): Peaks | null {
   const hit = cache.get(content.source)
   const p = state.project
   const framesPerBeat = (p.sample_rate * 60) / p.tempo_bpm
-  if (hit instanceof Uint8Array) return { data: hit, perBeat: framesPerBeat / FRAMES_PER_PEAK, scale: 1 / 255 }
+  if (hit instanceof Uint8Array) return { data: hit, perBeat: framesPerBeat / FRAMES_PER_PEAK, scale: 1 / full }
   if (!hit) {
     cache.set(content.source, 'loading')
     exec(`audio.peaks ${q(content.source)}`)
       .then((r) => {
         const reply = r.replies[0]
+        if (reply?.ok && reply.data.full) full = reply.data.full
         cache.set(content.source, reply?.ok ? decode(reply.data.peaks) : 'failed')
         changed()
       })

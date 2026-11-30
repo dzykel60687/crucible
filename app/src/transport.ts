@@ -12,19 +12,23 @@ export const tp = {
   pos: 0,
   /** Meter levels by track id (0 = master), linear 0..1: now, and the held peak, left and right. */
   levels: new Map<number, { l: number; r: number; pl: number; pr: number }>(),
-  /** Loudest master sample since play started, in dBFS, and whether it reached full scale. */
+  /** Loudest master sample of the last moment (PEAK_HOLD_MS), in dBFS: it follows the music and
+   *  falls back by itself (asked for 2026-11-29: it used to hold the loudest since Play). */
   peakDb: -Infinity,
+  /** Whether the master went over full scale since the light was last clicked. Stays lit, so an
+   *  over is seen even if it happened while nobody was looking. */
   clipped: false,
   dropouts: 0,
-  /** A take is being recorded (D-047): where it began, in beats, and the keys pressed so far. */
-  recording: null as { from: number; notes: number } | null,
+  /** A take is being recorded (D-047): where it began, in beats, the keys pressed so far, and
+   *  the notes so far by track as [pitch, start beat, length in beats, velocity]. */
+  recording: null as { from: number; notes: number; tracks: Map<number, number[][]> } | null,
 }
 
 type Status = {
   playing: boolean; beat: number; dropouts: number; error: string | null; stopped_because?: string | null; ended?: boolean
   peak: [number | null, number | null]
   tracks: { id: number; peak: [number | null, number | null] }[]
-  recording?: { from_beat: number; notes: number } | null
+  recording?: { from_beat: number; notes: number; tracks?: { id: number; notes: number[][] }[] } | null
   device: { buffer_frames: number; buffer_ms: number; device: string; sample_rate: number; format: string }; driver: string; notes: string[]
 }
 
@@ -40,6 +44,12 @@ let seeking = 0, polling = false, toldError = false
 const fresh = new Map<number, [number, number]>()
 
 const lin = (db: number | null) => (db === null ? 0 : Math.pow(10, db / 20))
+/** How long the Peak readout keeps a loud moment before it falls back. */
+const PEAK_HOLD_MS = 1500
+/** The master's peaks as the engine reported them, oldest first: when, and how loud in dBFS. */
+const peaks: { at: number; db: number }[] = []
+/** Let go of the remembered peaks: Play again, or a click on the readout. */
+export function resetPeak() { peaks.length = 0; tp.peakDb = -Infinity; tp.clipped = false }
 
 /** A level from somewhere other than playback: an instrument played while the song is stopped. */
 export function showLevel(id: number, l: number, r: number) {
@@ -69,7 +79,7 @@ export async function toggleRecord() {
   if (!tp.playing) await start(true)
   else {
     const r = await run('transport.record')
-    if (r.at(-1)?.ok) { tp.recording = { from: r.at(-1)!.data?.from_beat ?? tp.pos, notes: 0 }; changed() }
+    if (r.at(-1)?.ok) { tp.recording = { from: r.at(-1)!.data?.from_beat ?? tp.pos, notes: 0, tracks: new Map() }; changed() }
   }
 }
 
@@ -87,9 +97,8 @@ async function start(record: boolean) {
   const reply = r.at(-1)
   if (!reply?.ok) return
   tp.playing = true
-  tp.recording = record ? { from, notes: 0 } : null
-  tp.peakDb = -Infinity
-  tp.clipped = false
+  tp.recording = record ? { from, notes: 0, tracks: new Map() } : null
+  resetPeak()
   tp.dropouts = 0
   toldError = false
   anchorBeat = expected = tp.pos = from
@@ -109,6 +118,9 @@ async function poll() {
     const asked = seeking
     try {
       const d = (await exec('transport.status')).replies[0]?.data as Status | undefined
+      // Stopped while the answer was on its way: it is old news. It used to light Record again
+      // (found by the GUI test, 2026-11-29).
+      if (!tp.playing) break
       if (!d?.playing) {
         // The engine stopped by itself: the song ended (D-043, no message for that), another
         // project was opened, or the device went away.
@@ -129,12 +141,17 @@ async function poll() {
         anchorAt = now
       }
       fresh.set(0, [lin(d.peak[0]), lin(d.peak[1])])
+      const db = Math.max(d.peak[0] ?? -Infinity, d.peak[1] ?? -Infinity)
+      if (Number.isFinite(db)) {
+        peaks.push({ at: performance.now(), db })
+        if (db >= 0) tp.clipped = true
+      }
       for (const t of d.tracks) fresh.set(t.id, [lin(t.peak[0]), lin(t.peak[1])])
       // Numbers only. The top bar reads them every frame; nothing here rebuilds the page. A
       // rebuild on every dropout made the faders jump and swallowed clicks (found 2026-11-25).
       tp.dropouts = d.dropouts
-      const rec = d.recording ? { from: d.recording.from_beat, notes: d.recording.notes } : null
-      if ((rec === null) !== (tp.recording === null)) { tp.recording = rec; changed() } else if (rec && tp.recording) tp.recording.notes = rec.notes
+      const rec = d.recording ? { from: d.recording.from_beat, notes: d.recording.notes, tracks: new Map((d.recording.tracks ?? []).map((t) => [t.id, t.notes] as [number, number[][]])) } : null
+      if ((rec === null) !== (tp.recording === null)) { tp.recording = rec; changed() } else if (rec && tp.recording) { tp.recording.notes = rec.notes; tp.recording.tracks = rec.tracks }
       if (!device) {
         device = { ...d.device, driver: d.driver }
         changed()
@@ -176,12 +193,10 @@ export function advance(dt: number) {
     tp.levels.set(id, lv)
   }
   fresh.clear()
-  const m = tp.levels.get(0)!
-  const peak = Math.max(m.pl, m.pr)
-  if (tp.playing && peak > 0) {
-    tp.peakDb = Math.max(tp.peakDb, 20 * Math.log10(peak))
-    if (peak >= 1) tp.clipped = true
-  }
+  // Peak: the loudest of the last moment, so it comes back down when the music does.
+  const old = performance.now() - PEAK_HOLD_MS
+  while (peaks.length && peaks[0].at < old) peaks.shift()
+  tp.peakDb = peaks.reduce((m, p) => Math.max(m, p.db), -Infinity)
 }
 
 /** True while something on screen still moves (meters falling back). Lets the draw loop stop. */

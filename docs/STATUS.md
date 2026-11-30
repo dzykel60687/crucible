@@ -7,7 +7,10 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **0.0.6 (2026-11-29, overnight at his word):** a project is one `<Name>.crucible` file with
+- **Released: 0.0.6** on GitHub (`v0.0.6`, pre-release, 2026-11-29, commit `ff30407`; built from the
+  commit, window test 111 of 111 plus the start-by-file check, installer read with `dark` (the
+  `.crucible` association is in it), anonymous download hash matched; never installed).
+  **In it (overnight at his word):** a project is one `<Name>.crucible` file with
   its audio beside it (D-046: plugin settings inside the file; journal, peaks and loose settings
   in the per-user folder `projects/<key>/`; old folders open and are tidied on their first save,
   nothing deleted; `.crucible` registered by the installer; the window opens the file it is
@@ -60,7 +63,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Audio devices are real** (D-038): Settings, Audio lists the outputs and inputs Windows has,
   the rate each runs at, which other programs are using them, and sets output, driver and buffer.
   Plugging in and out is noticed. **Not yet tried with a real device being plugged in.**
-- **`tools/gui-test.ps1` tests the real window by machine**: 34 checks, all passing on the dev
+- **`node tools/gui-test.ts` tests the real window by machine** (was `tools/gui-test.ps1` until D-048): 34 checks at first, all passing on the dev
   laptop. Run it after every change to the window.
 - **Audio files and offline export work** (D-031, built overnight 2026-11-22 at Dzyan's request):
   `audio.import` (WAV copied, MP3/FLAC decoded once), `clip.place`, real waveforms (`audio.peaks`,
@@ -111,7 +114,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
   clips, commands queued in order and run off the window's main thread.
 - **Licence: GPL-3.0-or-later** (D-036, decided 2026-11-23): "totally open software". `LICENSE` at
   the root, installed as `LICENSE.txt`. All 269 third-party crates in the Windows build are GPLv3-compatible (counted 2026-11-26); their
-  notices are in `THIRD-PARTY-NOTICES.txt` (`tools/third-party-notices.ps1` regenerates it). The
+  notices are in `THIRD-PARTY-NOTICES.txt` (`devtool notices` regenerates it). The
   ASIO SDK is used under its GPLv3 option, so nothing needs signing.
 - **Git:** **public** repo (since 2026-11-23, at his word) `github.com/dzykel60687/crucible`, branch `main`, commits under
   `dzykel60687@users.noreply.github.com` (set in this repo only, not globally).
@@ -178,8 +181,8 @@ machine (Q6); GUI feel of mouse editing, the five layouts and the piano roll.
 
 6. For every later release, in this order: bump `version` in `Cargo.toml`,
    `app/src-tauri/tauri.conf.json`, `app/package.json` and `app/package-lock.json`; re-run
-   `tools/third-party-notices.ps1` if dependencies changed; scan for employer and personal data;
-   **commit**; build (so the log headers name the commit); run `tools/gui-test.ps1` on the build;
+   `devtool notices` (`cargo run --release -p crucible-devtool -- notices`) if dependencies changed; scan for employer and personal data;
+   **commit**; build (so the log headers name the commit); run `node tools/gui-test.ts` on the build;
    tag `v<version>`, push; create the GitHub release with the `.msi`; check the anonymous download.
    Crucible never checks for updates itself (D-041): a newer installer replaces the older version.
 7. Logging follow-ups (D-037): record and MIDI input will need their own `AUDIO`-style lines;
@@ -299,6 +302,46 @@ Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DS
 
 ## Session log
 
+### 2026-11-29, day: two languages only, his first 0.0.6 findings (Claude Opus 5.5)
+
+He is testing 0.0.6 on the home desktop. Old projects are throwaway until he says otherwise.
+
+- **D-048, Rust and TypeScript only** (his ask, from GitHub's language bar). Checked: the
+  installer only ever held two programs and two text files. The dev tools moved: `tools/devtool`
+  (Rust, never shipped: `icon`, `notices`, `close-window`, `window`, `freeze-thread`, `memory`),
+  `tools/gui-test.ts` (the test and its launcher, run by `node tools/gui-test.ts`). Removed the
+  PowerShell, JavaScript and Python files, `app/app-icon.png` and the logo-options generator.
+  CLAUDE.md rule 12. `devtool icon` reproduces the top-bar SVG byte for byte; `devtool notices`
+  the same 271 crates, now counted from the shipped programs only.
+- **Icon** fills its slot: the dark square that a dark taskbar hid is gone (`devtool icon`).
+- **Two instruments on one keyboard**: a click on a track's keyboard button adds or removes that
+  track, the others stay; Ctrl+click is "this track only" (was the other way round, D-044).
+- **Notes show while recording**: `transport.status` carries the take so far per track
+  (`record::so_far`), drawn in the red band.
+- **Plugin windows**: no minimise button of their own (they go and come back with Crucible's
+  window); a click on the instrument restores and raises a window that is open but minimised
+  or behind (`editor_window::bring_forward`). His Keyscape windows had become stubs.
+- **Drag cursors**: small double arrows (`--cur-x`, `--cur-y` in style.css) instead of the
+  system's large ones on sliders, faders, knobs, numbers and clip edges.
+- **Peak** is the loudest moment of the last 1.5 s, so it follows the music and falls back by
+  itself; the red light stays on after any over until clicked (it held the loudest since Play).
+- **Faders**: relative and slow (the whole travel is 600 px of mouse movement, Shift ten times
+  finer), tenths of a dB, 0.0 dB catches within half a dB, the wheel steps 0.5 dB and sends one
+  command when it stops, a click on the dB number types an exact value (`faderDrag`).
+- **Overs marked on the waveform**: red where that track alone goes over full scale at its clip,
+  track and master volume. Waveform outlines now reach +6 dBFS (byte 127.5 = full scale, cache
+  files `.pk2`), so a hot MP3 is still seen when turned down. The sum of tracks and effects is not
+  predicted; the Peak readout catches that.
+- Found by the GUI test on the way: a status reply that arrived after Stop lit Record again
+  (fixed); `devtool close-window --pid` first closed every window of the process, the web view's
+  included (now the main window only, as .NET's CloseMainWindow did).
+- Loading an instrument still gives it the keyboards alone (D-044); its button adds the others back.
+- Verified by machine: 125 window checks, 100 unit tests, clippy. Not verified: anything by
+  hand or ear. Uncommitted, waiting on "0.0.7 now?".
+- Asked, not answered yet: link imported files where they are, as Reaper does, instead of
+  copying them into `audio/` (Q25). Next: recording from the interface's inputs ("Should by
+  default come from the UMC or Lynx": the input defaults to the interface played through).
+
 ### 2026-11-29, overnight: one-file projects and recording (Claude Fable 5.2)
 
 His words going to bed: "project as one crucible file. and add recording functionality. then
@@ -325,7 +368,8 @@ rate, never assume one sound card.
   no input path yet, nothing of it testable here, ASIO least of all, and timing must be measured
   on his interface, not guessed). "commit and push" was read as release too.
 - Verified by machine: 100 unit tests, clippy, the window test on the build from the commit
-  (counts in the release notes). The installer was read, not installed. Not verified: Explorer's
+  (111 checks and the start-by-file check). Released as `v0.0.6`, commit `ff30407`, hash matched.
+  The installer was read, not installed. Not verified: Explorer's
   double-click and icon, Keyscape, the Axiom's pedal, the share, anything by ear.
 
 ### 2026-11-28, his first test with Keyscape and the Axiom (Claude Opus 5.5)

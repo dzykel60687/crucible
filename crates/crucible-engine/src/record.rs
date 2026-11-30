@@ -183,19 +183,43 @@ fn notes(events: &[(i64, crucible_plugin_host::Midi)], end: i64) -> Heard {
     h
 }
 
+/// What each instrument track heard of a take, as notes in ticks from the take's start tick.
+/// Keys still down end at `at`. Tracks that heard nothing are left out.
+fn heard(e: &Engine, take: &Take, at: u64) -> (i64, i64, Vec<(crucible_project::Track, Heard)>) {
+    let fpt = e.project.frames_per_tick();
+    let tick = |frame: u64| (frame as f64 / fpt).round() as i64;
+    let (start, end) = ((take.from as f64 / fpt).floor() as i64, tick(at.max(take.from)));
+    let mut out = Vec::new();
+    for t in e.project.tracks.iter().filter(|t| t.kind == TrackKind::Instrument) {
+        let mine: Vec<(i64, crucible_plugin_host::Midi)> = take.events.iter().filter(|(_, k)| e.rack.hears(t, k)).map(|(f, k)| ((tick(*f) - start).max(0), k.midi)).collect();
+        if !mine.is_empty() {
+            out.push((t.clone(), notes(&mine, (end - start).max(1))));
+        }
+    }
+    (start, end, out)
+}
+
+/// The take so far, for the window to draw while it records (Dzyan, 2026-11-29: "it should show
+/// the notes played right away"): per track, each note as [pitch, start beat, length in beats,
+/// velocity], song time. The latest 4,000 per track.
+pub(crate) fn so_far(e: &Engine, at: u64) -> serde_json::Value {
+    let Some(take) = &e.take else { return serde_json::Value::Null };
+    let (start, _, tracks) = heard(e, take, at);
+    let beats = crate::clips::beats;
+    json!(tracks.iter().map(|(t, h)| {
+        let skip = h.notes.len().saturating_sub(4_000);
+        json!({ "id": t.id, "notes": h.notes.iter().skip(skip).map(|n| json!([n.pitch, beats(start + n.start), beats(n.length), n.velocity])).collect::<Vec<_>>() })
+    }).collect::<Vec<_>>())
+}
+
 /// End the take at timeline frame `at`: one new MIDI clip on every instrument track that heard
 /// notes, each through `clip.take`. Returns what to tell the person and the reply's data, or
 /// `None` when no take was running.
 pub(crate) fn finish(e: &mut Engine, at: u64, lost: u64) -> Option<(String, serde_json::Value)> {
     let take = e.take.take()?;
-    let fpt = e.project.frames_per_tick();
-    let tick = |frame: u64| (frame as f64 / fpt).round() as i64;
-    let (start, end) = ((take.from as f64 / fpt).floor() as i64, tick(at.max(take.from)));
-    let tracks: Vec<_> = e.project.tracks.iter().filter(|t| t.kind == TrackKind::Instrument).cloned().collect();
+    let (start, end, tracks) = heard(e, &take, at);
     let (mut made, mut said, mut left_out) = (Vec::new(), Vec::new(), 0);
-    for t in &tracks {
-        let mine: Vec<(i64, crucible_plugin_host::Midi)> = take.events.iter().filter(|(_, k)| e.rack.hears(t, k)).map(|(f, k)| ((tick(*f) - start).max(0), k.midi)).collect();
-        let heard = notes(&mine, (end - start).max(1));
+    for (t, heard) in &tracks {
         left_out += heard.left_out;
         if heard.notes.is_empty() {
             continue;

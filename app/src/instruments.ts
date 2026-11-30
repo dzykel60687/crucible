@@ -92,15 +92,16 @@ export function keyButton(t: Track): { on: boolean; title: string } {
   const ch = t.input_channel ? `, channel ${t.input_channel}` : ''
   const there = inst.keyboards.length ? inst.keyboards.map((k) => k.name).join(', ') : 'none'
   const no = inst.refused.length ? ` Could not open: ${inst.refused.map((r) => `${r.name} (${r.why})`).join('; ')}.` : ''
-  return { on, title: `${on ? `Played by ${from}${ch}` : 'Not played by the keyboards'}. Click: play this track only. Ctrl+click: add or remove this track. Connected: ${there}.${no}` }
+  return { on, title: `${on ? `Played by ${from}${ch}` : 'Not played by the keyboards'}. Click: play this track too, or stop playing it. Ctrl+click: play this track only. Connected: ${there}.${no}` }
 }
 
-export function toggleLive(t: Track, add: boolean) {
+/** The keyboard button. A click puts this track on or takes it off the keyboards, leaving the
+ *  others as they are, so several instruments can play from one keyboard (Dzyan, 2026-11-29:
+ *  "it should still send those notes to both tracks"). Ctrl+click: this track only. */
+export function toggleLive(t: Track, only: boolean) {
   const s = inst.byTrack.get(t.id)
-  const others = [...inst.byTrack.values()].some((i) => i.live && i.track !== t.id)
-  if (add) return run(`track.live #${t.id} ${s?.live ? 'off' : 'on'}`)
-  // The only one already: a click turns it off. Otherwise the keyboards move here.
-  return run(s?.live && !others ? `track.live #${t.id} off` : `track.live #${t.id} on --only`)
+  if (only) return run(`track.live #${t.id} on --only`)
+  return run(`track.live #${t.id} ${s?.live ? 'off' : 'on'}`)
 }
 
 /** The instrument button's menu. Straight to the picker when the track has none. */

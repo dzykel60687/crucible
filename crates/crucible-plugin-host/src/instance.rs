@@ -103,7 +103,7 @@ type Shared = Arc<Mutex<Plugin>>;
 thread_local! {
     /// Open editor windows, by instance. They hold native window handles, which belong to the
     /// thread that made them: the control thread.
-    static WINDOWS: RefCell<HashMap<u64, PluginWindow>> = RefCell::new(HashMap::new());
+    static WINDOWS: RefCell<HashMap<u64, (PluginWindow, Option<isize>)>> = RefCell::new(HashMap::new());
     /// Plugins taken down while an audio half somewhere still holds them. A plugin must be
     /// destroyed on its control thread, so the last hold is kept here until it is the last.
     static LEAVING: RefCell<Vec<Shared>> = const { RefCell::new(Vec::new()) };
@@ -208,17 +208,22 @@ impl Instance {
         Ok(())
     }
 
-    /// Open the plugin's own window; nothing new if it is open already. `owner` is the program's
-    /// main window (its native handle): the plugin's window then floats above it.
+    /// Open the plugin's own window, or bring it back in front if it is open already (restored
+    /// if it was minimised). `owner` is the program's main window (its native handle): the
+    /// plugin's window then floats above it.
     pub fn show(&self, owner: Option<isize>) -> Result<(), DawError> {
         if self.shown() {
+            if let Some(native) = WINDOWS.with_borrow(|all| all.get(&self.id).and_then(|w| w.1)) {
+                crate::editor_window::bring_forward(native);
+                diag::info(format!("{}: window brought to the front", self.info.name));
+            }
             return Ok(());
         }
         let mut w = PluginWindow::new(self.plugin.clone());
         w.open().map_err(|e| DawError::new(Code::EditorFailed, format!("{}: {e}", self.info.name)))?;
-        WINDOWS.with_borrow_mut(|all| all.insert(self.id, w));
-        let floats = owner.is_some_and(|o| crate::editor_window::float_above(o) > 0);
-        diag::info(format!("{}: window opened{}", self.info.name, if floats { ", floating above the main window" } else { "" }));
+        let native = owner.and_then(|o| crate::editor_window::float_above(o).first().copied());
+        WINDOWS.with_borrow_mut(|all| all.insert(self.id, (w, native)));
+        diag::info(format!("{}: window opened{}", self.info.name, if native.is_some() { ", floating above the main window" } else { "" }));
         Ok(())
     }
 
@@ -229,7 +234,7 @@ impl Instance {
     }
 
     pub fn shown(&self) -> bool {
-        WINDOWS.with_borrow(|all| all.get(&self.id).is_some_and(|w| w.is_open()))
+        WINDOWS.with_borrow(|all| all.get(&self.id).is_some_and(|w| w.0.is_open()))
     }
 
     /// The regular look-in, a few times a second from the control thread: lets the window follow
@@ -239,7 +244,7 @@ impl Instance {
     pub fn service(&self) -> Serviced {
         let mut out = Serviced::default();
         WINDOWS.with_borrow_mut(|all| {
-            let Some(w) = all.get(&self.id) else { return };
+            let Some((w, _)) = all.get(&self.id) else { return };
             if w.closed_by_user() {
                 all.remove(&self.id);
                 out.closed = true;

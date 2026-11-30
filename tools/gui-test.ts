@@ -1,32 +1,110 @@
-// GUI smoke test: drives the REAL window program the way a hand does, and fails loudly on the
-// basic things: a button that does nothing, a popup that opens empty or off screen, controls
-// that jump about, Stop not stopping.
+// GUI test: drives the REAL window program the way a hand does, and fails loudly on the basic
+// things: a button that does nothing, a popup that opens empty or off screen, controls that jump
+// about, Stop not stopping. Run it after any change to the window:
 //
-// Run it through tools\gui-test.ps1, which starts the window with its debugging port open.
-// Mouse and keys go in through that port as real input events (a press, about 90 ms, a
+//   node tools/gui-test.ts                              # tests target/release/crucible-app.exe
+//   node tools/gui-test.ts dist/app/crucible-app.exe    # another build
+//   node tools/gui-test.ts --no-dropouts                # without freezing the mixing thread
+//
+// It starts the window with its debugging port open, gives it a plugin folder, a per-user folder
+// and answers for the system's pickers of its own (so the machine's real ones are left alone),
+// plays the test project through the default output for about fifteen seconds, closes it,
+// starts it again with the saved project as its argument, and reads the session log for errors.
+// Mouse and keys go in through the debugging port as real input events (a press, about 90 ms, a
 // release), not as script calls, so a click is lost here exactly when a person's would be.
+// Exit code 0 means every check passed.
 //
-// PLATFORM: any (Node 22 or later). The window's debugging port is WebView2's on Windows; the
-// same protocol is offered by WebKitGTK and WKWebView inspectors when the ports start.
-import { spawn } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+// TypeScript, run by Node directly (D-048: Rust and TypeScript only). Window calls that a page
+// cannot make (closing a window, freezing a thread) are `devtool` commands (tools/devtool).
+//
+// PLATFORM: Windows (WebView2's debugging port; devtool's Win32 calls). macOS and Linux: start
+// the window with its web inspector's remote port instead; the checks themselves are portable.
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// The window's process id, the folder the folder picker "chooses" in this run (gui-test.ps1 puts
-// it, and the file to import, in the window's environment: see `pick` in app/src-tauri/src/main.rs),
-// and the window's session log.
-const [port, freezeScript, cdFile, appPid, saveRoot, logFile] = process.argv.slice(2)
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const results = []
-const check = (name, ok, detail = '') => { results.push({ name, ok: !!ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`) }
+// ---------------------------------------------------------------- the window, started
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const argv = process.argv.slice(2)
+const exe = resolve(argv.find((a) => !a.startsWith('--')) ?? join(repo, 'target', 'release', 'crucible-app.exe'))
+const dropouts = !argv.includes('--no-dropouts')
+const port = '9333'
+const logFile = join(dirname(exe), 'crucible-app.log')
+// A 44.1 kHz file, for the convert question.
+const cdPath = join(repo, 'dist', 'test-audio', 'cd-44k1.wav')
+const cdFile = existsSync(cdPath) ? cdPath : ''
+// The system's file and folder pickers cannot be worked by the test. The window answers them
+// with these instead (see `pick` in app/src-tauri/src/main.rs): the file to import, and an empty
+// folder to save the test's project in.
+const saveRoot = join(tmpdir(), `crucible-gui-test-${process.pid}`)
+mkdirSync(saveRoot, { recursive: true })
+// The test instrument (crates/crucible-test-synth) and the dev tool, built if they are not.
+spawnSync('cargo', ['build', '--release', '-p', 'crucible-test-synth', '-p', 'crucible-devtool'], { cwd: repo, stdio: 'ignore' })
+const devtool = join(repo, 'target', 'release', 'devtool.exe')
+const synth = join(repo, 'target', 'release', 'crucible_test_synth.dll')
+if (!existsSync(exe) || !existsSync(devtool) || !existsSync(synth)) {
+  console.log(`FAIL  missing: ${[exe, devtool, synth].filter((f) => !existsSync(f)).join(', ')}`)
+  process.exit(2)
+}
+// Plugins (D-044): a folder of the test's own holding the test instrument, and a plugin list of
+// its own. The machine's real plugins and its real list are left alone.
+const plugins = `${saveRoot}-plugins`
+const inner = join(plugins, 'vst3', 'Crucible Test Tone.vst3', 'Contents', 'x86_64-win')
+mkdirSync(inner, { recursive: true })
+copyFileSync(synth, join(inner, 'Crucible Test Tone.vst3'))
+const env: Record<string, string> = {
+  ...(process.env as Record<string, string>),
+  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+  CRUCIBLE_TEST_PICK_FOLDER: saveRoot,
+  // The window's per-user files (projects' working files, unsaved projects' audio, D-046).
+  CRUCIBLE_DATA_DIR: `${saveRoot}-data`,
+  CRUCIBLE_VST3_PATH: join(plugins, 'vst3'),
+  CRUCIBLE_PLUGIN_CATALOG: join(plugins, 'plugins.json'),
+}
+if (cdFile) env.CRUCIBLE_TEST_PICK_FILES = cdFile
+let app: ChildProcess = spawn(exe, [], { env, stdio: 'ignore' })
+const appPid = String(app.pid)
+/** Run a devtool command and collect what it says. */
+const tool = (...args: string[]): Promise<string> => new Promise((done) => {
+  let out = ''
+  const p = spawn(devtool, args)
+  p.stdout.on('data', (d) => { out += d })
+  p.stderr.on('data', (d) => { out += d })
+  p.on('close', () => done(out))
+})
+const alive = (pid: number | undefined) => { try { process.kill(Number(pid), 0); return true } catch { return false } }
+/** Close the window as its X does; after four seconds, end it. */
+async function stopApp() {
+  if (!alive(app.pid)) return
+  await tool('close-window', '--pid', String(app.pid))
+  for (let i = 0; i < 40 && alive(app.pid); i++) await sleep(100)
+  if (alive(app.pid)) app.kill()
+}
+function cleanUp() {
+  for (const d of [saveRoot, plugins, `${saveRoot}-data`]) rmSync(d, { recursive: true, force: true })
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+const results: { name: string; ok: boolean; detail: string }[] = []
+const check = (name: string, ok: unknown, detail = '') => { results.push({ name, ok: !!ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`) }
+
+/** The page of the window on the debugging port, once it is up. */
+async function findPage(): Promise<any> {
+  for (let i = 0; i < 60; i++) {
+    try {
+      const page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t: any) => t.type === 'page')
+      if (page) return page
+    } catch { /* not up yet */ }
+    await sleep(250)
+  }
+  return null
+}
 
 // ---------------------------------------------------------------- the debugging port
-let page
-for (let i = 0; i < 60 && !page; i++) {
-  try { page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === 'page') } catch { /* not up yet */ }
-  if (!page) await sleep(250)
-}
-if (!page) { console.log('FAIL  the window did not open its debugging port'); process.exit(2) }
+const page = await findPage()
+if (!page) { console.log('FAIL  the window did not open its debugging port'); await stopApp(); cleanUp(); process.exit(2) }
 const ws = new WebSocket(page.webSocketDebuggerUrl)
 await new Promise((r) => ws.addEventListener('open', r))
 let id = 0
@@ -176,8 +254,25 @@ await mouse('mousePressed', hf.cx, hf.cy, { clickCount: 1 }); await mouse('mouse
 await mouse('mousePressed', hf.cx, hf.cy, { clickCount: 2 }); await mouse('mouseReleased', hf.cx, hf.cy, { clickCount: 2 })
 await sleep(300)
 check('double-click on the slider goes back to 0 dB', (await project()).tracks[0].gain_db === 0, `${(await project()).tracks[0].gain_db} dB`)
+// Calm faders (Dzyan, 2026-11-29: "way too sensitive ... hard to get back to exact value"): a
+// short drag moves a few dB, dragging back lands on 0.0 exactly, the wheel steps half a dB.
+await drag(hf.cx, hf.cy, hf.cx - 20, hf.cy)
+const small = (await project()).tracks[0].gain_db
+check('a 20-pixel drag on the slider moves the volume a few dB, not most of the way', small < -1 && small > -6, `${small} dB`)
+await drag(hf.cx, hf.cy, hf.cx + 21, hf.cy)
+check('...and dragging back lands on 0.0 dB exactly', (await project()).tracks[0].gain_db === 0, `${(await project()).tracks[0].gain_db} dB`)
+for (let i = 0; i < 2; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: hf.cx, y: hf.cy, deltaX: 0, deltaY: -100 }); await sleep(60) }
+await sleep(700)
+check('two notches of the wheel on the slider add 1 dB, as one command', (await project()).tracks[0].gain_db === 1, `${(await project()).tracks[0].gain_db} dB`)
+await mouse('mousePressed', hf.cx, hf.cy, { clickCount: 1 }); await mouse('mouseReleased', hf.cx, hf.cy, { clickCount: 1 })
+await mouse('mousePressed', hf.cx, hf.cy, { clickCount: 2 }); await mouse('mouseReleased', hf.cx, hf.cy, { clickCount: 2 })
+await sleep(300)
 const zeroLine = await js(`[...document.querySelectorAll('.strip')].filter((s) => /0\\.0 dB/.test(s.querySelector('.db').textContent)).map((s) => Math.round(s.querySelector('.cap').getBoundingClientRect().top))`)
 check('faders at 0 dB sit at the same height on every strip', new Set(zeroLine).size <= 1, zeroLine.join(', '))
+// Sliders, faders, knobs and dragged numbers show a small drag cursor, not the system's big
+// double arrow (asked for 2026-11-29).
+const cursors = await js(`[...document.querySelectorAll('#header-rows .hfader, .strip .fader, .strip .pan-knob, .knob-num, .field.edit')].map((e) => getComputedStyle(e).cursor)`)
+check('sliders, faders, knobs and numbers show the small drag cursor', cursors.length > 3 && cursors.every((c: string) => c.includes('data:image/svg')), `${cursors.length} controls; first: ${String(cursors[0]).slice(0, 60)}`)
 
 // 3. Popups: every Settings page, the project menu, export, the mark box.
 await click('#gear')
@@ -222,14 +317,14 @@ st = await status()
 check('Stop stops playback, first click', st.playing === false)
 
 // 5. The same with dropouts coming all the time: the worst case for the screen.
-if (freezeScript) {
+if (dropouts) {
   await click('#t-play')
   await sleep(1000)
   const again = await status()
   check('Play starts playback a second time', again.playing === true)
   const before = again.dropouts ?? 0
   let said = ''
-  const child = spawn('pwsh', ['-NoProfile', '-File', freezeScript, 'crucible-app', '9', '70', '250'])
+  const child = spawn(devtool, ['freeze-thread', appPid, 'crucible feeder', '9', '70', '250'])
   child.stdout.on('data', (d) => { said += d })
   child.stderr.on('data', (d) => { said += d })
   await sleep(2500)
@@ -337,13 +432,30 @@ if (cdFile && saveRoot) {
   // peaks at -12 dBFS; 12.5 dB more puts it just over, about as loud as a mastered song.
   await exec('track.gain #1 12.5')
   await sleep(300)
+  // Where a track will go over the ceiling is marked on its waveform (asked for 2026-11-29).
+  await typeInConsole('track.gain #1 12.5')
+  await sleep(500)
+  const marked = Number(await js(`document.getElementById('timeline').dataset.overs ?? '0'`))
+  check('the waveform is marked red where the track will go over the ceiling', marked > 0, `${marked} columns marked`)
   await click('#t-play')
   await sleep(700)
-  for (let i = 0; i < 60 && await js(`document.getElementById('t-play').classList.contains('on')`); i++) await sleep(150)
-  const over = await js(`({ peak: document.getElementById('peak').textContent, hot: document.getElementById('clip').classList.contains('hot') })`)
+  let over = { peak: '', hot: false }
+  for (let i = 0; i < 60 && await js(`document.getElementById('t-play').classList.contains('on')`); i++) {
+    const now = await js(`({ peak: document.getElementById('peak').textContent, hot: document.getElementById('clip').classList.contains('hot') })`)
+    if (now.peak.startsWith('+')) over = now
+    await sleep(150)
+  }
   check('a peak over the ceiling reads with a plus, and the clip light is on', /^\+\d+\.\d$/.test(over.peak) && over.hot, JSON.stringify(over))
+  // Peak follows the music and falls back by itself (2026-11-29: it held the loudest since Play,
+  // so one loud key kept it up for the rest of the song); the red light stays until clicked.
+  await sleep(2000)
+  const later = await js(`({ peak: document.getElementById('peak').textContent, hot: document.getElementById('clip').classList.contains('hot') })`)
+  check('...and falls back by itself afterwards, the clip light staying on until clicked', !later.peak.startsWith('+') && later.hot, JSON.stringify(later))
   if ((await status()).playing) await exec('transport.stop')
-  await exec('track.gain #1 0')
+  await typeInConsole('track.gain #1 0')
+  await sleep(500)
+  const clean = Number(await js(`document.getElementById('timeline').dataset.overs ?? '0'`))
+  check('...and nothing is marked once it is turned down', clean === 0, `${clean} columns marked`)
 
   // 12. The end of the song can be dragged further out by its tab on the ruler.
   let v = await view()
@@ -517,7 +629,7 @@ await escape()
 {
   const said = (title) => new Promise((done) => {
     let out = ''
-    const p = spawn('pwsh', ['-NoProfile', '-File', fileURLToPath(new URL('./close-window.ps1', import.meta.url)), title])
+    const p = spawn(devtool, ['close-window', title])
     p.stdout.on('data', (d) => { out += d })
     p.on('close', () => done(out))
   })
@@ -609,6 +721,10 @@ await escape()
     await sleep(400)
     ts = await status()
     check('...which counts the keys as they are played', ts.recording?.notes === 1, JSON.stringify(ts.recording ?? null))
+    // The notes show while recording, not only after Stop (asked for 2026-11-29).
+    let drawn = ''
+    for (let i = 0; i < 20 && drawn !== '1'; i++) { await sleep(100); drawn = await js(`document.getElementById('timeline').dataset.take ?? ''`) }
+    check('...and the note played shows on the timeline while recording', drawn === '1', `notes drawn: "${drawn}"`)
     await click('#t-rec')
     await sleep(1000)
     const taken = (await project()).clips
@@ -627,6 +743,17 @@ await escape()
   me = await until((v) => v?.editor, 30)
   const noMenu = await js(`!document.querySelector('#layer .menu')`)
   check('a left-click on the instrument opens its window, with no menu', me?.editor === true && noMenu, `editor ${me?.editor}, menu ${!noMenu}`)
+  // Minimised, a plugin's window shrank to a stub at the bottom of the screen that a click on the
+  // instrument did not bring back (Dzyan, 2026-11-29). It has no minimise button of its own now,
+  // and a click brings it back in front whatever happened to it.
+  const pluginTitle = 'Crucible Test Tone - VST3'
+  const before = await tool('window', pluginTitle)
+  await tool('window', pluginTitle, '--minimize')
+  await click('#header-rows .tinst', await last('#header-rows .tinst'))
+  await sleep(600)
+  const after = await tool('window', pluginTitle)
+  check("the plugin's window has no minimise button of its own", /minimize-box=no/.test(before), before.trim())
+  check('...and a click on the instrument brings it back when it was minimised anyway', /minimized=no/.test(after), after.trim())
   await exec(`instrument.hide #${me?.track}`)
   // Wait for the window to be gone before asking for the menu, whose label says Open or Close
   // (it read "Close" once, 2026-11-28, when asked too soon).
@@ -646,6 +773,30 @@ await escape()
   await click('#header-rows .tbtn.k', await last('#header-rows .tbtn.k'))
   const back = await until((v) => v?.live, 20)
   check('the keyboard button takes the keyboards off the track and gives them back', me?.live === false && !lit && back?.live === true)
+
+  // Two instruments on one keyboard (Dzyan, 2026-11-29: two Keyscapes, "it should still send
+  // those notes to both tracks"): a click on the second track's button adds it; the first stays.
+  await typeInConsole('track.add "Second Keys" --kind instrument; instrument.set "Second Keys" "Crucible Test Tone"')
+  await sleep(1500)
+  const liveNow = async () => (await inst()).instruments.filter((i: any) => i.live).map((i: any) => i.track)
+  // Loading an instrument gives it the keyboards alone (D-044); put them back on the first track
+  // only, then add the second with its button.
+  await typeInConsole('track.live #' + me.track + ' on --only')
+  await sleep(300)
+  await click('#header-rows .tbtn.k', await last('#header-rows .tbtn.k'))
+  let both: number[] = []
+  for (let i = 0; i < 20 && both.length < 2; i++) { await sleep(200); both = await liveNow() }
+  check('a click on a second track\'s keyboard button adds it: both tracks play from the keyboard', both.length === 2, JSON.stringify(both))
+  const kb = await rectOf('#header-rows .tbtn.k', await last('#header-rows .tbtn.k'))
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: kb.cx, y: kb.cy })
+  await mouse('mousePressed', kb.cx, kb.cy, { modifiers: 2 })
+  await sleep(90)
+  await mouse('mouseReleased', kb.cx, kb.cy, { modifiers: 2 })
+  let only: number[] = []
+  for (let i = 0; i < 20; i++) { await sleep(200); only = await liveNow(); if (only.length === 1) break }
+  check('...and Ctrl+click plays that track only', only.length === 1, JSON.stringify(only))
+  await typeInConsole('track.remove "Second Keys"; track.live #' + me.track + ' on')
+  await sleep(800)
 
   await rightClick('#header-rows .track .tname', await last('#header-rows .track .tname'))
   await menuItem('Remove instrument')
@@ -667,7 +818,7 @@ check('no errors in the window\'s own code', pageErrors.length === 0, pageErrors
   const title = `Crucible GUI test ${process.pid}`
   const reply = exec(`ui.pick_folder --ask --title "${title}"`)
   let said = ''
-  const closer = spawn('pwsh', ['-NoProfile', '-File', fileURLToPath(new URL('./close-window.ps1', import.meta.url)), title])
+  const closer = spawn(devtool, ['close-window', title])
   closer.stdout.on('data', (d) => { said += d })
   closer.stderr.on('data', (d) => { said += d })
   const answer = await Promise.race([reply, sleep(20000).then(() => null)])
@@ -678,10 +829,10 @@ check('no errors in the window\'s own code', pageErrors.length === 0, pageErrors
 // Last, because the window is gone afterwards. The close is asked for the way the title bar's X
 // asks: from outside the page.
 await js(`(() => { const was = ${JSON.stringify(placeBefore ?? null)}; if (was === null || /crucible-gui-test-/.test(was)) localStorage.removeItem('crucible.place'); else localStorage.setItem('crucible.place', was) })()`)
-if (appPid) {
+{
   const alive = () => { try { process.kill(Number(appPid), 0); return true } catch { return false } }
   await typeInConsole('track.add Unsaved')
-  spawn('pwsh', ['-NoProfile', '-Command', `[void](Get-Process -Id ${Number(appPid)}).CloseMainWindow()`])
+  void tool('close-window', '--pid', appPid)
   let asked = ''
   for (let i = 0; i < 40 && !/Save changes/.test(asked); i++) { await sleep(150); asked = await js(`document.querySelector('#layer .dialog h2')?.textContent ?? ''`).catch(() => '') }
   check('closing the window with unsaved changes asks first', /Save changes/.test(asked) && alive(), asked || (alive() ? 'no question' : 'the window just closed'))
@@ -696,7 +847,46 @@ if (appPid) {
   }
 }
 
+ws.close()
+
+// 21. Started with a project file, as a double-click on a .crucible file starts it (D-046): the
+// window has to open it by itself. The project is the one saved above. The first run's log is
+// kept beside the new one, which starts afresh.
+await stopApp()
+try { copyFileSync(logFile, logFile.replace(/\.log$/, '.first-run.log')) } catch { /* no log */ }
+const proj = join(saveRoot, 'Test Song', 'Test Song.crucible')
+if (existsSync(proj)) {
+  app = spawn(exe, [proj], { env, stdio: 'ignore' })
+  const again = await findPage()
+  let seen: any = null
+  if (again) {
+    const w2 = new WebSocket(again.webSocketDebuggerUrl)
+    await new Promise((r) => w2.addEventListener('open', r))
+    const waits2 = new Map<number, (d: any) => void>()
+    let n2 = 0
+    w2.addEventListener('message', (m) => { const d = JSON.parse(String(m.data)); if (d.id && waits2.has(d.id)) { waits2.get(d.id)!(d); waits2.delete(d.id) } })
+    const eval2 = (expression: string): Promise<any> => new Promise((r) => { const i = ++n2; waits2.set(i, (d) => r(d.result?.result?.value)); w2.send(JSON.stringify({ id: i, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } })) })
+    for (let i = 0; i < 80; i++) {
+      seen = await eval2(`(async () => { if (!(window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke)) return null
+        const r = await window.__TAURI_INTERNALS__.invoke('exec', { line: 'project.info', since: null })
+        return { name: r.state.project.name, tracks: r.state.project.tracks.length, file: r.state.file ?? null, title: document.querySelector('#proj')?.textContent ?? '' } })()`).catch(() => null)
+      if (seen && seen.name === 'Test Song' && seen.tracks > 0 && seen.title.includes('Test Song')) break
+      await sleep(250)
+    }
+    w2.close()
+  }
+  check('started with a project file, the window opens it', seen?.name === 'Test Song' && seen.tracks > 0 && /\.crucible$/i.test(seen.file ?? '') && seen.title.includes('Test Song'), JSON.stringify(seen))
+  await stopApp()
+} else if (cdFile) check('started with a project file, the window opens it', false, 'the run saved no project to start with')
+
+// 22. The session log holds no errors from the window itself.
+await sleep(300)
+let bad: string[] = []
+try { bad = readFileSync(logFile, 'utf8').split('\n').filter((l) => / ERROR E9003 | PANIC | CRASH /.test(l)).slice(0, 5) } catch { /* no log */ }
+check('the session log holds no errors from the window itself', bad.length === 0, bad.map((l) => l.slice(0, 180)).join(' | '))
+
+cleanUp()
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${results.length - failed.length} passed, ${failed.length} failed`)
-ws.close()
+console.log(`log: ${logFile}`)
 process.exit(failed.length ? 1 : 0)

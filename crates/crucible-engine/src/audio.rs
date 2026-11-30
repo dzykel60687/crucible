@@ -47,6 +47,9 @@ use std::sync::Arc;
 pub(crate) const AUDIO_DIR: &str = "audio";
 /// Peak resolution for waveforms: one value per this many frames (5.3 ms at 48 kHz).
 const FRAMES_PER_PEAK: usize = 256;
+/// The waveform outline's byte for full scale: bytes go to 255, +6 dBFS, so the window can mark
+/// where a loud file goes over the ceiling even with its track turned down (2026-11-29).
+const PEAK_FULL: f32 = 127.5;
 const BLOCK: usize = 4096;
 
 pub(crate) static SPECS: &[Spec<Engine>] = &[
@@ -760,7 +763,7 @@ fn audio_peaks(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     };
     Ok(Reply::new(
         format!("{source}: {} peaks, {FRAMES_PER_PEAK} frames each", peaks.len()),
-        json!({ "source": source, "frames_per_peak": FRAMES_PER_PEAK, "peaks": base64(&peaks) }),
+        json!({ "source": source, "frames_per_peak": FRAMES_PER_PEAK, "full": PEAK_FULL, "peaks": base64(&peaks) }),
     ))
 }
 
@@ -771,7 +774,8 @@ fn audio_peaks(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 fn cached_peaks(path: &Path, side: Option<&Path>) -> Result<Vec<u8>, DawError> {
     let frames = u64::from(WavStream::open(path)?.r.duration());
     let Some(side) = side else { return peaks_of(path) };
-    let cache = side.join("peaks").join(format!("{}.peaks", path.file_name().and_then(|n| n.to_str()).unwrap_or("x")));
+    // `.pk2`: bytes in units of PEAK_FULL; the `.peaks` files before 2026-11-29 were full scale at 255.
+    let cache = side.join("peaks").join(format!("{}.pk2", path.file_name().and_then(|n| n.to_str()).unwrap_or("x")));
     if let Ok(bytes) = std::fs::read(&cache)
         && bytes.len() >= 8
         && bytes[..8] == frames.to_le_bytes()
@@ -803,7 +807,7 @@ fn peaks_of(path: &Path) -> Result<Vec<u8>, DawError> {
         let n = FRAMES_PER_PEAK.min((frames - pos) as usize);
         r.read(pos, &mut l[..n], &mut rr[..n])?;
         let m = l[..n].iter().chain(&rr[..n]).fold(0.0f32, |m, v| m.max(v.abs()));
-        out.push((m.min(1.0) * 255.0).round() as u8);
+        out.push((m.min(2.0) * PEAK_FULL).round() as u8);
         pos += n as u64;
     }
     Ok(out)
@@ -814,7 +818,7 @@ fn peaks_from(d: &Decoded) -> Vec<u8> {
     let (a, b) = (&d.ch[0], d.ch.get(1).unwrap_or(&d.ch[0]));
     a.chunks(FRAMES_PER_PEAK)
         .zip(b.chunks(FRAMES_PER_PEAK))
-        .map(|(x, y)| (x.iter().chain(y).fold(0.0f32, |m, v| m.max(v.abs())).min(1.0) * 255.0).round() as u8)
+        .map(|(x, y)| (x.iter().chain(y).fold(0.0f32, |m, v| m.max(v.abs())).min(2.0) * PEAK_FULL).round() as u8)
         .collect()
 }
 
@@ -1918,10 +1922,10 @@ mod tests {
         x[2 * 299 + 1] = 0.5; // right channel, last frame: the second block
         x[2 * 10] = -1.0; // left channel, first block
         wav(&f, 48_000, 2, "32f", &x);
-        assert_eq!(peaks_of(&f).unwrap(), vec![255, 128]);
+        assert_eq!(peaks_of(&f).unwrap(), vec![128, 64], "full scale is 127.5, half of it 63.75");
         // The cache file is written once and then used; a changed file invalidates it.
-        let cache = dir.join("side").join("peaks").join("p.wav.peaks");
-        assert_eq!(cached_peaks(&f, Some(&dir.join("side"))).unwrap(), vec![255, 128]);
+        let cache = dir.join("side").join("peaks").join("p.wav.pk2");
+        assert_eq!(cached_peaks(&f, Some(&dir.join("side"))).unwrap(), vec![128, 64]);
         assert_eq!(std::fs::read(&cache).unwrap().len(), 8 + 2);
         wav(&f, 48_000, 2, "32f", &[0.0; 2 * 100]);
         assert_eq!(cached_peaks(&f, Some(&dir.join("side"))).unwrap(), vec![0]);

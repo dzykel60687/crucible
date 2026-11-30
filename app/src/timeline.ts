@@ -141,6 +141,8 @@ function fadeAt(pos: number, len: number, fi: number, fo: number): number {
 }
 /** How tall the name strip of a clip is: where a drag moves the clip instead of marking. */
 const stripH = (h: number) => (h > 40 ? 16 : Math.round(h / 3))
+/** Pixel columns marked as over the ceiling in the last drawing, for the GUI test. */
+let overCount = 0
 
 function rr(x0: number, y0: number, w: number, h: number, r: number) {
   ctx.beginPath()
@@ -150,6 +152,7 @@ function rr(x0: number, y0: number, w: number, h: number, r: number) {
 // ------------------------------------------------------------------ drawing
 export function draw() {
   if (!W) return
+  overCount = 0
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   const tracks = state.project.tracks
   const per = bpb()
@@ -219,20 +222,41 @@ export function draw() {
     ctx.textAlign = 'left'
   })
 
-  // A take being recorded (D-047): a red band from where it began to the playhead.
+  // A take being recorded (D-047): a red band from where it began to the playhead, with the notes
+  // played so far in it as they are played (asked for 2026-11-29).
   if (tp.recording) {
-    const rx0 = x(tp.recording.from), rx1 = x(Math.max(tp.pos, tp.recording.from))
+    const rec = tp.recording
+    const rx0 = x(rec.from), rx1 = x(Math.max(tp.pos, rec.from))
     tracks.forEach((t, i) => {
-      if (!recordingTracks.ids.includes(t.id)) return
-      const y = rowTop(i) + 4
+      const notes = rec.tracks.get(t.id) ?? []
+      if (!recordingTracks.ids.includes(t.id) && !notes.length) return
+      const y = rowTop(i) + 4, h = C.rowH - 9
       if (y > H || y + C.rowH < RULER_H) return
-      rr(rx0 + 0.5, y + 0.5, Math.max(2, rx1 - rx0), C.rowH - 9, 6)
+      rr(rx0 + 0.5, y + 0.5, Math.max(2, rx1 - rx0), h, 6)
       ctx.fillStyle = C.rec + '38'; ctx.fill()
       ctx.strokeStyle = C.rec; ctx.lineWidth = 1; ctx.stroke()
       ctx.fillStyle = C.text; ctx.font = `600 10.5px ${C.font}`; ctx.textBaseline = 'middle'
-      if (rx1 - rx0 > 90) ctx.fillText(`Recording · ${tp.recording!.notes} notes`, Math.max(rx0, 0) + 6, y + 9)
+      if (rx1 - rx0 > 90) ctx.fillText(`Recording · ${notes.length} notes`, Math.max(rx0, 0) + 6, y + 9)
+      if (!notes.length) return
+      let lo = 127, hi = 0
+      for (const n of notes) { lo = Math.min(lo, n[0]); hi = Math.max(hi, n[0]) }
+      const by = y + (h > 40 ? 18 : 2), bh = h - (h > 40 ? 21 : 5)
+      const span = Math.max(12, hi - lo + 1), nh = Math.max(2, Math.min(5, bh / span))
+      ctx.fillStyle = C.text
+      ctx.beginPath()
+      for (const [pitch, start, len] of notes) {
+        const nx = x(start)
+        if (nx > W) continue
+        ctx.rect(nx, by + bh - ((pitch - lo + 0.5) / span) * bh - nh / 2, Math.max(1.5, len * ui.pxPerBeat - 1), nh)
+      }
+      ctx.fill()
     })
   }
+
+  if (cv.dataset.overs !== String(overCount)) cv.dataset.overs = String(overCount)
+  // How many take notes are drawn, for the GUI test: written only when it changes.
+  const takeText = tp.recording ? String([...tp.recording.tracks.values()].reduce((n, v) => n + v.length, 0)) : ''
+  if (cv.dataset.take !== takeText) cv.dataset.take = takeText
 
   // The marked part (D-045): a lit band on each of its tracks, with edges.
   const mark = ui.range
@@ -299,7 +323,7 @@ export function draw() {
   }
 
   // the scroll bar through the song, when not all of it is on screen
-  // Where the view is, for the GUI test (tools/gui-test.mjs): written only when it changes.
+  // Where the view is, for the GUI test (tools/gui-test.ts): written only when it changes.
   const view = `${Math.round(ui.scrollX)} ${+ui.pxPerBeat.toFixed(3)} ${Math.round(x(end) + ui.scrollX)}`
   if (cv.dataset.view !== view) cv.dataset.view = view
 
@@ -335,13 +359,20 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
   const [fi, fo] = c.content.kind === 'audio' ? fadesOf(c) : [0, 0]
   ctx.fillStyle = col
   ctx.beginPath() // one path, one fill: far cheaper than a fillRect per pixel or note
+  const overs: number[] = []
   if (c.content.kind === 'audio') {
     const pk = clipPeaks(c) // null while an imported file's peaks load: the clip draws empty for a moment
     const mid = by + bh / 2, gain = Math.pow(10, c.gain_db / 20)
+    // Where this track alone goes over the ceiling at its volume and the master's (asked for
+    // 2026-11-29): marked in red. Tracks adding up, and effects, can still go over elsewhere;
+    // the Peak readout catches those.
+    const out = t.mute ? 0 : gain * Math.pow(10, (t.gain_db + state.project.master_gain_db) / 20)
     for (let px = Math.max(cx, 0); pk && px < Math.min(cx + cw, W); px++) {
       const pos = (px - cx) / ui.pxPerBeat, b0 = pos + offset
-      const a = Math.min(1, levelAt(pk, b0, b0 + 1 / ui.pxPerBeat) * gain * fadeAt(pos, len, fi, fo)) * bh * 0.48
+      const lv = levelAt(pk, b0, b0 + 1 / ui.pxPerBeat) * fadeAt(pos, len, fi, fo)
+      const a = Math.min(1, lv * gain) * bh * 0.48
       ctx.rect(px, mid - a, 1, a * 2 || 1)
+      if (lv * out > 1.0001) overs.push(px)
     }
   } else if (c.content.notes.length) {
     let lo = 127, hi = 0
@@ -358,6 +389,15 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
     }
   }
   ctx.fill()
+  if (overs.length) {
+    ctx.fillStyle = C.rec
+    ctx.beginPath()
+    for (const px of overs) ctx.rect(px, by, 1, bh)
+    ctx.globalAlpha = alpha * 0.85
+    ctx.fill()
+    ctx.globalAlpha = alpha * (t.mute ? 0.4 : 1)
+    overCount += overs.length
+  }
   // Fades (D-045): the curve over the clip, the faded part shaded, and a handle in each top corner.
   if (c.content.kind === 'audio') {
     const curve = (from: number, to: number, rising: boolean) => {
@@ -528,7 +568,7 @@ cv.addEventListener('pointermove', (e) => {
     if (e.buttons) return
     const atEnd = overEnd(e.offsetX, e.offsetY)
     const h = e.offsetY < RULER_H ? null : hit(e.offsetX, e.offsetY)
-    cv.style.cursor = overBar(e.offsetY) ? 'default' : atEnd ? 'ew-resize' : e.offsetY < RULER_H ? 'text' : h?.fade ? 'col-resize' : h?.edge ? 'ew-resize' : h?.clip ? (h.strip ? 'grab' : 'text') : pillAt(e.offsetX, e.offsetY) !== null ? 'pointer' : 'default'
+    cv.style.cursor = overBar(e.offsetY) ? 'default' : atEnd ? 'var(--cur-x)' : e.offsetY < RULER_H ? 'text' : h?.fade ? 'var(--cur-x)' : h?.edge ? 'var(--cur-x)' : h?.clip ? (h.strip ? 'grab' : 'text') : pillAt(e.offsetX, e.offsetY) !== null ? 'pointer' : 'default'
     const tip = atEnd ? 'The end of the song: playback stops here. Drag it right to give the song more room.'
       : h?.fade ? `Drag to fade ${h.fade}`
       : h?.clip && !h.edge ? (h.strip ? 'Drag to move the clip (Ctrl: copy). Double-click to open it.' : 'Drag to mark part of it, then right-click the marked part. Drag the name strip to move the clip.') : ''
@@ -543,7 +583,7 @@ cv.addEventListener('pointermove', (e) => {
   }
   if (drag.kind === 'hbar') { barTo(e.offsetX, drag.grab); redraw(); return }
   autoScroll(e.offsetX)
-  if (drag.kind === 'end') { drag.beat = Math.max(lastSound(), snap(beatAt(e.offsetX), e.altKey)); cv.style.cursor = 'ew-resize'; redraw(); return }
+  if (drag.kind === 'end') { drag.beat = Math.max(lastSound(), snap(beatAt(e.offsetX), e.altKey)); cv.style.cursor = 'var(--cur-x)'; redraw(); return }
   if (drag.kind === 'scrub') { tp.pos = Math.max(0, snap(beatAt(e.offsetX), e.altKey)); redraw(); return }
   if (drag.kind === 'marquee') { drag.x1 = e.offsetX + ui.scrollX; drag.y1 = e.offsetY + ui.scrollY; marqueeSelect(drag); redraw(); return }
   if (drag.kind === 'range') {
@@ -564,14 +604,14 @@ cv.addEventListener('pointermove', (e) => {
       const b = snap(beatAt(e.offsetX), e.altKey)
       drag.len = drag.side === 'in' ? Math.min(Math.max(0, b - c.start / PPQ), len - fo) : Math.min(Math.max(0, (c.start + c.length) / PPQ - b), len - fi)
     }
-    cv.style.cursor = 'col-resize'
+    cv.style.cursor = 'var(--cur-x)'
     redraw()
     return
   }
   if (drag.kind === 'trim') {
     const c = clip(drag.id)
     if (c) drag.edge = clampTrim(c, drag.side, snap(beatAt(e.offsetX), e.altKey))
-    cv.style.cursor = 'ew-resize'
+    cv.style.cursor = 'var(--cur-x)'
     redraw()
     return
   }

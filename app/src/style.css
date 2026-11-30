@@ -10,6 +10,10 @@
 @font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 100 900; font-display: block; src: url("./fonts/jetbrains-mono-latin-ext-wght-normal.woff2") format("woff2"); unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF; }
 
 :root {
+  /* Small drag cursors (asked for 2026-11-29: the system's double arrows looked clumsy over
+     sliders): sideways for sliders and clip edges, up and down for knobs, faders, numbers. */
+  --cur-x: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='M1.5 8 5 4.8v2.2h6V4.8L14.5 8 11 11.2V9H5v2.2z' fill='white' stroke='black' stroke-width='1' stroke-linejoin='round'/%3E%3C/svg%3E") 8 8, ew-resize;
+  --cur-y: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='M8 1.5 11.2 5H9v6h2.2L8 14.5 4.8 11H7V5H4.8z' fill='white' stroke='black' stroke-width='1' stroke-linejoin='round'/%3E%3C/svg%3E") 8 8, ns-resize;
   --bg: #0e1014;
   --surface: #14171d;
   --surface-2: #1a1e26;
@@ -103,7 +107,7 @@ svg { display: block; }
 .transport .rec.on svg { color: #fff; }
 
 .field { display: flex; flex-direction: column; justify-content: center; height: 40px; padding: 0 10px; border-radius: var(--r-s); cursor: default; }
-.field.edit { cursor: ns-resize; transition: background-color var(--t); }
+.field.edit { cursor: var(--cur-y); transition: background-color var(--t); }
 .field.edit:hover { background: var(--surface-2); }
 .field .k { font-size: var(--fs-xs); color: var(--text-faint); text-transform: uppercase; letter-spacing: .06em; }
 .field .v { font: 600 15px/1.2 var(--mono); font-variant-numeric: tabular-nums; }
@@ -122,7 +126,7 @@ svg { display: block; }
 .device .dot { flex: none; }
 .device.none .dot { background: var(--rec); }
 /* The volume slider in a track header: the mixer's fader lying down. */
-.hfader { position: relative; flex: 1; min-width: 40px; height: 24px; cursor: ew-resize; touch-action: none; }
+.hfader { position: relative; flex: 1; min-width: 40px; height: 24px; cursor: var(--cur-x); touch-action: none; }
 .hfader .rail { position: absolute; left: 4px; right: 4px; top: 10px; height: 4px; border-radius: 2px; background: var(--bg); }
 .hfader .fill { position: absolute; left: 4px; top: 10px; height: 4px; border-radius: 2px; background: var(--c); opacity: .75; width: calc((100% - 8px) * var(--p, 0.89)); }
 .hfader .thumb { position: absolute; top: 4px; left: calc(4px + (100% - 8px) * var(--p, 0.89)); width: 8px; height: 16px; margin-left: -4px; border-radius: 3px; background: var(--text-dim); box-shadow: 0 1px 0 #0006; }
@@ -154,7 +158,7 @@ svg { display: block; }
 .tbtn.m.on { background: var(--mute); color: #06121f; }
 .tbtn.s.on { background: var(--solo); color: #1d1600; }
 .tbtn.r.on { background: var(--rec); color: #fff; }
-.knob-num { height: 24px; min-width: 58px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; background: var(--surface-2); font: 500 11px/1 var(--mono); color: var(--text-dim); cursor: ns-resize; touch-action: none; }
+.knob-num { height: 24px; min-width: 58px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; background: var(--surface-2); font: 500 11px/1 var(--mono); color: var(--text-dim); cursor: var(--cur-y); touch-action: none; }
 .knob-num:hover { color: var(--text); background: var(--surface-4); }
 .knob-num.pan { min-width: 44px; }
 .add-track { display: flex; gap: 6px; padding: 10px; }
@@ -226,9 +230,9 @@ svg { display: block; }
 .inst-pick .sub { color: var(--text-faint); font-size: var(--fs-s); overflow-wrap: anywhere; }
 .tbtn.fx.on { color: var(--accent); }
 .insert:hover { color: var(--text); }
-.pan-knob { justify-self: center; width: 34px; height: 34px; cursor: ns-resize; touch-action: none; }
+.pan-knob { justify-self: center; width: 34px; height: 34px; cursor: var(--cur-y); touch-action: none; }
 .fader-area { display: flex; justify-content: center; gap: 8px; min-height: 0; }
-.fader { position: relative; width: 28px; cursor: ns-resize; touch-action: none; }
+.fader { position: relative; width: 28px; cursor: var(--cur-y); touch-action: none; }
 .fader .rail { position: absolute; left: 12px; top: 6px; bottom: 6px; width: 4px; border-radius: 2px; background: var(--bg); }
 .fader .cap { position: absolute; left: 0; top: calc(6px + (100% - 12px) * var(--p, 0.11)); width: 28px; height: 14px; margin-top: -7px; border-radius: 4px; background: var(--text-dim); box-shadow: 0 1px 0 #0006; }
 .fader .cap::after { content: ""; position: absolute; left: 5px; right: 5px; top: 6px; height: 2px; background: var(--surface); }
