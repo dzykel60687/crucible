@@ -4,7 +4,7 @@
 import { closeLayer, dialog, menu, pickFiles } from './dialogs'
 import { exec, q, type Insert, type Track } from './engine'
 import { icon } from './icons'
-import { esc, run, track } from './store'
+import { esc, fileName, run, track } from './store'
 
 type Control = { type: 'number'; min: number; max: number; unit: string } | { type: 'choice'; options: string[] } | { type: 'switch' }
 export interface FxParam { name: string; label: string; default: number; help: string; control: Control }
@@ -72,7 +72,7 @@ export function openEffectEditor(trackId: number, slot: number) {
         : `<span><button class="switch ${v >= 0.5 ? 'on' : ''}" data-p="${p.name}" data-toggle title="${v >= 0.5 ? 'On' : 'Off'}"></button></span>`
     return `<div class="row" title="${esc(p.help)}"><span>${esc(p.label)}</span>${control}</div>`
   })
-  if (k.needs_file) rows.unshift(`<div class="row"><span>Impulse response</span><span class="fx-file"><span>${f.file ? esc(f.file) : '<i>none yet</i>'}</span><button class="btn solid" data-file>Browse…</button></span></div>`)
+  if (k.needs_file) rows.unshift(`<div class="row"><span>Impulse response</span><span class="fx-file"><span${f.file ? ` title="${esc(f.file)}"` : ''}>${f.file ? esc(fileName(f.file)) : '<i>none yet</i>'}</span><button class="btn solid" data-file>Browse…</button></span></div>`)
   const d = dialog(`${k.label} · ${t.name}`, `<div class="content fx-editor"><div class="sub">${esc(k.help)}</div>${rows.join('')}</div>`, {
     footer: `<button class="btn ${f.bypass ? 'solid' : ''}" data-bypass>${f.bypass ? 'Bypassed' : 'Bypass'}</button><button class="btn danger" data-remove>Remove</button><span style="flex:1"></span><button class="btn primary" data-close>Done</button>`,
   })
@@ -101,7 +101,7 @@ export function openEffectEditor(trackId: number, slot: number) {
   d.querySelector<HTMLButtonElement>('[data-file]')?.addEventListener('click', () => chooseImpulse(trackId, slot))
 }
 
-/** Choose an impulse-response file with the system's picker, bring it into the project and give
+/** Choose an impulse-response file with the system's picker (used where it is, D-049) and give
  *  it to the IR Reverb in `slot`. An unsaved project takes it too (D-042). */
 async function chooseImpulse(trackId: number, slot: number) {
   const [path] = await pickFiles('Impulse response: WAV or FLAC, mono, stereo or 4-channel true stereo')

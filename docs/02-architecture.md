@@ -199,15 +199,21 @@ Known facts about the reference plugins:
 
 ## Project store
 
-A project is one file with its audio beside it (D-046, 2026-11-28). Copy the folder and the
-whole project has moved.
+A project is one file (D-046, 2026-11-28). Its audio files are used where they are, never copied
+in (D-049, 2026-11-29), as Reaper does.
 
 ```
 MySong/
   MySong.crucible       the project: human-readable JSON with a format number, and each plugin's
                         settings inside it (base64). The file's name is the project's name.
-  audio/                recorded and imported audio, kept as it came. Referenced by file name.
 ```
+
+A clip, and an IR Reverb, name their file by its full path. In the project file a file inside
+the project's folder is written relative to it with `/` (`takes/take 1.wav`), so the folder
+copied whole opens whole on another PC; any other file is written in full. A missing file is
+named on open (E5018), drawn red and silent, refused by an export, and found again with
+`audio.locate` (a double-click on the clip). Save as with `--copy-audio` copies the files into
+the project's folder and uses the copies, for taking a project to another PC.
 
 Working files are out of sight in the per-user folder, `projects/<key of the file's path>/`:
 `journal.log` (commands since the last save, for crash recovery), `peaks/` (waveform outlines,
@@ -221,9 +227,11 @@ Such a folder still opens; its first save writes the one file and moves the old 
 
 - Saving is atomic: write a temporary file, flush it to disk, then rename it over the old one.
 - Nothing machine-specific goes in here. No device names, buffer sizes, plugin paths or window positions.
+  The one exception, accepted with D-049: an audio file outside the project's folder is named by
+  its full path on this PC (Save as with copying makes a project free of them).
 - Machine settings live in the per-user application data folder.
-- Imported audio is copied into `audio/` by default so the folder stays self-contained. WAV is
-  copied byte for byte; MP3 and FLAC are decoded once into 32-bit float WAV (D-031).
+- Imported audio is used where it is, never copied or changed (D-049). WAV at the project's
+  rate streams from disk; MP3, FLAC and other rates play from memory (D-039).
 
 ## Candidate crates
 

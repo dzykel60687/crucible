@@ -368,9 +368,9 @@ of rediscovering them one bug report at a time.
 
 - **Problem:** files at other rates play at the wrong speed or get resampled silently.
 - **Evidence:** Audacity refuses mismatched rates in one track and makes the user resample first ([PR #4739](https://github.com/audacity/audacity/pull/4739)).
-- **Crucible:** already covered by `04-audio-quality.md` rule 1. M2: convert once at import into `audio/`, say so in the dialog, record the original rate on the clip.
+- **Crucible:** already covered by `04-audio-quality.md` rule 1. Since D-039 a file at another rate is converted while it plays, only when agreed, and the file is never changed; since D-049 it is not even copied.
   Built 2026-11-22 without the converter: `audio.import` refuses another rate with E5017 and says
-  how to proceed. Depth is kept: WAV is copied as is, MP3 and FLAC become 32-bit float WAV.
+  how to proceed. Depth is kept: the file itself is read as it is.
 - **Severity:** Med.
 
 ### F3. WAV variants and the 4 GB limit

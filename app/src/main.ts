@@ -8,7 +8,7 @@ import { fxLabel, loadKinds, openEffectEditor, openEffectPicker } from './effect
 import { inst, instButton, instClick, instItems, keyButton, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
 import { cycleLayout, loadLayout } from './layout'
 import { deleteSelectedNote, drawMeters, renderPanel, renderTabs, selectTab, setCommandNames } from './panels'
-import { bpb, changed, clip, created, dbToPos, dragNumber, esc, faderDrag, flush, fmtClock, fmtDb, inlineEdit, onChange, owe, pointerHeld, redraw, run, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
+import { bpb, changed, clip, created, dbToPos, dragNumber, esc, faderDrag, fileName, flush, fmtClock, fmtDb, inlineEdit, isMissing, onChange, owe, pointerHeld, redraw, run, sayMissing, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
 import { advance, device, resetPeak, settling, togglePlay as transportToggle, toggleRecord as transportRecord, tp } from './transport'
 import { clampScroll, draw, dropTarget, follow, hooks, pasteTarget, recordingTracks, rowH, trackColor, zoom } from './timeline'
 import { frameDrawn, startTrail } from './trail'
@@ -328,11 +328,16 @@ hooks.rangeMenu = (at) => {
   ])
 }
 
-hooks.openClip = (c) => { selectClips([c.id]); selectTab(c.content.kind === 'midi' ? 'piano' : 'clip') }
+hooks.openClip = (c) => {
+  if (c.content.kind === 'audio' && isMissing(c)) return findMissing(c.content.source)
+  selectClips([c.id]); selectTab(c.content.kind === 'midi' ? 'piano' : 'clip')
+}
 hooks.clipMenu = (c, at) => {
   const n = ui.selClips.size
   const many = n > 1 ? ` ${n} clips` : ''
+  const lost = c.content.kind === 'audio' && isMissing(c) ? c.content.source : null
   menu(at, [
+    ...(lost ? [{ label: 'Find the missing file…', action: () => findMissing(lost) }, 'sep' as const] : []),
     { label: `Cut${many}`, kbd: 'Ctrl+X', action: cutClips },
     { label: `Copy${many}`, kbd: 'Ctrl+C', action: copyClips },
     { label: 'Paste at playhead', kbd: 'Ctrl+V', action: () => pasteClips() },
@@ -358,8 +363,8 @@ hooks.emptyMenu = (trackId, at, pos) => {
 
 // ------------------------------------------------------------------ audio import
 /** Import files and place them at `at`: the first on `trackId` if that is an audio track, every
- *  other one on a new audio track named after its file. A project that was never saved takes
- *  them too (D-042): the engine keeps their copies until the first save. */
+ *  other one on a new audio track named after its file. Files are used where they are, never
+ *  copied (D-049), so a project that was never saved takes them too. */
 async function importFiles(paths: string[], trackId: number | null, at: number) {
   if (!paths.length) return
   let target = track(trackId)?.kind === 'audio' ? trackId : null
@@ -388,7 +393,7 @@ async function importFiles(paths: string[], trackId: number | null, at: number) 
     const p = state.project, lenBeats = imp.data.frames / ((imp.data.rate * 60) / p.tempo_bpm)
     if (target !== null && p.clips.some((c) => c.track === target && c.start / PPQ < at + lenBeats && (c.start + c.length) / PPQ > at)) target = null
     if (target === null) {
-      const [added] = await run(`track.add ${q(String(imp.data.source).replace(/\.\w+$/, ''))} --kind audio`)
+      const [added] = await run(`track.add ${q(String(imp.data.name).replace(/\.\w+$/, ''))} --kind audio`)
       if (!added?.ok) break
       target = added.data.id
     }
@@ -396,6 +401,15 @@ async function importFiles(paths: string[], trackId: number | null, at: number) 
     target = null
   }
   if (made.length) { selectClips(made); changed() }
+}
+
+/** A clip's file is not where the project says (D-049): the system's picker, to show where it
+ *  is now. The engine looks beside it for the project's other missing files. */
+async function findMissing(source: string) {
+  const [file] = await pickFiles(`Where is ${fileName(source)} now?`)
+  if (!file) return
+  const [r] = await run(`audio.locate ${q(source)} ${q(file)}`)
+  if (r?.ok) toast('info', r.text?.split('\n')[0] ?? 'Found', r.text?.split('\n')[1] ?? '')
 }
 
 /** Import (Ctrl+I, the menus, the button on an empty audio track): straight to the system's file
@@ -589,7 +603,7 @@ async function start() {
     const file = asked?.ok ? asked.data?.file : null
     if (file) {
       const r = await run(`project.open ${q(file)}`)
-      if (r.every((x) => x.ok)) { ui.selTrack = state.project.tracks[0]?.id ?? null; toast('info', r.at(-1)?.text?.split('\n')[0] ?? 'Opened') }
+      if (r.every((x) => x.ok)) { ui.selTrack = state.project.tracks[0]?.id ?? null; toast('info', r.at(-1)?.text?.split('\n')[0] ?? 'Opened'); sayMissing() }
     }
   }
   changed()

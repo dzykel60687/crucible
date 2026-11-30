@@ -7,6 +7,15 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **Released: 0.0.8** on GitHub (`v0.0.8`, pre-release, 2026-11-30; see the session log for
+  commit and checks; never installed). D-049: imported audio is used where it is, never copied;
+  missing files are red and found by a double-click; Save as can copy the audio in. Project
+  format 9 (0.0.7 cannot open it). Test sheet: `docs/test-reports/2026-11-30-0.0.8-linked-audio.md`.
+- **Released: 0.0.7** on GitHub (`v0.0.7`, pre-release, 2026-11-29, commit `5c8c04e`; built from
+  the commit, window test 125 of 125, anonymous download hash matched; never installed). His
+  first 0.0.6 findings fixed: two instruments from one keyboard, notes shown while recording,
+  plugin windows that come back, small drag cursors, a Peak that falls back, finer faders, overs
+  marked red on the waveform, a larger icon; dev tools in Rust and TypeScript only (D-048).
 - **Released: 0.0.6** on GitHub (`v0.0.6`, pre-release, 2026-11-29, commit `ff30407`; built from the
   commit, window test 111 of 111 plus the start-by-file check, installer read with `dark` (the
   `.crucible` association is in it), anonymous download hash matched; never installed).
@@ -139,8 +148,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
-| 0 | **Test 0.0.6** | Copy one old project folder first (0.0.5 cannot open what 0.0.6 saves). Then `docs/test-reports/2026-11-29-one-file-projects-and-recording.md`, then `2026-11-28-marking-fades-mp3.md` |
-| 0a | **Sound recording (guitar, microphone)** | Not built (D-047). Say go, and the first step is a capture test for him to run on the UMC202HD with a cable from output 1 to input 1 |
+| 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
+| 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
 | 2 | **Home desktop: 2026-11-26 changes, ASIO on the UMC202HD, then instruments with Keyscape, free instruments and the Axiom** | Close Reaper. `docs/test-reports/2026-11-26-second-session-changes.md`, `2026-11-25-home-desktop-umc202hd.md`, then `2026-11-27-instruments-and-keyboard.md`; then Settings, Diagnostics, Create report file, and send it |
 | 2a | **Choices** (Q15, Q16, Q21, Q22, Q24; the drag design and the recording design of D-045 and D-047 are Proposed) | Ctrl+drag everywhere or empty space only; convert audio while playing (4x less memory); a 5 ms fade on every cut (Q21); more fade shapes (Q22); a 64-bit mix (Q24) |
@@ -265,7 +274,10 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 
 ## Standing approvals
 
-None standing for commits or pushes. One-off, 2026-11-28 (night): "project as one crucible file. and add
+None standing for commits or pushes. One-off, 2026-11-30: commit, push and release `v0.0.8`
+("Push the linked files changes as 0.0.8"). One-off, 2026-11-29: commit, push and release `v0.0.7`
+("Yes to 1 and 2", answering "Release these as 0.0.7 now, before I start input recording: yes or
+no?"; 2 was Q25, a design yes, not a commit). One-off, 2026-11-28 (night): "project as one crucible file. and add
 recording functionality. then commit and push. going to bed now", answering a list whose first
 line was "Commit, push and release 0.0.6: yes or no?"; read as the yes to release `v0.0.6`, as
 "push" was on 2026-11-27 and 28. One-off, 2026-11-28: commit, push and release `v0.0.5`
@@ -302,6 +314,43 @@ Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DS
 
 ## Session log
 
+### 2026-11-30: 0.0.8 released, linked audio (Claude Opus 5.5)
+
+- At his word ("Push the linked files changes as 0.0.8"): D-049 released as `v0.0.8`.
+- Found before release: playback looked for each missing file again on every Play, so a share
+  that had gone away would have stalled every Play. The "was it there" answers moved from
+  `Engine::found` into `Sources` (shared with the mixers); playback and the IR Reverb trust them,
+  an export looks again. Test: a file put back is not looked for by playback until reopened.
+- Verified by machine: 101 unit tests, clippy clean; window test on the release build (see the
+  release line below). Not verified: his share, his files, anything by hand.
+- Test sheet: `docs/test-reports/2026-11-30-0.0.8-linked-audio.md` (6 steps).
+
+### 2026-11-29, evening: 0.0.7 released; audio used where it is (Claude Opus 5.5)
+
+- **0.0.7 released** (see the entry below).
+- **D-049, imports are linked, not copied** (Q25 answered yes). Project format 9: a clip and an
+  IR Reverb name their file by full path; in the `.crucible` file a file inside the project's
+  folder is relative with `/`, anything else in full; format 8 (names in `audio/`) still opens.
+  `audio.import` checks the file and copies nothing; `clip.place` and `fx.file` take a path.
+  Missing files: named on open (E5018 in the reply, a toast in the window), drawn red with
+  "File missing: name. Double-click to find it.", silent in playback, refused by an export.
+  `audio.locate <missing> <file>` (a double-click or the clip's menu) re-points it, one undo
+  step, same length and rate only (new E5027), then finds the other missing files in that same
+  folder. Each file is looked for once per opening (`Sources::there`; until 2026-11-30 not in playback), so a dead share stalls
+  once. Save as has "Copy its audio files into the project's folder" (`--copy-audio`): copies
+  beside the `.crucible`, " 2" for a name already taken, the project uses them. Peak caches are
+  keyed by full path. The mixer and effect builder no longer take a project folder at all.
+  The unsaved project's own folder (D-042) is now made only for files a project makes itself;
+  nothing does yet (recording sound will), so `Engine::work_folder` is unused for now.
+- Verified by machine: unit tests (project crate: relative inside, full outside, a moved
+  folder opens whole, format 8; engine: linked, Save as copying, missing on open, export
+  refusal, playback skipping, locate refusing a different file, neighbours found, undo), clippy,
+  tsc, 101 unit tests, and the window test (128 of 128; new: audio left where it is, a moved
+  file named on open and drawn red, a double-click on it finds the file). Not verified: his
+  share, his files, anything by hand.
+- Released as 0.0.8 on 2026-11-30 (entry above).
+- Next: recording sound from the interface's inputs (UMC or Lynx by default).
+
 ### 2026-11-29, day: two languages only, his first 0.0.6 findings (Claude Opus 5.5)
 
 He is testing 0.0.6 on the home desktop. Old projects are throwaway until he says otherwise.
@@ -337,10 +386,12 @@ He is testing 0.0.6 on the home desktop. Old projects are throwaway until he say
   included (now the main window only, as .NET's CloseMainWindow did).
 - Loading an instrument still gives it the keyboards alone (D-044); its button adds the others back.
 - Verified by machine: 125 window checks, 100 unit tests, clippy. Not verified: anything by
-  hand or ear. Uncommitted, waiting on "0.0.7 now?".
-- Asked, not answered yet: link imported files where they are, as Reaper does, instead of
-  copying them into `audio/` (Q25). Next: recording from the interface's inputs ("Should by
-  default come from the UMC or Lynx": the input defaults to the interface played through).
+  hand or ear.
+- **Released as 0.0.7** at his "Yes to 1 and 2" (1 = "release these as 0.0.7 now"): commit
+  `5c8c04e`, tag `v0.0.7`, built from the commit, window test 125 of 125 on that build,
+  anonymous download hash matched. Test sheet: `docs/test-reports/2026-11-29-0.0.7-his-findings.md`.
+- **D-049, audio used where it is** (2 = Q25 yes). Built after the release, not committed: see
+  the next entry.
 
 ### 2026-11-29, overnight: one-file projects and recording (Claude Fable 5.2)
 

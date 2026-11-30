@@ -31,7 +31,11 @@ export interface Project {
   /** Where the song ends, in ticks, if it was moved past the last sound (D-043). 0 = at the last sound. */
   end?: number
 }
-export interface State { project: Project; folder: string | null; /** The project's .crucible file (D-046). */ file?: string | null; dirty: boolean; undo: string | null; redo: string | null; journal: boolean; revision: number }
+export interface State {
+  project: Project; folder: string | null; /** The project's .crucible file (D-046). */ file?: string | null; dirty: boolean; undo: string | null; redo: string | null; journal: boolean; revision: number
+  /** Audio files the project uses that are not where it says (D-049): their clips are red and silent. */
+  missing?: string[]
+}
 export interface Reply { ok: boolean; command: string; text?: string; data?: any; code?: string; message?: string; title?: string; help?: string }
 export interface Result { replies: Reply[]; state: State }
 /** What the engine sends after a command (Engine::sync): the whole state, or only changed clips. */

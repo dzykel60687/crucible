@@ -34,12 +34,15 @@ const port = '9333'
 const logFile = join(dirname(exe), 'crucible-app.log')
 // A 44.1 kHz file, for the convert question.
 const cdPath = join(repo, 'dist', 'test-audio', 'cd-44k1.wav')
-const cdFile = existsSync(cdPath) ? cdPath : ''
+// The test imports a copy of its own: audio is used where it is (D-049), and the test moves
+// that file to make it go missing.
+const cdFile = existsSync(cdPath) ? join(tmpdir(), `crucible-gui-test-${process.pid}-in`, 'cd-44k1.wav') : ''
 // The system's file and folder pickers cannot be worked by the test. The window answers them
 // with these instead (see `pick` in app/src-tauri/src/main.rs): the file to import, and an empty
 // folder to save the test's project in.
 const saveRoot = join(tmpdir(), `crucible-gui-test-${process.pid}`)
 mkdirSync(saveRoot, { recursive: true })
+if (cdFile) { mkdirSync(dirname(cdFile), { recursive: true }); copyFileSync(cdPath, cdFile) }
 // The test instrument (crates/crucible-test-synth) and the dev tool, built if they are not.
 spawnSync('cargo', ['build', '--release', '-p', 'crucible-test-synth', '-p', 'crucible-devtool'], { cwd: repo, stdio: 'ignore' })
 const devtool = join(repo, 'target', 'release', 'devtool.exe')
@@ -83,7 +86,7 @@ async function stopApp() {
   if (alive(app.pid)) app.kill()
 }
 function cleanUp() {
-  for (const d of [saveRoot, plugins, `${saveRoot}-data`]) rmSync(d, { recursive: true, force: true })
+  for (const d of [saveRoot, plugins, `${saveRoot}-data`, `${saveRoot}-in`, `${saveRoot}-elsewhere`]) rmSync(d, { recursive: true, force: true })
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -573,15 +576,47 @@ if (cdFile && saveRoot) {
   await sleep(1500)
   st = await pageState()
   check('Save makes a folder named after the project there', st.folder === `${saveRoot}\\Test Song` && st.name === 'Test Song' && st.dirty === false, `${st.name} in ${st.folder}${st.dirty ? ', still unsaved' : ''}`)
-  check('...and takes the audio along', existsSync(`${saveRoot}\\Test Song\\Test Song.crucible`) && existsSync(`${saveRoot}\\Test Song\\audio\\cd-44k1.wav`))
-  // D-046: the project is one file with its audio beside it, and nothing else in the folder.
+  const songFile = `${saveRoot}\\Test Song\\Test Song.crucible`
+  check('...with its audio left where it is (D-049)', existsSync(songFile) && readFileSync(songFile, 'utf8').includes(JSON.stringify(cdFile).slice(1, -1)))
+  // D-046, D-049: the project is one file, and nothing else is in its folder.
   const inFolder = readdirSync(`${saveRoot}\\Test Song`).sort()
-  check('the project is one .crucible file with its audio folder, nothing else', JSON.stringify(inFolder) === JSON.stringify(['Test Song.crucible', 'audio']), inFolder.join(', '))
+  check('the project is one .crucible file, nothing else', JSON.stringify(inFolder) === JSON.stringify(['Test Song.crucible']), inFolder.join(', '))
   await typeInConsole('track.add Journaled')
   await sleep(300)
-  check('...also after an unsaved change (the crash journal is kept out of sight)', readdirSync(`${saveRoot}\\Test Song`).length === 2, readdirSync(`${saveRoot}\\Test Song`).join(', '))
+  check('...also after an unsaved change (the crash journal is kept out of sight)', readdirSync(`${saveRoot}\\Test Song`).length === 1, readdirSync(`${saveRoot}\\Test Song`).join(', '))
   await key('z', 'KeyZ', 90, 2)
   await sleep(300)
+
+  // 14a. A file that moved (D-049): the project opens with its clip red and silent and says so,
+  // and a double-click shows where it is now. The project is pointed at a copy elsewhere and
+  // saved, the copy is removed, and the picker then answers with the original.
+  const elsewhere = join(`${saveRoot}-elsewhere`, 'cd-44k1.wav')
+  mkdirSync(dirname(elsewhere), { recursive: true })
+  copyFileSync(cdFile, elsewhere)
+  await typeInConsole(`audio.locate "${cdFile}" "${elsewhere}"; project.save`)
+  await sleep(600)
+  rmSync(elsewhere)
+  await key('o', 'KeyO', 79, 2)
+  await sleep(400)
+  await send('Input.insertText', { text: songFile })
+  await key('Enter', 'Enter', 13)
+  await sleep(1500)
+  const toasts = await js(`[...document.querySelectorAll('#toasts .toast')].map((t) => t.textContent).join(' | ')`)
+  check('a project whose audio file is gone opens and says so', /1 audio file is missing/.test(toasts) && (await pageState()).clips > 0, toasts)
+  const lostNow = Number(await js(`document.getElementById('timeline').dataset.missing ?? '0'`))
+  const audioClips = (await project()).clips.filter((c) => c.content.kind === 'audio').length
+  check('...with its clips drawn red as missing', lostNow > 0 && lostNow === audioClips, `${lostNow} of ${audioClips} audio clips drawn missing`)
+  const p14 = await project()
+  const gone = p14.clips.find((c) => c.content.kind === 'audio')
+  const row14 = p14.tracks.findIndex((t) => t.id === gone.track)
+  const v14 = await view()
+  const gx = tl.x + Math.max(0, (gone.start / 960) * v14.ppb - v14.x) + 30, gy = tl.y + 30 + row14 * rowH + rowH / 2 + 10
+  await clickAt(gx, gy, 60, 1)
+  await clickAt(gx, gy, 60, 2)
+  await sleep(1200)
+  const lostAfter = Number(await js(`document.getElementById('timeline').dataset.missing ?? '0'`))
+  const now14 = (await project()).clips.find((c) => c.content.kind === 'audio')?.content.source
+  check('a double-click on the red clip finds the file where it is now', lostAfter === 0 && now14 === cdFile, `${lostAfter} missing; the clip uses ${now14}`)
 
   // 15. Effects from the track itself, and an editor with sliders, typed values and ranges.
   const track1 = (await pageState()).tracks[0]

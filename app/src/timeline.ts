@@ -25,7 +25,7 @@
 import { tp } from './transport'
 import { clipPeaks, levelAt } from './wave'
 import { beats, ids, PPQ, type Clip } from './engine'
-import { bpb, changed, clip, created, fmtClock, lastSound, redraw, run, selectClips, songEnd, state, ui } from './store'
+import { bpb, changed, clip, created, fileName, fmtClock, isMissing, lastSound, redraw, run, selectClips, songEnd, state, ui } from './store'
 
 // Track colours: cool and muted, so the accent and the red record/clip warnings stand out.
 export const COLORS = ['#5aa2ff', '#a78bfa', '#2dd4bf', '#e6b450', '#f47c96', '#7bd88f', '#94a3ff', '#c9a27e']
@@ -143,6 +143,8 @@ function fadeAt(pos: number, len: number, fi: number, fo: number): number {
 const stripH = (h: number) => (h > 40 ? 16 : Math.round(h / 3))
 /** Pixel columns marked as over the ceiling in the last drawing, for the GUI test. */
 let overCount = 0
+/** Clips drawn as missing their file (D-049) in the last drawing, for the GUI test. */
+let missingCount = 0
 
 function rr(x0: number, y0: number, w: number, h: number, r: number) {
   ctx.beginPath()
@@ -153,6 +155,7 @@ function rr(x0: number, y0: number, w: number, h: number, r: number) {
 export function draw() {
   if (!W) return
   overCount = 0
+  missingCount = 0
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   const tracks = state.project.tracks
   const per = bpb()
@@ -254,6 +257,7 @@ export function draw() {
   }
 
   if (cv.dataset.overs !== String(overCount)) cv.dataset.overs = String(overCount)
+  if (cv.dataset.missing !== String(missingCount)) cv.dataset.missing = String(missingCount)
   // How many take notes are drawn, for the GUI test: written only when it changes.
   const takeText = tp.recording ? String([...tp.recording.tracks.values()].reduce((n, v) => n + v.length, 0)) : ''
   if (cv.dataset.take !== takeText) cv.dataset.take = takeText
@@ -343,11 +347,13 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
   const y = rowTop(row) + 4, h = C.rowH - 9
   if (cx > W || cx + cw < 0 || y > H || y + h < RULER_H || cw <= 0) return
   const col = trackColor(t.id)
+  // Its file is not where the project says (D-049): red, no waveform, and what to do.
+  const lost = isMissing(c)
   ctx.globalAlpha = alpha * (t.mute ? 0.4 : 1)
   rr(cx + 0.5, y + 0.5, cw - 1, h, 6)
   ctx.fillStyle = col + (sel ? '40' : '2e'); ctx.fill()
   ctx.lineWidth = sel ? 2 : 1
-  ctx.strokeStyle = bad ? C.rec : sel ? C.text : col + '99'; ctx.stroke()
+  ctx.strokeStyle = bad || lost ? C.rec : sel ? C.text : col + '99'; ctx.stroke()
   ctx.save(); rr(cx + 0.5, y + 0.5, cw - 1, h, 6); ctx.clip()
   const titleH = h > 40 ? 16 : 0
   if (titleH) {
@@ -361,7 +367,7 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
   ctx.beginPath() // one path, one fill: far cheaper than a fillRect per pixel or note
   const overs: number[] = []
   if (c.content.kind === 'audio') {
-    const pk = clipPeaks(c) // null while an imported file's peaks load: the clip draws empty for a moment
+    const pk = lost ? null : clipPeaks(c) // null while an imported file's peaks load: the clip draws empty for a moment
     const mid = by + bh / 2, gain = Math.pow(10, c.gain_db / 20)
     // Where this track alone goes over the ceiling at its volume and the master's (asked for
     // 2026-11-29): marked in red. Tracks adding up, and effects, can still go over elsewhere;
@@ -389,6 +395,11 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
     }
   }
   ctx.fill()
+  if (lost && c.content.kind === 'audio') {
+    missingCount++
+    ctx.fillStyle = C.rec; ctx.font = `600 10.5px ${C.font}`; ctx.textBaseline = 'middle'
+    if (cw > 40) ctx.fillText(`File missing: ${fileName(c.content.source)}. Double-click to find it.`, cx + 6, by + bh / 2, cw - 12)
+  }
   if (overs.length) {
     ctx.fillStyle = C.rec
     ctx.beginPath()

@@ -3,7 +3,7 @@
 import { audioHtml, onDevices, refreshDevices, wireAudio } from './devices'
 import { exec, PPQ, q } from './engine'
 import { icon } from './icons'
-import { esc, run, selectClips, state, toast, ui } from './store'
+import { esc, run, sayMissing, selectClips, state, toast, ui } from './store'
 import { refreshPalette } from './timeline'
 import { applyLayout, currentLayout, LAYOUTS } from './layout'
 
@@ -87,13 +87,19 @@ export function saveAs(): Promise<boolean> {
     const d = dialog('Save project as', `<div class="content">
         <label class="row"><span>Name</span><input class="input" data-name spellcheck="false" value="${esc(name0)}"></label>
         <div class="row"><span>Save in</span><div class="pick"><input class="input" data-in spellcheck="false" placeholder="Choose a folder with Browse" value="${esc(state.folder ? parentOf(state.folder) : lastPlace())}"><button class="btn solid" data-browse>Browse…</button></div></div>
+        <label class="row"><span></span><span class="sub"><input type="checkbox" data-copy> Copy its audio files into the project's folder</span></label>
         <div class="row"><span></span><div class="sub" data-where></div></div>
       </div>`, { footer: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-go>Save</button>' })
     const name = d.querySelector<HTMLInputElement>('[data-name]')!, place = d.querySelector<HTMLInputElement>('[data-in]')!, where = d.querySelector<HTMLElement>('[data-where]')!
+    const copy = d.querySelector<HTMLInputElement>('[data-copy]')!
     const target = () => (name.value.trim() && place.value.trim() ? joinPath(unquote(place.value), name.value.trim()) : '')
-    const show = () => { where.textContent = target() ? `Makes the folder ${target()} with ${name.value.trim()}.crucible and its audio in it.` : 'A project is one .crucible file, with its audio in a folder beside it.' }
+    // Audio is used where it is (D-049); copying it in is for taking the project to another PC.
+    const show = () => {
+      const audio = copy.checked ? 'with copies of its audio files beside it, so the folder can go to another PC whole' : 'its audio files stay where they are'
+      where.textContent = target() ? `Makes the folder ${target()} with ${name.value.trim()}.crucible in it; ${audio}.` : `A project is one .crucible file; ${audio}.`
+    }
     show()
-    name.oninput = place.oninput = show
+    name.oninput = place.oninput = copy.onchange = show
     name.focus(); name.select()
     const browse = async () => {
       const f = await pickFolder('Save the project in', unquote(place.value) || null)
@@ -107,7 +113,7 @@ export function saveAs(): Promise<boolean> {
       if (!to) return (name.value.trim() ? place : name).focus()
       if (!/^([A-Za-z]:[\\/]|\\\\|\/)/.test(to)) { place.focus(); return toast('error', 'Choose the folder with Browse', 'Or type its full path, for example C:\\Music.') }
       // The file's name is the project's name (D-046): one command sets the folder and the name.
-      const r = await run(`project.save ${q(joinPath(to, `${name.value.trim()}.crucible`))}`)
+      const r = await run(`project.save ${q(joinPath(to, `${name.value.trim()}.crucible`))}${copy.checked ? ' --copy-audio' : ''}`)
       if (!r.every((x) => x.ok)) return
       rememberPlace(parentOf(to))
       saved = true
@@ -146,7 +152,7 @@ export async function openProject() {
   if (!(await confirmUnsaved())) return
   const d = dialog('Open project', `<div class="content">
       <div class="row"><span>Project</span><div class="pick"><input class="input" spellcheck="false" placeholder="Choose a .crucible file with Browse" value=""><button class="btn solid" data-browse>Browse…</button></div></div>
-      <div class="row"><span></span><div class="sub">A project is one .crucible file, with its audio in a folder beside it. A project folder from before 0.0.6 opens too.</div></div>
+      <div class="row"><span></span><div class="sub">A project is one .crucible file; its audio files are used where they are. A project folder from before 0.0.6 opens too.</div></div>
     </div>`, { footer: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-go>Open</button>' })
   const input = d.querySelector('input')!
   input.focus()
@@ -154,7 +160,7 @@ export async function openProject() {
     const v = unquote(input.value)
     if (!v) return
     const r = await run(`project.open ${q(v)} --discard`)
-    if (r.every((x) => x.ok)) { rememberPlace(parentOf(state.folder ?? v)); closeLayer(); selectClips([]); toast('info', r.at(-1)?.text?.split('\n')[0] ?? 'Opened') }
+    if (r.every((x) => x.ok)) { rememberPlace(parentOf(state.folder ?? v)); closeLayer(); selectClips([]); toast('info', r.at(-1)?.text?.split('\n')[0] ?? 'Opened'); sayMissing() }
   }
   d.querySelector<HTMLButtonElement>('[data-browse]')!.onclick = async () => {
     const f = await pickProject((state.folder ? parentOf(state.folder) : lastPlace()) || null)

@@ -45,7 +45,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "fx.file",
-        args: &[TRACK, SLOT, req("source", Kind::Text, "impulse response in the project's audio folder, as audio.import named it")],
+        args: &[TRACK, SLOT, req("source", Kind::Text, "the impulse-response file: its full path, or one relative to the project's folder")],
         help: "Choose the impulse-response file for an IR Reverb. Import it first with audio.import.",
         effect: crate::Effect::Edit,
         run: fx_file,
@@ -203,12 +203,10 @@ fn fx_file(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if !kind_of(&e.project.tracks[t].effects[s].kind)?.needs_file {
         return Err(refuse("only IR Reverb takes a file"));
     }
-    let source = a.need_text("source")?.to_string();
-    if source.contains(['/', '\\']) || source.starts_with('.') {
-        return Err(DawError::new(Code::BadArgument, format!("'{source}' should be a file name in the audio folder, as audio.import reported it")));
-    }
-    let folder = e.work_folder()?;
-    let i = check_ir(&folder.join(super::audio::AUDIO_DIR).join(&source), e.project.sample_rate)?;
+    let path = super::audio::file_arg(e, a.need_text("source")?);
+    let i = check_ir(&path, e.project.sample_rate)?;
+    let source = path.to_string_lossy().into_owned();
+    e.sources.mark_there(&source);
     e.project.tracks[t].effects[s].file = Some(source.clone());
     let what = match i.channels { 1 => "mono", 2 => "stereo", _ => "true stereo" };
     Ok(Reply::new(
@@ -230,7 +228,7 @@ fn fx_move(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 }
 
 /// An impulse-response file Crucible can use: 1, 2 or 4 channels, the project's rate, 30 s at most.
-fn check_ir(path: &Path, rate: u32) -> Result<super::audio::Info, DawError> {
+pub(crate) fn check_ir(path: &Path, rate: u32) -> Result<super::audio::Info, DawError> {
     let i = super::audio::info(path)?;
     if i.rate != rate {
         return Err(DawError::new(Code::SampleRateMismatch, format!("{} is {} Hz; the project is {rate} Hz", path.display(), i.rate)));
@@ -242,15 +240,17 @@ fn check_ir(path: &Path, rate: u32) -> Result<super::audio::Info, DawError> {
 }
 
 /// A running effect for the mixer, from a track's stored settings.
-pub(crate) fn build(f: &Insert, p: &Project, folder: Option<&Path>, rate: f64) -> Result<Box<dyn crucible_dsp::Effect>, DawError> {
+pub(crate) fn build(f: &Insert, p: &Project, rate: f64) -> Result<Box<dyn crucible_dsp::Effect>, DawError> {
     let kind = kind_of(&f.kind)?;
     let values = crucible_dsp::Values::new(kind, |n| f.params.get(n).copied());
     let ir = if kind.needs_file {
         let file = f.file.as_ref().ok_or_else(|| refuse(format!("an IR Reverb (effect {}) has no impulse-response file; choose one with fx.file", f.id)))?;
-        let folder = folder.ok_or_else(|| DawError::new(Code::ProjectNotSaved, "the project has no folder"))?;
-        let path = folder.join(super::audio::AUDIO_DIR).join(file);
-        check_ir(&path, p.sample_rate)?;
-        Some(super::audio::read_ir(&path)?.0)
+        let path = Path::new(file);
+        if !path.is_file() {
+            return Err(DawError::new(Code::AudioMissing, format!("{file} (the impulse response of IR Reverb, effect {})", f.id)));
+        }
+        check_ir(path, p.sample_rate)?;
+        Some(super::audio::read_ir(path)?.0)
     } else {
         None
     };

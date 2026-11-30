@@ -24,11 +24,12 @@
 //! Pan law (D-030, proposed): balance. Centre passes both channels unchanged; turning toward one
 //! side fades the other with a cosine, reaching silence at the hard side. Nothing is boosted.
 //!
-//! Imported files are copied, byte for byte and in their own format, into the project's `audio`
-//! folder, so a project folder is self-contained and opens the same on every machine. Before
-//! 2026-11-25 MP3 and FLAC files were decoded into 32-bit float WAVs there: five to ten times
-//! their size, and slow to write on a slow drive. Placing a file on a track (`clip.place`)
-//! is an ordinary journaled edit that names the copy, so crash recovery works.
+//! Imported files are used where they are, never copied or changed (D-049, Dzyan 2026-11-29, as
+//! Reaper does); a clip names its file by full path. Until then every import was copied into the
+//! project's `audio` folder. Save as can copy the files into the project's folder
+//! (`--copy-audio`), for taking a project to another machine. A file that is not there plays as
+//! silence and is shown as missing; `audio.locate` points the project at where it went. Placing
+//! a file on a track (`clip.place`) is an ordinary journaled edit, so crash recovery works.
 //!
 //! Portability: std file I/O, the pure-Rust `hound` (WAV) and `symphonia` (MP3, FLAC). No
 //! OS-specific code.
@@ -44,7 +45,6 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) const AUDIO_DIR: &str = "audio";
 /// Peak resolution for waveforms: one value per this many frames (5.3 ms at 48 kHz).
 const FRAMES_PER_PEAK: usize = 256;
 /// The waveform outline's byte for full scale: bytes go to 255, +6 dBFS, so the window can mark
@@ -56,7 +56,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "audio.import",
         args: &[req("file", Kind::Text, "path to a WAV, MP3 or FLAC file"), opt("convert", Kind::Bool, "agree to convert it to the project's rate if it has another one")],
-        help: "Bring a file into the project's audio folder, copied unchanged in its own format (WAV, MP3, FLAC). Then clip.place.",
+        help: "Check a WAV, MP3 or FLAC file for the project; it is used where it is, never copied. Then clip.place with the path it reports.",
         effect: Effect::File,
         run: audio_import,
     },
@@ -65,7 +65,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
         args: &[
             req("track", Kind::Track, "an audio track: name, position or id"),
             req("at", Kind::Number, "position in beats from the song start"),
-            req("source", Kind::Text, "file name in the project's audio folder, as audio.import reported it"),
+            req("source", Kind::Text, "the audio file: its full path, as audio.import reported it, or one relative to the project's folder"),
             opt("name", Kind::Text, "clip name (default: the file name)"),
             opt("convert", Kind::Bool, "agree to convert it to the project's rate if it has another one"),
         ],
@@ -75,10 +75,20 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "audio.peaks",
-        args: &[req("source", Kind::Text, "file name in the project's audio folder")],
+        args: &[req("source", Kind::Text, "the audio file, as a clip names it")],
         help: "Waveform outline of an imported file: one 0-255 level per 256 frames, base64.",
         effect: Effect::Read,
         run: audio_peaks,
+    },
+    Spec {
+        name: "audio.locate",
+        args: &[
+            req("missing", Kind::Text, "the missing file, as the project names it"),
+            req("file", Kind::Text, "where that file is now"),
+        ],
+        help: "A file the project uses has moved: use it from where it is now. Other missing files found in that same folder are used from there too. It must be the same recording (length and rate).",
+        effect: Effect::Edit,
+        run: audio_locate,
     },
     Spec {
         name: "project.export",
@@ -345,14 +355,41 @@ fn convert_channel(x: &[f32], from: u32, to: u32) -> Result<Vec<f32>, DawError> 
 /// File and rate to the sound held for them.
 type Held_ = std::collections::HashMap<(PathBuf, u32), Arc<Decoded>>;
 
-/// Sounds held in memory, by file and rate. Shared between the engine and the mixers it builds;
-/// kept until another project is opened, so undoing a removed clip does not decode it again.
+/// Sounds held in memory, by file and rate, and whether each file the project names was there
+/// when looked for. Shared between the engine and the mixers it builds; the sound is kept until
+/// another project is opened, so undoing a removed clip does not decode it again.
 #[derive(Clone, Default)]
-pub(crate) struct Sources(Arc<std::sync::Mutex<Held_>>);
+pub(crate) struct Sources(Arc<std::sync::Mutex<Held_>>, Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>);
 
 impl Sources {
     fn lock(&self) -> std::sync::MutexGuard<'_, Held_> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn found(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, bool>> {
+        self.1.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether `file` is there, looked for once (D-049): a network share that has gone away
+    /// stalls the engine once, not on every redraw or every Play. The lock is not held while
+    /// looking.
+    pub(crate) fn there(&self, file: &str) -> bool {
+        if let Some(&t) = self.found().get(file) {
+            return t;
+        }
+        let t = Path::new(file).is_file();
+        self.found().insert(file.to_string(), t);
+        t
+    }
+
+    /// `file` was just read or copied, so it is there.
+    pub(crate) fn mark_there(&self, file: &str) {
+        self.found().insert(file.to_string(), true);
+    }
+
+    /// Look for every file again (a project was opened).
+    pub(crate) fn forget_found(&self) {
+        self.found().clear();
     }
 
     /// The file at `path`, at `rate`, loading (decoding, converting) it first if needed.
@@ -410,7 +447,8 @@ impl Sources {
         let old: Vec<(PathBuf, u32)> = held.keys().filter(|(p, _)| p.starts_with(from)).cloned().collect();
         for key in old {
             if let (Ok(rel), Some(d)) = (key.0.strip_prefix(from).map(Path::to_path_buf), held.remove(&key)) {
-                held.insert((to.join(rel), key.1), d);
+                // A file itself (rel empty) keeps its new name: joining "" would add a separator.
+                held.insert((if rel.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rel) }, key.1), d);
             }
         }
     }
@@ -494,28 +532,58 @@ fn decode_file(path: &Path) -> Result<(Vec<Vec<f32>>, u32), DawError> {
     Ok((ch, rate))
 }
 
-/// The project's audio folder; for a project never saved, its own folder until then (D-042).
-fn audio_dir(e: &mut Engine) -> Result<PathBuf, DawError> {
-    Ok(e.work_folder()?.join(AUDIO_DIR))
+/// A file named in a command (D-049): a full path, or one relative to the project's folder (to
+/// the current folder for a project never saved). Always returned in full.
+pub(crate) fn file_arg(e: &Engine, text: &str) -> PathBuf {
+    let p = match e.folder() {
+        Some(f) if Path::new(text).is_relative() => f.join(text),
+        _ => PathBuf::from(text),
+    };
+    std::path::absolute(&p).unwrap_or(p)
 }
 
-/// Copy the audio folder of the project folder `from` into `to`, for a save somewhere new. A file
-/// already there with the same bytes is left alone. Returns how many files were copied, and bytes.
-pub(crate) fn copy_audio(from: &Path, to: &Path) -> Result<(usize, u64), DawError> {
-    let (src, dst) = (from.join(AUDIO_DIR), to.join(AUDIO_DIR));
-    let Ok(entries) = std::fs::read_dir(&src) else { return Ok((0, 0)) };
-    let fail = |what: &Path, e: std::io::Error| DawError::new(Code::ProjectSaveFailed, format!("copying {} into {}: {e}", what.display(), dst.display()));
-    std::fs::create_dir_all(&dst).map_err(|e| fail(&src, e))?;
+/// The audio files the project uses that are not where it says (D-049), in its order. Each file
+/// is looked for once (`Sources::there`); opening a project forgets the answers.
+pub(crate) fn missing(p: &Project, sources: &Sources) -> Vec<String> {
+    crucible_project::audio_files(p).into_iter().filter(|f| !sources.there(f)).collect()
+}
+
+/// Copy into the folder `into` the audio files the project uses that `wanted` picks and that are
+/// not in that folder already, and use the copies from then on (Save as with `--copy-audio`; a
+/// file in the unsaved project's own folder, which goes once it is saved). A file of the same
+/// name and bytes already there is used as it is; a different one gets a free name ("take 2.wav").
+/// Returns how many files were copied, and bytes.
+pub(crate) fn gather(e: &mut Engine, into: &Path, wanted: impl Fn(&Path) -> bool) -> Result<(usize, u64), DawError> {
+    let fail = |what: &Path, err: std::io::Error| DawError::new(Code::ProjectSaveFailed, format!("copying {} into {}: {err}", what.display(), into.display()));
     let (mut files, mut bytes) = (0, 0);
-    for f in entries.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
-        let Some(name) = f.file_name() else { continue };
-        let there = dst.join(name);
-        if same_bytes(&f, &there) {
+    let mut moved = std::collections::HashMap::new();
+    for f in crucible_project::audio_files(&e.project) {
+        let from = PathBuf::from(&f);
+        if !wanted(&from) || from.parent().is_some_and(|d| super::same_folder(d, into)) {
             continue;
         }
-        bytes += std::fs::copy(&f, &there).map_err(|e| fail(&f, e))?;
-        files += 1;
+        if !from.is_file() {
+            diag::warn(Code::AudioMissing, format!("{} is missing, so it could not be copied into {}", from.display(), into.display()));
+            continue;
+        }
+        std::fs::create_dir_all(into).map_err(|err| fail(&from, err))?;
+        let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav");
+        let (name, there) = free_name(into, name, &from);
+        let to = into.join(name);
+        if !there {
+            let tmp = to.with_extension("copy.part");
+            bytes += std::fs::copy(&from, &tmp).map_err(|err| fail(&from, err))?;
+            std::fs::rename(&tmp, &to).map_err(|err| fail(&from, err))?;
+            files += 1;
+        }
+        e.sources.moved(&from, &to);
+        if let Some(p) = e.peaks.remove(&from) {
+            e.peaks.insert(to.clone(), p);
+        }
+        e.sources.mark_there(&to.to_string_lossy());
+        moved.insert(f, to.to_string_lossy().into_owned());
     }
+    crucible_project::rename_files(&mut e.project, |f| moved.get(f).cloned());
     Ok((files, bytes))
 }
 
@@ -533,11 +601,10 @@ pub(crate) fn release_unused(e: &Engine, before: &Project) {
     };
     let (was, now) = (files(before), files(&e.project));
     let gone: Vec<&String> = was.difference(&now).collect();
-    let Some(dir) = e.work().map(|w| w.join(AUDIO_DIR)) else { return };
     if gone.is_empty() {
         return;
     }
-    let freed = e.sources.release(&gone.iter().map(|f| dir.join(f)).collect::<Vec<_>>());
+    let freed = e.sources.release(&gone.iter().map(PathBuf::from).collect::<Vec<_>>());
     if freed > 0.0 {
         diag::event("AUDIO", format!("out of memory: {} | {freed:.0} MB let go, no clip uses it now", gone.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
     }
@@ -606,15 +673,14 @@ fn rate_refused(what: &str, file_rate: u32, rate: u32, seconds: f64) -> DawError
 }
 
 fn audio_import(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
-    let src = PathBuf::from(a.need_text("file")?);
-    let dir = audio_dir(e)?;
+    // Used where it is (D-049): nothing is copied, and the file is never written to.
+    let src = file_arg(e, a.need_text("file")?);
     if !src.is_file() {
         return Err(unreadable(&src, "no such file"));
     }
     let ext = src.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-    let stem = src.file_stem().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
+    let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
     let (rate, convert) = (e.project.sample_rate, a.flag("convert") == Some(true));
-    std::fs::create_dir_all(&dir).map_err(|err| unreadable(&dir, err))?;
     // What is in the file. A WAV says so in its header; MP3 and FLAC are decoded now, which is
     // needed anyway for the waveform and for playing.
     let wav = ext == "wav" || ext == "wave";
@@ -625,42 +691,35 @@ fn audio_import(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         let (ch, r) = decode_file(&src)?;
         (r, ch.len() as u16, Some(ch))
     };
-    // A four-channel WAV is an impulse response for IR Reverb (fx.file): copied, never a clip.
+    // A four-channel WAV is an impulse response for IR Reverb (fx.file), never a clip.
     let ir = channels > 2;
     if file_rate != rate && !convert && !ir {
         let frames = match &raw { Some(ch) => ch[0].len() as u64, None => info(&src)?.frames };
         return Err(rate_refused(&src.display().to_string(), file_rate, rate, frames as f64 / f64::from(file_rate)));
     }
-    // The file itself goes into the audio folder exactly as it is, under a temporary name first,
-    // so a crash never leaves a half file under the real one.
-    let (name, existed) = free_name(&dir, &format!("{stem}.{ext}"), &src);
-    let placed = dir.join(&name);
-    if !existed {
-        let tmp = dir.join(format!("{stem}.import.part"));
-        std::fs::copy(&src, &tmp).map_err(|err| unreadable(&tmp, err))?;
-        std::fs::rename(&tmp, &placed).map_err(|err| unreadable(&placed, err))?;
-    }
     // A WAV at the project's rate plays from disk; anything else is held in memory.
-    let (file_frames, kind, held) = match plain_wav(&placed, rate) {
+    let (file_frames, kind, held) = match plain_wav(&src, rate) {
         _ if ir => {
-            let i = info(&placed)?;
+            let i = info(&src)?;
             (i.frames, format!("{}, {} channels (an impulse response for IR Reverb)", i.kind, i.channels), None)
         }
         Some(frames) => {
-            if let Ok(p) = cached_peaks(&placed, e.side().as_deref()) {
-                e.peaks.insert(placed.clone(), Arc::new(p));
+            if let Ok(p) = cached_peaks(&src, e.side().as_deref()) {
+                e.peaks.insert(src.clone(), Arc::new(p));
             }
-            (frames, info(&placed)?.kind, None)
+            (frames, info(&src)?.kind, None)
         }
         None => {
             let d = match raw.take() {
-                Some(ch) => e.sources.hold(&placed, rate, ch, file_rate, ext.to_uppercase())?,
-                None => e.sources.get(&placed, rate)?,
+                Some(ch) => e.sources.hold(&src, rate, ch, file_rate, ext.to_uppercase())?,
+                None => e.sources.get(&src, rate)?,
             };
-            e.peaks.insert(placed.clone(), Arc::new(peaks_from(&d)));
+            e.peaks.insert(src.clone(), Arc::new(peaks_from(&d)));
             (d.file_frames, d.kind.clone(), Some(d))
         }
     };
+    let source = src.to_string_lossy().into_owned();
+    e.sources.mark_there(&source);
     let secs = file_frames as f64 / f64::from(file_rate);
     let mut what = format!("{kind}, {file_rate} Hz, {}{secs:.2} s", match channels { 1 => "mono, ", 2 => "stereo, ", _ => "" });
     if file_rate != rate && !ir {
@@ -669,10 +728,9 @@ fn audio_import(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if let Some(d) = &held {
         what.push_str(&format!("; held in memory: {:.0} MB", d.megabytes()));
     }
-    let text = if existed { format!("Already in the project as '{name}' ({what})") } else { format!("Imported '{name}' ({what})") };
     Ok(Reply::new(
-        text,
-        json!({ "source": name, "frames": file_frames, "rate": file_rate, "channels": channels, "format": kind, "seconds": secs,
+        format!("Imported '{name}' ({what}), used where it is: {source}"),
+        json!({ "source": source, "name": name, "frames": file_frames, "rate": file_rate, "channels": channels, "format": kind, "seconds": secs,
                 "converted": file_rate != rate && !ir, "memory_mb": held.map(|d| d.megabytes()) }),
     ))
 }
@@ -684,11 +742,11 @@ fn clip_place(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         return Err(DawError::new(Code::ClipEditRefused, format!("'{}' is an instrument track; audio goes on audio tracks", track.name)));
     }
     let track = track.id;
-    let source = a.need_text("source")?.to_string();
-    if source.contains(['/', '\\']) || source.starts_with('.') {
-        return Err(DawError::new(Code::BadArgument, format!("'{source}' should be a file name in the audio folder, as audio.import reported it")));
+    let path = file_arg(e, a.need_text("source")?);
+    if !path.is_file() {
+        return Err(DawError::new(Code::AudioMissing, path.display().to_string()));
     }
-    let path = audio_dir(e)?.join(&source);
+    let source = path.to_string_lossy().into_owned();
     let rate = e.project.sample_rate;
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
     if ext == "wav" || ext == "wave" {
@@ -747,7 +805,7 @@ fn clip_place(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 
 fn audio_peaks(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let source = a.need_text("source")?.to_string();
-    let path = audio_dir(e)?.join(&source);
+    let path = file_arg(e, &source);
     let peaks = match e.peaks.get(&path) {
         Some(p) => p.clone(),
         None => {
@@ -767,15 +825,81 @@ fn audio_peaks(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     ))
 }
 
-/// Peaks for a file in the audio folder, from its cache file when that is current. The cache
-/// sits in the project's working folder, `peaks/<name>.peaks` (D-046; 02-architecture.md,
-/// "Project store"): the file's frame count (8 bytes, little-endian), then one byte per block.
-/// Delete it and it is rebuilt. With no working folder nothing is cached.
+/// A missing file has moved (D-049): use it from where it is now, and look beside it for the
+/// other files the project is missing, as files usually move together. One undo step.
+fn audio_locate(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let old = a.need_text("missing")?.to_string();
+    let new = file_arg(e, a.need_text("file")?);
+    if !crucible_project::audio_files(&e.project).contains(&old) {
+        return Err(DawError::new(Code::BadArgument, format!("no clip or effect uses {old}")));
+    }
+    if !new.is_file() {
+        return Err(DawError::new(Code::AudioMissing, new.display().to_string()));
+    }
+    same_recording(e, &old, &new)?;
+    let mut moved = std::collections::HashMap::from([(old.clone(), new.to_string_lossy().into_owned())]);
+    if let Some(dir) = new.parent() {
+        for f in missing(&e.project, &e.sources).into_iter().filter(|f| *f != old) {
+            let Some(there) = Path::new(&f).file_name().map(|n| dir.join(n)) else { continue };
+            if there.is_file() && same_recording(e, &f, &there).is_ok() {
+                moved.insert(f, there.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for to in moved.values() {
+        e.sources.mark_there(to);
+    }
+    crucible_project::rename_files(&mut e.project, |f| moved.get(f).cloned());
+    let still = missing(&e.project, &e.sources);
+    let mut text = format!("Using {} for {old}", new.display());
+    if moved.len() > 1 {
+        text.push_str(&format!("; {} more missing file{} found beside it", moved.len() - 1, if moved.len() == 2 { "" } else { "s" }));
+    }
+    if !still.is_empty() {
+        text.push_str(&format!("\nStill missing: {}", still.join(", ")));
+    }
+    Ok(Reply::new(text, json!({ "found": moved.len(), "missing": still })))
+}
+
+/// Whether `new` can stand in for the project's missing file `old`: for a clip, the same length
+/// and rate (E5027 names both if not); for an impulse response, one IR Reverb can use.
+fn same_recording(e: &Engine, old: &str, new: &Path) -> Result<(), DawError> {
+    let want = e.project.clips.iter().find_map(|c| match &c.content {
+        Content::Audio { source, frames, rate, .. } if source == old && *frames > 0 => Some((*frames, *rate)),
+        _ => None,
+    });
+    let Some((frames, rate)) = want else {
+        return super::fx::check_ir(new, e.project.sample_rate).map(|_| ());
+    };
+    let ext = new.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+    let (n, r) = if ext == "wav" || ext == "wave" {
+        let i = info(new)?;
+        (i.frames, i.rate)
+    } else {
+        let (ch, r) = decode_file(new)?;
+        (ch.first().map_or(0, |c| c.len() as u64), r)
+    };
+    if (n, r) != (frames, rate) {
+        let secs = |n: u64, r: u32| n as f64 / f64::from(r.max(1));
+        return Err(DawError::new(
+            Code::AudioNotTheSame,
+            format!("{} is {:.3} s at {r} Hz; the missing {old} was {:.3} s at {rate} Hz", new.display(), secs(n, r), secs(frames, rate)),
+        ));
+    }
+    Ok(())
+}
+
+/// Peaks for a WAV, from its cache file when that is current. The cache sits in the project's
+/// working folder, `peaks/<name>-<path key>.pk2` (D-046; 02-architecture.md, "Project store"):
+/// the file's frame count (8 bytes, little-endian), then one byte per block. The key tells apart
+/// two `take.wav` in different folders (D-049). Delete it and it is rebuilt. With no working
+/// folder nothing is cached.
 fn cached_peaks(path: &Path, side: Option<&Path>) -> Result<Vec<u8>, DawError> {
     let frames = u64::from(WavStream::open(path)?.r.duration());
     let Some(side) = side else { return peaks_of(path) };
     // `.pk2`: bytes in units of PEAK_FULL; the `.peaks` files before 2026-11-29 were full scale at 255.
-    let cache = side.join("peaks").join(format!("{}.pk2", path.file_name().and_then(|n| n.to_str()).unwrap_or("x")));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
+    let cache = side.join("peaks").join(format!("{name}-{:016x}.pk2", crucible_project::path_key(path)));
     if let Ok(bytes) = std::fs::read(&cache)
         && bytes.len() >= 8
         && bytes[..8] == frames.to_le_bytes()
@@ -963,19 +1087,19 @@ pub(crate) struct Mixer {
 /// `held` is for playback: the effects the running mixer holds, by id, with the settings and
 /// tempo they were built from. An effect found there unchanged is not built again; a stand-in
 /// takes its place until `Mixer::inherit` swaps the running one in, sound and all.
-pub(crate) fn mixer(p: &Project, folder: Option<&Path>, block: usize, held: Option<&Held>, sources: &Sources) -> Result<Mixer, DawError> {
-    mixer_for(p, folder, block, held, sources, Part::Tape, None)
+pub(crate) fn mixer(p: &Project, block: usize, held: Option<&Held>, sources: &Sources) -> Result<Mixer, DawError> {
+    mixer_for(p, block, held, sources, Part::Tape, None)
 }
 
 /// The mixer for one part of the project. Instruments come from `rack`.
 ///
 /// A live mixer holds a strip for every loaded instrument, also a muted one: the plugin must
 /// hear every note-off even while silenced, or it would resume with notes stuck on.
-pub(crate) fn mixer_for(p: &Project, folder: Option<&Path>, block: usize, held: Option<&Held>, sources: &Sources, part: Part, rack: Option<&crate::rack::Rack>) -> Result<Mixer, DawError> {
+pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources: &Sources, part: Part, rack: Option<&crate::rack::Rack>) -> Result<Mixer, DawError> {
     let any_solo = p.tracks.iter().any(|t| t.solo);
     let fpt = p.frames_per_tick();
     let rate = f64::from(p.sample_rate);
-    let mut checked = std::collections::HashMap::<PathBuf, (Src, u64)>::new();
+    let mut checked = std::collections::HashMap::<PathBuf, Option<(Src, u64)>>::new();
     let (mut voices, mut strips) = (Vec::new(), Vec::new());
     for t in p.tracks.iter() {
         let audible = !t.mute && (!any_solo || t.solo);
@@ -986,28 +1110,37 @@ pub(crate) fn mixer_for(p: &Project, folder: Option<&Path>, block: usize, held: 
         let first = voices.len();
         for c in p.clips.iter().filter(|c| part != Part::Live && c.track == t.id && c.has_audio_file()) {
             let Content::Audio { source, frames, .. } = &c.content else { continue };
-            let folder = folder.ok_or_else(|| DawError::new(Code::ProjectNotSaved, "the project has audio but no folder"))?;
-            let path = folder.join(AUDIO_DIR).join(source);
+            let path = PathBuf::from(source);
             // A WAV at the project's rate streams from disk; anything else plays from memory,
             // converted to the project's rate if it has another one (agreed to when it was placed).
-            let (src, file_frames) = match checked.get(&path) {
+            let got = match checked.get(&path) {
                 Some(x) => x.clone(),
                 None => {
-                    if !path.is_file() {
-                        return Err(DawError::new(Code::AudioMissing, path.display().to_string()));
-                    }
-                    let x = match plain_wav(&path, p.sample_rate) {
-                        Some(n) => (Src::File(path.clone()), n.min(*frames)),
-                        None => {
-                            let d = sources.get(&path, p.sample_rate)?;
-                            let n = d.frames();
-                            (Src::Memory(d), n)
+                    // Playback trusts what was found on opening, so a share that has gone away
+                    // does not stall every Play; an export looks again.
+                    let there = if held.is_some() { sources.there(source) } else { path.is_file() };
+                    let x = if !there {
+                        // Playback plays the rest, and the window shows the clip as missing
+                        // (D-049). An export never leaves a hole silently: it names the file.
+                        if held.is_none() {
+                            return Err(DawError::new(Code::AudioMissing, path.display().to_string()));
                         }
+                        None
+                    } else {
+                        Some(match plain_wav(&path, p.sample_rate) {
+                            Some(n) => (Src::File(path.clone()), n.min(*frames)),
+                            None => {
+                                let d = sources.get(&path, p.sample_rate)?;
+                                let n = d.frames();
+                                (Src::Memory(d), n)
+                            }
+                        })
                     };
                     checked.insert(path.clone(), x.clone());
                     x
                 }
             };
+            let Some((src, file_frames)) = got else { continue };
             let from = (c.offset as f64 * fpt).round() as u64;
             let len = ((c.length as f64 * fpt).round() as u64).min(file_frames.saturating_sub(from));
             let frames_of = |t: i64| ((t as f64 * fpt).round() as u64).min(len);
@@ -1019,10 +1152,10 @@ pub(crate) fn mixer_for(p: &Project, folder: Option<&Path>, block: usize, held: 
         let (mut effects, mut ids) = (Vec::new(), Vec::new());
         for f in t.effects.iter().filter(|f| !f.bypass) {
             let same = held.and_then(|h| h.get(&f.id)).is_some_and(|(old, tempo)| old == f && *tempo == p.tempo_bpm.to_bits());
-            // Playback only: an IR Reverb that has no file yet passes sound through, instead of
+            // Playback only: an IR Reverb with no file yet, or a missing one, passes sound through, instead of
             // stopping the music the moment it is added. An export still refuses it.
-            let no_file_yet = held.is_some() && f.file.is_none() && crucible_dsp::kind(&f.kind).is_some_and(|k| k.needs_file);
-            effects.push(if same || no_file_yet { Box::new(crucible_dsp::Hole) } else { super::fx::build(f, p, folder, rate)? });
+            let no_file_yet = held.is_some() && f.file.as_deref().is_none_or(|x| !sources.there(x)) && crucible_dsp::kind(&f.kind).is_some_and(|k| k.needs_file);
+            effects.push(if same || no_file_yet { Box::new(crucible_dsp::Hole) } else { super::fx::build(f, p, rate)? });
             ids.push((f.id, same));
         }
         let tail = effects.iter().map(|e| e.tail()).sum();
@@ -1376,7 +1509,7 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         None => p.sample_rate,
     };
     let fpt = p.frames_per_tick();
-    let mut m = mixer_for(p, e.work(), BLOCK, None, &e.sources, Part::All, Some(&e.rack))?;
+    let mut m = mixer_for(p, BLOCK, None, &e.sources, Part::All, Some(&e.rack))?;
     let start = (super::clips::ticks(a.number("start").unwrap_or(0.0))?.max(0) as f64 * fpt).round() as u64;
     let mut end = match a.number("end") {
         Some(b) => (super::clips::ticks(b)? as f64 * fpt).round() as u64,
@@ -1611,8 +1744,8 @@ mod tests {
             } else {
                 assert_eq!(ints(&src), ints(&out), "{bits}");
             }
-            // The copy in the project's audio folder is the original, byte for byte.
-            assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(dir.join("audio").join("take.wav")).unwrap());
+            // Used where it is (D-049): nothing is copied into the project's folder.
+            assert!(!dir.join("audio").exists() && !dir.join("take.wav").exists());
         }
     }
 
@@ -1715,38 +1848,72 @@ mod tests {
         assert_eq!(&after[2 * 48_000..], &before[2 * 24_000..], "same samples, starting one second in");
     }
 
-    /// D-042: a project never saved takes files at once; saving takes its audio along, and Save as
-    /// to another folder does too (before 2026-11-26 it wrote only project.json).
+    /// D-049: audio is used where it is, saved or not, and nothing is copied; Save as with
+    /// --copy-audio copies it into the project's folder and uses the copies, so the project
+    /// travels whole. A missing file is silent in playback, named by an export and on open, and
+    /// audio.locate finds it, and the others missing beside it, where they went.
     #[test]
-    fn an_unsaved_project_takes_its_audio_along() {
-        let root = temp("unsaved");
-        let ok = root.join("ok.wav");
+    fn audio_is_linked_where_it_is_and_save_as_can_copy_it() {
+        let root = temp("linked");
+        let (ok, other) = (root.join("in").join("ok.wav"), root.join("in").join("other.wav"));
+        std::fs::create_dir_all(root.join("in")).unwrap();
         wav(&ok, 48_000, 1, "16", &noise(4_800));
+        wav(&other, 48_000, 1, "16", &noise(2_400));
         let mut e = Engine::new();
-        run(&mut e, "track.add Gtr").unwrap();
+        run(&mut e, "track.add Gtr; track.add Bass").unwrap();
         let source = import_place(&mut e, &ok, "Gtr", 0.0);
-        let scratch = e.work().unwrap().to_path_buf();
-        assert!(scratch.join("audio").join(&source).is_file(), "imported into the unsaved project's own folder");
-        assert!(e.folder().is_none() && e.is_dirty());
+        import_place(&mut e, &other, "Bass", 0.0);
+        assert_eq!(Path::new(&source), ok);
+        assert!(e.work().is_none(), "an unsaved project needs no folder of its own for imports");
         let before = root.join("before.wav");
         run(&mut e, &format!("project.export \"{}\"", before.display())).unwrap();
 
         let song = root.join("My Song");
         let r = run(&mut e, &format!("project.save \"{}\"", song.display())).unwrap();
-        assert!(r.text.contains("1 audio file copied"), "{}", r.text);
-        assert!(song.join("audio").join(&source).is_file(), "the audio went along");
-        assert!(!scratch.exists(), "the unsaved project's folder is gone");
-        let after = root.join("after.wav");
-        run(&mut e, &format!("project.export \"{}\"", after.display())).unwrap();
-        assert_eq!(ints(&before), ints(&after), "the saved project plays the same");
+        assert!(!r.text.contains("copied"), "{}", r.text);
+        assert_eq!(std::fs::read_dir(&song).unwrap().count(), 1, "the project's folder holds its one file");
 
+        // Save as, copying the audio in: the copy opens whole with the originals gone.
         let copy = root.join("Copy");
-        run(&mut e, &format!("project.save \"{}\"", copy.display())).unwrap();
+        let r = run(&mut e, &format!("project.save \"{}\" --copy-audio", copy.display())).unwrap();
+        assert!(r.text.contains("2 audio files copied"), "{}", r.text);
+        assert!(copy.join("ok.wav").is_file() && copy.join("other.wav").is_file());
+        let text = std::fs::read_to_string(copy.join("My Song.crucible")).unwrap();
+        assert!(text.contains("\"source\": \"ok.wav\""), "inside its folder: stored relative\n{text}");
+        std::fs::rename(root.join("in"), root.join("moved")).unwrap();
         let mut reopened = Engine::new();
-        run(&mut reopened, &format!("project.open \"{}\"", copy.display())).unwrap();
+        let r = run(&mut reopened, &format!("project.open \"{}\"", copy.display())).unwrap();
+        assert_eq!(r.data["missing"].as_array().unwrap().len(), 0, "{}", r.text);
         let again = root.join("again.wav");
         run(&mut reopened, &format!("project.export \"{}\"", again.display())).unwrap();
-        assert_eq!(ints(&before), ints(&again), "Save as made a copy that opens whole");
+        assert_eq!(ints(&before), ints(&again), "the copy plays the same");
+
+        // The first save still names the originals, which have moved: open says so, an export
+        // refuses, playback plays the rest.
+        let mut lost = Engine::new();
+        let r = run(&mut lost, &format!("project.open \"{}\"", song.display())).unwrap();
+        assert!(r.text.contains("E5018: 2 audio files are missing"), "{}", r.text);
+        assert_eq!(lost.sync(None)["missing"].as_array().unwrap().len(), 2);
+        assert_eq!(run(&mut lost, &format!("project.export \"{}\"", again.display())).unwrap_err().code, Code::AudioMissing);
+        assert!(mixer(lost.project(), 512, Some(&Held::new()), &lost.sources).unwrap().voices.is_empty(), "playback skips them");
+        // Looked for once per opening, so a share that has gone away stalls once, not every
+        // Play: a file put back is not looked for again by playback.
+        std::fs::create_dir_all(root.join("in")).unwrap();
+        std::fs::copy(root.join("moved").join("ok.wav"), root.join("in").join("ok.wav")).unwrap();
+        assert!(mixer(lost.project(), 512, Some(&Held::new()), &lost.sources).unwrap().voices.is_empty(), "playback does not look again");
+        std::fs::remove_dir_all(root.join("in")).unwrap();
+
+        // A different recording is refused; the right one is used, and its neighbour found too.
+        let moved_ok = root.join("moved").join("ok.wav");
+        let q = |p: &Path| format!("\"{}\"", p.display());
+        let wrong = run(&mut lost, &format!("audio.locate \"{source}\" {}", q(&root.join("moved").join("other.wav")))).unwrap_err();
+        assert_eq!(wrong.code, Code::AudioNotTheSame, "{}", wrong.message);
+        let r = run(&mut lost, &format!("audio.locate \"{source}\" {}", q(&moved_ok))).unwrap();
+        assert_eq!((r.data["found"].as_u64(), r.data["missing"].as_array().unwrap().len()), (Some(2), 0), "{}", r.text);
+        run(&mut lost, &format!("project.export \"{}\"", again.display())).unwrap();
+        assert_eq!(ints(&before), ints(&again), "found: plays the same");
+        run(&mut lost, "undo").unwrap();
+        assert_eq!(lost.sync(None)["missing"].as_array().unwrap().len(), 2, "one undo step puts it back");
 
         // D-043: the end moved out past the last sound makes a whole-song export that long;
         // nearer than the last clip means "at the last sound" again.
@@ -1754,14 +1921,6 @@ mod tests {
         run(&mut reopened, &format!("project.export \"{}\"", again.display())).unwrap();
         assert_eq!(ints(&again).len(), 2 * 192_000);
         assert_eq!(run(&mut reopened, "project.end 0.01").unwrap().data["end"], 0.0);
-
-        // Discarding an unsaved project removes its folder.
-        let mut d = Engine::new();
-        run(&mut d, "track.add Gtr").unwrap();
-        import_place(&mut d, &ok, "Gtr", 0.0);
-        let gone = d.work().unwrap().to_path_buf();
-        run(&mut d, "project.new --discard").unwrap();
-        assert!(!gone.exists());
     }
 
     /// Removing the last clip that uses a file lets its sound out of memory (2026-11-26); an
@@ -1798,14 +1957,13 @@ mod tests {
         run(&mut e, "track.add Synth --kind instrument").unwrap();
         assert_eq!(run(&mut e, &format!("clip.place Synth 0 \"{source}\"")).unwrap_err().code, Code::ClipEditRefused);
         assert_eq!(run(&mut e, "project.rate 44100").unwrap_err().code, Code::SampleRateMismatch);
-        assert_eq!(run(&mut e, "clip.place Gtr 0 ../ok.wav").unwrap_err().code, Code::BadArgument);
-        // The same file again reuses the copy; a different file with the same name gets a new name.
+        assert_eq!(run(&mut e, "clip.place Gtr 0 nothing-here.wav").unwrap_err().code, Code::AudioMissing);
+        // The same file again is the same file: its own path.
         let again = run(&mut e, &format!("audio.import \"{}\"", ok.display())).unwrap();
-        assert_eq!(again.data["source"], "ok.wav");
-        wav(&ok, 48_000, 1, "16", &[0.2; 200]);
-        assert_eq!(run(&mut e, &format!("audio.import \"{}\"", ok.display())).unwrap().data["source"], "ok 2.wav");
+        assert_eq!(again.data["source"], source.as_str());
+        assert_eq!(Path::new(&source), ok, "a clip names its file by full path (D-049)");
         // A missing file is named when exporting.
-        std::fs::remove_file(dir.join("audio").join("ok.wav")).unwrap();
+        std::fs::remove_file(&ok).unwrap();
         let err = run(&mut e, &format!("project.export \"{}\"", dir.join("m.wav").display())).unwrap_err();
         assert_eq!(err.code, Code::AudioMissing);
         assert!(err.message.contains("ok.wav"));
@@ -1813,14 +1971,14 @@ mod tests {
 
     #[test]
     fn render_allocates_nothing() {
-        let (mut e, dir, inp) = project("noalloc");
+        let (mut e, _dir, inp) = project("noalloc");
         let (a, b) = (inp.join("a.wav"), inp.join("b.wav"));
         wav(&a, 48_000, 2, "24", &noise(2 * 10_000));
         wav(&b, 48_000, 1, "16", &noise(10_000));
         run(&mut e, "track.add Keys; track.pan Keys 30; track.gain Gtr -4; fx.add Gtr reverb; fx.add Keys echo").unwrap();
         import_place(&mut e, &a, "Gtr", 0.0);
         import_place(&mut e, &b, "Keys", 0.25);
-        let mut m = mixer(e.project(), Some(&dir), 512, None, &e.sources).unwrap();
+        let mut m = mixer(e.project(), 512, None, &e.sources).unwrap();
         // The callback hands out preloaded samples, as a disk thread's buffers will.
         let data: Vec<Vec<f32>> = m.voices.iter().map(|_| noise(20_000)).collect();
         let (mut l, mut r, mut sl, mut sr) = (vec![0.0f32; 512], vec![0.0f32; 512], vec![0.0f32; 512], vec![0.0f32; 512]);
@@ -1885,8 +2043,8 @@ mod tests {
         let mut h = vec![0.0f32; 4 * 1000];
         h[4 * 100] = 1.0; // 4 channels, left-to-left path, 100 samples in
         wav(&ir, 48_000, 4, "32f", &h);
-        run(&mut e, &format!("audio.import \"{}\"; fx.file Gtr 1 ir.wav", ir.display())).unwrap();
-        assert_eq!(run(&mut e, "clip.place Gtr 1 ir.wav").unwrap_err().code, Code::ClipEditRefused, "a 4-channel IR is not a clip");
+        run(&mut e, &format!("audio.import \"{0}\"; fx.file Gtr 1 \"{0}\"", ir.display())).unwrap();
+        assert_eq!(run(&mut e, &format!("clip.place Gtr 1 \"{}\"", ir.display())).unwrap_err().code, Code::ClipEditRefused, "a 4-channel IR is not a clip");
         let (conv, _) = export(&mut e);
         assert!((conv[2 * 100] - 0.5).abs() < 1e-6 && conv[2 * 100 + 1] == 0.0, "left to left only, 100 samples late");
 
@@ -1924,7 +2082,7 @@ mod tests {
         wav(&f, 48_000, 2, "32f", &x);
         assert_eq!(peaks_of(&f).unwrap(), vec![128, 64], "full scale is 127.5, half of it 63.75");
         // The cache file is written once and then used; a changed file invalidates it.
-        let cache = dir.join("side").join("peaks").join("p.wav.pk2");
+        let cache = dir.join("side").join("peaks").join(format!("p.wav-{:016x}.pk2", crucible_project::path_key(&f)));
         assert_eq!(cached_peaks(&f, Some(&dir.join("side"))).unwrap(), vec![128, 64]);
         assert_eq!(std::fs::read(&cache).unwrap().len(), 8 + 2);
         wav(&f, 48_000, 2, "32f", &[0.0; 2 * 100]);
@@ -1966,9 +2124,9 @@ mod tests {
         let r = run(&mut e, &format!("audio.import \"{}\" --convert", cd.display())).unwrap();
         assert_eq!(r.data["converted"], true);
         assert!(r.text.contains("converted to 48000 Hz"), "{}", r.text);
-        assert_eq!(std::fs::read(dir.join("audio").join("cd.wav")).unwrap(), std::fs::read(&cd).unwrap(), "the file is kept byte for byte");
-        assert_eq!(run(&mut e, "clip.place Gtr 0 cd.wav").unwrap_err().code, Code::SampleRateMismatch, "placing asks again");
-        let placed = run(&mut e, "clip.place Gtr 0 cd.wav --convert").unwrap();
+        let cdq = format!("\"{}\"", cd.display());
+        assert_eq!(run(&mut e, &format!("clip.place Gtr 0 {cdq}")).unwrap_err().code, Code::SampleRateMismatch, "placing asks again");
+        let placed = run(&mut e, &format!("clip.place Gtr 0 {cdq} --convert")).unwrap();
         assert!(placed.text.contains("converted from 44100 Hz"), "{}", placed.text);
         let out = dir.join("c.wav");
         run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();

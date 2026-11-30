@@ -381,6 +381,8 @@ setting, never a hidden default.
 
 ## D-031. Audio clips keep real time; files are copied in; other rates are refused. *Proposed by Claude 2026-11-22.*
 
+**Superseded in part by D-049 (2026-11-29, Dzyan's yes):** files are no longer copied in (D-039 had already stopped converting them); they are used where they are.
+
 Built overnight because Dzyan asked to test making WAV and MP3 files, mixing and exporting, and
 because the roadmap's unattended list allows the offline render path and peak generation.
 - An audio clip records its file's length in frames and its rate (project format 3). Its start,
@@ -728,6 +730,8 @@ on this laptop during the tests); anything on the PC where the faults were seen.
 
 ## D-039. Imported files stay as they are; other formats and rates play from memory, converted only when agreed. *Asked for by Dzyan 2026-11-25.*
 
+**Superseded in part by D-049 (2026-11-29, Dzyan's yes):** files are no longer copied into the project at all; they are used where they are. Everything else here stands.
+
 His first session at home with a Behringer UMC202HD: importing a 4-minute song took 7 to 8 seconds,
 the project's audio folder filled with 80 to 200 MB WAV files ("a big no-no, shouldn't they be kept
 in Memory? Need to keep them highest quality"), files at another rate were refused, and he wants
@@ -812,6 +816,8 @@ Not verified by machine: an in-place upgrade from one installed version to the n
 not install on the build laptop). It is the installer's standard upgrade path, configured as above.
 
 ## D-042. Work first, save later; folders and files are chosen in Explorer. *Asked for by Dzyan 2026-11-26; the design is Claude's, Proposed.*
+
+**Superseded in part by D-049 (2026-11-29, Dzyan's yes):** imports no longer need the unsaved project's own folder, as nothing is copied; that folder stays for files the project makes itself (recorded takes).
 
 He dragged a song into a new project and was told to save first: "most programs let you play
 around, and only prompt for saving when you try to close or exit". And: saving "should be option
@@ -1036,6 +1042,8 @@ the people he sends files to; V0 is smaller and could be a choice later).
 
 ## D-046. A project is one `.crucible` file with its audio beside it. *Decided by Dzyan 2026-11-28 ("project as one crucible file"); the details are Claude's recommendation from Q18.*
 
+**Superseded in part by D-049 (2026-11-29, Dzyan's yes):** audio is no longer kept in `audio/` beside the file; imports are used where they are, and the project file names them (relative inside its folder, in full outside).
+
 He saw a folder of loose files (`project.json`, a journal, caches) with a blank icon and asked
 for one project file, as Reaper has its `.rpp`.
 
@@ -1127,6 +1135,41 @@ logo-options page (Python, HTML).
 - CLAUDE.md rule 12 keeps it so.
 
 What GitHub will show after this: Rust, TypeScript, CSS and a sliver of HTML.
+
+---
+
+## D-049. Audio files are used where they are, never copied in. *Decided by Dzyan 2026-11-29 ("Yes", answering Q25); the details are Claude's.*
+
+He asked why projects have `audio` folders: "I don't think reaper or others do that. When you load
+a file, I believe those programs just reference the file that is in that folder path, they don't
+copy it again to an internal folder." Every import was copied into the project's `audio` folder
+(D-039), so a project folder was self-contained but doubled every file on disk.
+
+- **Import links the file where it is.** Nothing is copied or written. A clip, and an IR Reverb,
+  name the file by its full path. Format 9.
+- **In the project file,** a file inside the project's folder is written relative to it, with
+  `/` (`takes/take 1.wav`), so a folder copied whole to another PC opens whole; any other file is
+  written in full (`D:\Samples\kick.wav`). In memory and in commands a file is always its full
+  path. Format 8 files (names in `audio/`) open as before.
+- **A missing file does not stop anything.** Opening says which files are missing (E5018); their
+  clips are red with "File missing: name. Double-click to find it."; playback plays the rest;
+  an export refuses and names the file. Each file is looked for once per opening, so a network
+  share that is down stalls the engine once, not on every redraw.
+- **Finding it:** a double-click on the red clip (or its right-click menu) opens the picker;
+  `audio.locate` points the project at the new place, as one undo step. It must be the same
+  recording, same length and rate (E5027 otherwise). The other missing files are then looked for
+  in that same folder, as files usually move together.
+- **Taking a project to another PC:** Save as has "Copy its audio files into the project's
+  folder" (`project.save <folder> --copy-audio`). The copies go beside the `.crucible` file; a
+  name already taken by another file gets " 2"; the project then uses the copies.
+- **Recordings** (the next step of D-047) will be written into the project's folder; a project
+  never saved keeps them in its own folder until the first save, which copies them along.
+- **The cost, accepted with the yes:** a project made from files in one PC's Downloads opens on
+  another PC with those clips missing until found or copied in; a different drive letter for the
+  same share does the same. Moving or deleting a file outside Crucible breaks the projects that
+  use it, as in Reaper.
+- Peak caches are now named by the file and a key of its full path, so two `take.wav` in
+  different folders never share one.
 
 ---
 

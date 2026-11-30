@@ -100,7 +100,8 @@ pub struct Engine {
     file: Option<PathBuf>,
     /// Opened from the layout before format 8: the next save tidies the folder.
     old_layout: bool,
-    /// Until then, the folder its imported audio goes to (D-042). Made on the first import.
+    /// Until then, the folder for files the project makes itself (D-042): recorded takes, the
+    /// next step of D-047. Made when first needed.
     scratch: Option<scratch::Scratch>,
     /// The project as last saved or opened, to tell whether there are unsaved changes.
     saved: Project,
@@ -111,8 +112,7 @@ pub struct Engine {
     history: Vec<String>,
     /// Clips copied with edit.copy or edit.cut. Shared by every front end.
     clipboard: clips::Clipboard,
-    /// Waveform outlines of imported files, by path. Small, and files in the audio folder never
-    /// change under the same name, so they are kept for the session.
+    /// Waveform outlines of imported files, by path. Small, so they are kept for the session.
     peaks: HashMap<PathBuf, Arc<Vec<u8>>>,
     /// The last state sent by `sync`: its revision number and the project as it was then.
     seen: Option<(u64, Project)>,
@@ -138,10 +138,6 @@ pub struct Engine {
     rack: rack::Rack,
 }
 
-/// [`Engine::work`] from the two fields, for code that holds another part of the engine mutably.
-pub(crate) fn work_dir<'a>(folder: &'a Option<PathBuf>, scratch: &'a Option<scratch::Scratch>) -> Option<&'a Path> {
-    folder.as_deref().or(scratch.as_ref().map(|s| s.dir.as_path()))
-}
 
 /// Microseconds since 1970: unique per engine, and below 2^53, so JavaScript reads it exactly.
 fn first_revision() -> u64 {
@@ -230,7 +226,7 @@ impl Engine {
     /// The folder the project's audio is in: where it was saved, or, before the first save, the
     /// unsaved project's own folder (D-042), if it has needed one yet.
     pub(crate) fn work(&self) -> Option<&Path> {
-        work_dir(&self.folder, &self.scratch)
+        self.folder.as_deref().or(self.scratch.as_ref().map(|s| s.dir.as_path()))
     }
 
     /// The project's file, once it has one.
@@ -248,7 +244,9 @@ impl Engine {
         }
     }
 
-    /// Like [`Engine::work`], making the unsaved project's folder if there is none yet.
+    /// Like [`Engine::work`], making the unsaved project's folder if there is none yet. Unused
+    /// since imports stopped being copied (D-049) until recording sound writes takes (D-047).
+    #[allow(dead_code)]
     pub(crate) fn work_folder(&mut self) -> Result<PathBuf, DawError> {
         if self.work().is_none() {
             self.scratch = Some(scratch::Scratch::new()?);
@@ -300,6 +298,7 @@ impl Engine {
             "undo": self.undo.last().map(|s| &s.command),
             "redo": self.redo.last().map(|s| &s.command),
             "journal": self.journal.is_some(),
+            "missing": audio::missing(&self.project, &self.sources),
         });
         self.seen = Some((self.revision, self.project.clone()));
         state
@@ -444,6 +443,7 @@ impl Engine {
         self.folder = file.as_deref().map(store::project_folder);
         self.file = file;
         self.old_layout = false;
+        self.sources.forget_found();
         self.scratch = None;
         self.undo.clear();
         self.redo.clear();
@@ -521,8 +521,11 @@ static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "project.save",
-        args: &[opt("folder", Kind::Text, "the folder to save in (or a .crucible file there); needed the first time, or to save a copy elsewhere")],
-        help: "Save the project as <name>.crucible, with its audio in an audio folder beside it. Atomic: a crash mid-save keeps the previous save.",
+        args: &[
+            opt("folder", Kind::Text, "the folder to save in (or a .crucible file there); needed the first time, or to save a copy elsewhere"),
+            opt("copy-audio", Kind::Bool, "copy the audio files from other folders into the project's folder, and use the copies (for taking it to another machine)"),
+        ],
+        help: "Save the project as <name>.crucible. Its audio files are used where they are unless --copy-audio. Atomic: a crash mid-save keeps the previous save.",
         effect: Effect::File,
         run: project_save,
     },
@@ -738,7 +741,19 @@ fn project_open(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             }
         }
     }
-    Ok(Reply::new(text, json!({ "name": name, "folder": folder, "file": file, "recovered": recovered, "pending": pending.len() })))
+    // Audio is used where it is (D-049): say what is not there, so it can be found.
+    let missing = audio::missing(&e.project, &e.sources);
+    if !missing.is_empty() {
+        diag::warn(Code::AudioMissing, format!("{} audio file(s) missing: {}", missing.len(), missing.join(", ")));
+        text.push_str(&format!(
+            "\nE5018: {} audio file{} missing, so {} clips play as silence: {}",
+            missing.len(),
+            if missing.len() == 1 { " is" } else { "s are" },
+            if missing.len() == 1 { "its" } else { "their" },
+            missing.join(", ")
+        ));
+    }
+    Ok(Reply::new(text, json!({ "name": name, "folder": folder, "file": file, "recovered": recovered, "pending": pending.len(), "missing": missing })))
 }
 
 fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -757,22 +772,16 @@ fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         })?,
     };
     store::check_target(&target)?;
-    // Saving somewhere new (the first save, or Save as) takes the audio along. Before 2026-11-26
-    // Save as wrote only project.json, and the copy opened with every clip missing.
-    let mut copied = String::new();
-    if let Some(from) = e.work().map(Path::to_path_buf).filter(|f| !same_folder(f, &target)) {
-        let (files, bytes) = audio::copy_audio(&from, &target)?;
-        e.sources.moved(&from, &target);
-        let old: Vec<PathBuf> = e.peaks.keys().filter(|p| p.starts_with(&from)).cloned().collect();
-        for p in old {
-            if let (Some(v), Ok(rel)) = (e.peaks.remove(&p), p.strip_prefix(&from)) {
-                e.peaks.insert(target.join(rel), v);
-            }
-        }
-        if files > 0 {
-            copied = format!(" ({files} audio file{} copied, {:.1} MB)", if files == 1 { "" } else { "s" }, bytes as f64 / 1_048_576.0);
-        }
-    }
+    // Audio is used where it is (D-049). --copy-audio brings it into the project's folder, for
+    // taking the project to another machine. A file in the unsaved project's own folder always
+    // comes along, as that folder goes once the project is saved.
+    let all = a.flag("copy-audio") == Some(true);
+    let scratch = e.scratch.as_ref().map(|s| s.dir.clone());
+    let (files, bytes) = audio::gather(e, &target, |f| all || scratch.as_deref().is_some_and(|s| f.starts_with(s)))?;
+    let copied = match files {
+        0 => String::new(),
+        n => format!(" ({n} audio file{} copied into its folder, {:.1} MB)", if n == 1 { "" } else { "s" }, bytes as f64 / 1_048_576.0),
+    };
     // A new project takes the folder's name, so files and titles agree.
     if e.project.name == "Untitled"
         && let Some(n) = target.file_name()

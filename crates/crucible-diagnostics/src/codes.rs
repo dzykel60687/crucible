@@ -166,13 +166,13 @@ codes! {
     NoteNotFound = "E5014", "No note matches",
         "Notes are found by pitch and start, in beats from the clip's start. `clip.notes <clip>` lists them.";
     ProjectNotSaved = "E5015", "The project needs a folder first",
-        "Imported audio is copied into the project's folder, so save the project once (`project.save <folder>`), then import.";
+        "Save the project once (`project.save <folder>`), then try again. Not raised for audio since D-049: imported files are used where they are, saved or not.";
     AudioFileUnreadable = "E5016", "The audio file could not be read",
         "Crucible reads WAV (16, 24 or 32-bit integer, or 32-bit float), MP3 and FLAC, mono or stereo. The message gives the file and the reason.";
     SampleRateMismatch = "E5017", "The audio is at another sample rate than the project",
         "The message names both rates. Convert it (the window asks; with commands, add --convert): the file is kept as it is and converted while it plays. Or set the project to the file's rate with project.rate.";
     AudioMissing = "E5018", "An audio file the project uses is missing",
-        "The file should be in the project's `audio` folder. Copy it back there; the message names it.";
+        "Crucible uses audio files where they are, so a file moved, renamed or deleted, or on a drive or network share that is not there, goes missing; the message names it. Its clips are red and play as silence. Double-click one and show Crucible where the file is now: other missing files in that folder are found with it (`audio.locate`). To take a project to another machine, Save as with \"Copy audio into the project's folder\".";
     ExportFailed = "E5019", "The export could not be written",
         "Check the folder exists and is writable, and that the file is not open in another program.";
     ExportClipped = "W5020", "The export has samples above full scale",
@@ -187,6 +187,8 @@ codes! {
         "The project itself is saved. Its crash journal (journal.log beside it) could not be written, so changes made from here are lost if Crucible crashes before you save again. The message gives the reason: usually the folder is read-only, or another program holds the file.";
     NothingToRecord = "E5026", "There is nothing to record into",
         "Record takes what the MIDI keyboards play on an instrument track. Add an instrument track, choose its instrument (the track's instrument button), make sure the keyboard button on that track is lit, then press Record. Recording sound from an input is not built yet.";
+    AudioNotTheSame = "E5027", "That file is not the recording the project is missing",
+        "A file chosen for a missing one must be the same recording: same length and sample rate. The message gives both. Choose the original file, or import the new one and place it yourself.";
     ExportRingCut = "W5025", "The export stopped while an instrument was still sounding",
         "A whole-song export lets an instrument ring out until it is silent, for 60 seconds at most. This one was still sounding then (an endless pad, a noisy patch), so the file stops there. To choose where it ends, drag the song's end tab on the ruler, or mark the part to export.";
 

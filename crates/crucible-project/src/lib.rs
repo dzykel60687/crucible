@@ -1,14 +1,17 @@
 //! Project store: the project model as plain data, and its files.
 //!
-//! A project is one file with its audio beside it (D-046; docs/02-architecture.md, "Project
-//! store"):
+//! A project is one file (D-046; docs/02-architecture.md, "Project store"):
 //!
 //! ```text
 //! MySong/
 //!   MySong.crucible   the model, human-readable JSON with a format number, and the plugins'
 //!                     settings inside it (base64). The file's name is the project's name.
-//!   audio/            the audio files its clips play
 //! ```
+//!
+//! Audio files are used where they are, never copied in (D-049, as Reaper does). In memory a
+//! file is its full path. In the project's file, one inside the project's folder is written
+//! relative to it with `/` between names ([`stored_path`]), so the folder can be moved or copied
+//! to another machine whole; any other is written in full. Save as can copy them in.
 //!
 //! Working files are kept out of sight in the per-user folder, `projects/<key>/` ([`side_dir`]):
 //! `journal.log` (commands since the last save, one per line, for crash recovery), the waveform
@@ -24,7 +27,8 @@
 //! - **Atomic save.** Write a temporary file, flush it to disk, rename it over the old one. A
 //!   crash mid-save leaves the previous save intact.
 //! - **Validate on load.** A hand-edited or damaged file is refused with a reason, never half-used.
-//! - **Nothing machine-specific.** No device names, buffer sizes or plugin paths.
+//! - **Nothing machine-specific.** No device names, buffer sizes or plugin paths. The exception,
+//!   accepted with D-049: an audio file outside the project's folder is named by its full path.
 //! - **Cheap copies.** Each clip sits behind an `Arc`, so copying the project (every undo step
 //!   does) copies pointers, not notes. Editing a clip goes through `clip_mut`, which copies that
 //!   one clip if anything else still shares it (copy-on-write). A changed clip therefore always
@@ -47,7 +51,8 @@ use std::sync::Arc;
 /// carry their plugin and which keyboards play them (`instrument`, `input`, `input_channel`).
 /// 7: audio clips carry fades (`fade_in`, `fade_out`); an older build would play them without.
 /// 8: the project is one `<name>.crucible` file with the plugins' settings inside (D-046).
-pub const FORMAT: u32 = 8;
+/// 9: audio files are paths, used where they are (D-049); before, names in an `audio` folder.
+pub const FORMAT: u32 = 9;
 /// A project file's extension.
 pub const EXTENSION: &str = "crucible";
 /// Folder for plugin settings as loose files, one per instrument: in the working folder
@@ -137,7 +142,8 @@ impl Clip {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Content {
-    /// `source` is a file name in the project's `audio` folder. `frames` is that file's length in
+    /// `source` is the audio file's full path (D-049; relative to the project's folder only in the
+    /// project's file, see [`stored_path`]). `frames` is that file's length in
     /// sample frames and `rate` its sample rate; both are 0 for a placeholder with no file (demo
     /// clips, an empty audio clip). `source_length` is the file's length in ticks at the current
     /// tempo, so a clip's window is checked in one unit; `project.tempo` recomputes it and the
@@ -231,7 +237,7 @@ pub struct Effect {
     pub bypass: bool,
     #[serde(default)]
     pub params: std::collections::BTreeMap<String, f64>,
-    /// IR Reverb: the impulse-response file, a name in the project's `audio` folder.
+    /// IR Reverb: the impulse-response file's full path, as for an audio clip's `source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
@@ -460,18 +466,79 @@ pub fn file_in(folder: &Path, name: &str) -> PathBuf {
     folder.join(format!("{name}.{EXTENSION}"))
 }
 
+/// A number naming a path, the same for `C:\A` and `c:/a`: FNV-1a, written out, so it never
+/// changes between versions of Rust or of Crucible. Names working folders and cache files.
+pub fn path_key(path: &Path) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in path.to_string_lossy().to_lowercase().replace('\\', "/").bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// How an audio file's full path is written into a project's file in `folder` (D-049): relative,
+/// with `/` between names, if the file is inside that folder; in full otherwise.
+pub fn stored_path(folder: &Path, file: &str) -> String {
+    match Path::new(file).strip_prefix(folder) {
+        Ok(rel) if Path::new(file).is_absolute() && !rel.as_os_str().is_empty() => {
+            rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+        }
+        _ => file.to_string(),
+    }
+}
+
+/// The full path of an audio file as written in a project's file in `folder`: the other way
+/// from [`stored_path`]. Either separator is read, so a project from another system opens.
+pub fn full_path(folder: &Path, stored: &str) -> String {
+    let p = Path::new(stored);
+    if p.is_absolute() || p.has_root() {
+        return stored.to_string();
+    }
+    let mut full = folder.to_path_buf();
+    full.extend(stored.split(['/', '\\']).filter(|s| !s.is_empty()));
+    full.to_string_lossy().into_owned()
+}
+
+/// Every audio file the project uses, once each: its audio clips' files, then its impulse
+/// responses. Placeholder clips (no file behind them) are not files.
+pub fn audio_files(p: &Project) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let clips = p.clips.iter().filter_map(|c| match &c.content {
+        Content::Audio { source, frames, .. } if *frames > 0 => Some(source),
+        _ => None,
+    });
+    let irs = p.tracks.iter().flat_map(|t| t.effects.iter().filter_map(|f| f.file.as_ref()));
+    clips.chain(irs).filter(|f| seen.insert(f.as_str())).cloned().collect()
+}
+
+/// Give every audio file the project uses (as [`audio_files`]) the name `to` returns for it,
+/// where that is `Some`. Only the clips that change are copied (see "Cheap copies").
+pub fn rename_files(p: &mut Project, to: impl Fn(&str) -> Option<String>) {
+    for i in 0..p.clips.len() {
+        let new = match &p.clips[i].content {
+            Content::Audio { source, frames, .. } if *frames > 0 => to(source).filter(|n| n != source),
+            _ => None,
+        };
+        if let Some(n) = new
+            && let Content::Audio { source, .. } = &mut p.clip_mut(i).content
+        {
+            *source = n;
+        }
+    }
+    for f in p.tracks.iter_mut().flat_map(|t| t.effects.iter_mut()) {
+        if let Some(n) = f.file.as_deref().and_then(&to) {
+            f.file = Some(n);
+        }
+    }
+}
+
 /// The out-of-sight folder for a saved project's working files (D-046): its crash journal, its
 /// waveform cache and its plugins' settings as loose files. `<per-user folder>/projects/<key>`,
 /// where the key is made from the project file's full path, so a copy of a project made in the
 /// file manager never shares it. `None` on a system with no per-user folder.
 pub fn side_dir(file: &Path) -> Option<PathBuf> {
     let full = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
-    // FNV-1a, written out: the key must not change between versions of Rust or of Crucible.
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in full.to_string_lossy().to_lowercase().replace('\\', "/").bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let dir = crucible_diagnostics::data_dir()?.join("projects").join(format!("{h:016x}"));
+    let dir = crucible_diagnostics::data_dir()?.join("projects").join(format!("{:016x}", path_key(&full)));
     // A note for people, and for telling which project a folder belongs to. Best effort.
     if std::fs::create_dir_all(&dir).is_ok() && !dir.join(SIDE_NOTE).exists() {
         let _ = std::fs::write(dir.join(SIDE_NOTE), format!("Crucible's working files for {}\n", full.display()));
@@ -501,6 +568,11 @@ pub fn load(path: &Path) -> Result<Loaded, DawError> {
     }
     let mut project: Project = serde_json::from_value(value).map_err(|e| fail(e.to_string()))?;
     project.validate().map_err(fail)?;
+    // Audio files to full paths (D-049). Before format 9 they were names in the `audio` folder.
+    let folder = project_folder(&file);
+    let folder = std::path::absolute(&folder).unwrap_or(folder);
+    let base = if format < 9 { folder.join("audio") } else { folder };
+    rename_files(&mut project, |s| Some(full_path(&base, s)));
     // Older files are upgraded in memory, so the next save writes this build's format number.
     // Before 2026-11-22 the old number was written back, which would have let an older build
     // open (and silently drop) data it does not know.
@@ -553,7 +625,10 @@ pub fn write(project: &Project, file: &Path, states: &States) -> Result<(), DawE
     let fail = |why: String| DawError::new(Code::ProjectSaveFailed, format!("{}: {why}", file.display()));
     let folder = project_folder(file);
     std::fs::create_dir_all(&folder).map_err(|e| fail(format!("creating the folder: {e}")))?;
-    let mut value = serde_json::to_value(project).map_err(|e| fail(e.to_string()))?;
+    let mut stored = project.clone();
+    let base = std::path::absolute(&folder).unwrap_or_else(|_| folder.clone());
+    rename_files(&mut stored, |f| Some(stored_path(&base, f)));
+    let mut value = serde_json::to_value(&stored).map_err(|e| fail(e.to_string()))?;
     if !states.is_empty()
         && let Some(o) = value.as_object_mut()
     {
@@ -799,6 +874,47 @@ mod tests {
         assert!(!new.old_layout && new.file == file && new.states == old.states && new.project == old.project);
         assert!(retire_old_layout(&dir).is_empty(), "nothing left to move the second time");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-049: audio is used where it is. A file inside the project's folder is written relative
+    /// to it, so the folder moves whole; one elsewhere is written in full. Before format 9 a
+    /// file was a name in the `audio` folder.
+    #[test]
+    fn audio_files_are_linked_relative_inside_the_folder_and_full_outside() {
+        let dir = std::path::absolute(temp("linked")).unwrap();
+        let outside = std::path::absolute(temp("linked-elsewhere")).unwrap().join("drums.wav");
+        let inside = dir.join("takes").join("take 1.wav");
+        let mut p = Project { name: "Song".into(), ..Default::default() };
+        let t = p.add_track("Audio".into(), TrackKind::Audio);
+        for (n, f) in [&inside, &outside].iter().enumerate() {
+            let content = Content::Audio { source: f.to_string_lossy().into_owned(), source_length: 10, frames: 480, rate: 48_000 };
+            p.add_clip(Clip { id: 0, track: t, name: format!("c{n}"), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content });
+        }
+        p.next_effect_id = 2;
+        p.tracks[0].effects.push(Effect { id: 1, kind: "ir".into(), bypass: false, params: Default::default(), file: Some(outside.to_string_lossy().into_owned()) });
+        let file = save(&p, &dir, &States::new()).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"source\": \"takes/take 1.wav\""), "inside: relative, with /\n{text}");
+        assert!(text.contains(&serde_json::to_string(&outside.to_string_lossy()).unwrap()), "outside: in full");
+        assert_eq!(load(&file).unwrap().project, p, "comes back as full paths");
+        assert_eq!(audio_files(&p).len(), 2, "each file once");
+
+        // The folder moved somewhere else whole: the file inside it is found there.
+        let moved = std::path::absolute(temp("linked-moved")).unwrap();
+        std::fs::rename(&dir, &moved).unwrap();
+        let back = load(&moved).unwrap().project;
+        let Content::Audio { source, .. } = &back.clips[0].content else { panic!() };
+        assert_eq!(Path::new(source), moved.join("takes").join("take 1.wav"));
+
+        // Format 8 and before: names in the audio folder.
+        let mut old = serde_json::to_value(&p).unwrap();
+        old["format"] = 8.into();
+        old["clips"][0]["content"]["source"] = "a.wav".into();
+        std::fs::write(moved.join("Song.crucible"), old.to_string()).unwrap();
+        let back = load(&moved).unwrap().project;
+        let Content::Audio { source, .. } = &back.clips[0].content else { panic!() };
+        assert_eq!(Path::new(source), moved.join("audio").join("a.wav"));
+        let _ = std::fs::remove_dir_all(&moved);
     }
 
     #[test]

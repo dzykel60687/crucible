@@ -38,7 +38,7 @@ use crucible_diagnostics::{self as diag, Code, DawError};
 use crucible_project::{PPQ, Project};
 use serde_json::json;
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -189,8 +189,8 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn start(p: &Project, folder: Option<&Path>, from: u64, sources: &Sources) -> Result<Session, DawError> {
-        let m = audio::mixer(p, folder, BLOCK, Some(&Held::new()), sources)?;
+    pub(crate) fn start(p: &Project, from: u64, sources: &Sources) -> Result<Session, DawError> {
+        let m = audio::mixer(p, BLOCK, Some(&Held::new()), sources)?;
         let (held, end) = (m.held(p), audio::song_end(p, &m));
         let sh = Arc::new(Shared {
             ring: Ring::new(1 << 17),
@@ -233,8 +233,8 @@ impl Session {
     }
 
     /// The project changed: build its mixer here, hand it to the feeder.
-    pub(crate) fn update(&mut self, p: &Project, folder: Option<&Path>, sources: &Sources) -> Result<(), DawError> {
-        let m = audio::mixer(p, folder, BLOCK, Some(&self.held), sources)?;
+    pub(crate) fn update(&mut self, p: &Project, sources: &Sources) -> Result<(), DawError> {
+        let m = audio::mixer(p, BLOCK, Some(&self.held), sources)?;
         (self.held, self.end) = (m.held(p), audio::song_end(p, &m));
         let _ = self.tx.send(Msg::Mixer(Box::new(m)));
         self.wake();
@@ -388,8 +388,8 @@ impl Stage {
 
     /// See `Rig::restage`. Returns what the new mixer holds, its meters, and whether it has any
     /// track at all.
-    fn restage(&self, held: &Held, p: &Project, folder: Option<&Path>, sources: &Sources, rack: &rack::Rack) -> Result<(Held, Vec<Arc<rack::Meter>>, bool), DawError> {
-        let m = audio::mixer_for(p, folder, LIVE_BLOCK, Some(held), sources, Part::Live, Some(rack))?;
+    fn restage(&self, held: &Held, p: &Project, sources: &Sources, rack: &rack::Rack) -> Result<(Held, Vec<Arc<rack::Meter>>, bool), DawError> {
+        let m = audio::mixer_for(p, LIVE_BLOCK, Some(held), sources, Part::Live, Some(rack))?;
         let facts = (m.held(p), m.meters(), !m.is_empty());
         let mut m = Box::new(m);
         // One the audio thread has not taken yet is replaced; what it brought moves on.
@@ -519,8 +519,8 @@ impl Rig {
 
     /// Build the instruments' mixer from the project as it is now and leave it for the audio
     /// thread, which carries the running effects and the sounding notes over into it.
-    fn restage(&mut self, p: &Project, folder: Option<&Path>, sources: &Sources, rack: &rack::Rack) -> Result<(), DawError> {
-        let (held, meters, live) = self.stage.restage(&self.held, p, folder, sources, rack)?;
+    fn restage(&mut self, p: &Project, sources: &Sources, rack: &rack::Rack) -> Result<(), DawError> {
+        let (held, meters, live) = self.stage.restage(&self.held, p, sources, rack)?;
         (self.held, self.meters, self.live) = (held, meters, live);
         Ok(())
     }
@@ -746,8 +746,8 @@ fn health_every() -> Duration {
 
 impl Player {
     /// Start the song on an open device. On failure the device comes back with the error.
-    fn start(p: &Project, folder: Option<&Path>, from: u64, rig: Rig, sources: &Sources) -> Result<Player, Box<(DawError, Rig)>> {
-        let session = match Session::start(p, folder, from, sources) {
+    fn start(p: &Project, from: u64, rig: Rig, sources: &Sources) -> Result<Player, Box<(DawError, Rig)>> {
+        let session = match Session::start(p, from, sources) {
             Ok(s) => s,
             Err(e) => return Err(Box::new((e, rig))),
         };
@@ -979,7 +979,6 @@ pub(crate) fn live_update(e: &mut Engine) {
             }
         }
     }
-    let folder = crate::work_dir(&e.folder, &e.scratch);
     let rig = match (&mut e.player, &mut e.standby) {
         (Some(pl), _) => &mut pl.rig,
         (None, Some(r)) => r,
@@ -989,7 +988,7 @@ pub(crate) fn live_update(e: &mut Engine) {
     if rig.rate != e.project.sample_rate || (!want && !rig.live) {
         return;
     }
-    if let Err(err) = rig.restage(&e.project, folder, &e.sources, &e.rack) {
+    if let Err(err) = rig.restage(&e.project, &e.sources, &e.rack) {
         diag::warn(err.code, format!("the instruments keep their old settings: {}", err.message));
     }
 }
@@ -1065,7 +1064,7 @@ fn after_command_playing(e: &mut Engine, file: bool, changed: bool) {
         Some("the project's sample rate changed".to_string())
     } else {
         let t0 = Instant::now();
-        let result = pl.session.update(&e.project, crate::work_dir(&e.folder, &e.scratch), &e.sources);
+        let result = pl.session.update(&e.project, &e.sources);
         if result.is_ok() {
             diag::event("AUDIO", format!("edit taken over near {:.2} s | new mixer built in {:.1} ms", pl.seconds(), t0.elapsed().as_secs_f64() * 1000.0));
         }
@@ -1136,7 +1135,7 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         Some(r) => r,
         None => Rig::open(&choice, rate, &e.rack.keys)?,
     };
-    let pl = match Player::start(&e.project, e.work(), from.unwrap_or(0), rig, &e.sources) {
+    let pl = match Player::start(&e.project, from.unwrap_or(0), rig, &e.sources) {
         Ok(pl) => pl,
         Err(failed) => {
             let (err, rig) = *failed;
@@ -1307,6 +1306,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crucible_project::Content;
+    use std::path::Path;
 
     fn run(e: &mut Engine, line: &str) -> Reply {
         let mut last = None;
@@ -1337,7 +1337,7 @@ mod tests {
         let q = |p: PathBuf| format!("\"{}\"", p.display().to_string().replace('\\', "/"));
         run(&mut e, &format!("project.new Play --discard; project.save {}", q(dir.join("proj"))));
         run(&mut e, &format!("audio.import {}; audio.import {}", q(dir.join("a.wav")), q(dir.join("b.wav"))));
-        run(&mut e, "track.add One; track.add Two; clip.place One 0 a.wav; clip.place Two 0.5 b.wav");
+        run(&mut e, &format!("track.add One; track.add Two; clip.place One 0 {}; clip.place Two 0.5 {}", q(dir.join("a.wav")), q(dir.join("b.wav"))));
         run(&mut e, "fx.add One reverb; fx.set One 1 mix 30; fx.add Two echo; fx.set Two 1 time 60; fx.set Two 1 sync 0; track.pan Two 30");
         (e, dir)
     }
@@ -1372,7 +1372,7 @@ mod tests {
     fn playback_is_the_export_bit_for_bit() {
         let (mut e, dir) = song("same");
         let want = export(&mut e, &dir, "want.wav");
-        let s = Session::start(e.project(), e.folder(), 0, &e.sources).unwrap();
+        let s = Session::start(e.project(), 0, &e.sources).unwrap();
         let mut cb = s.callback();
         let got = pull(&s, &mut cb, want.len() / 2);
         if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
@@ -1394,11 +1394,11 @@ mod tests {
     fn an_edit_during_playback_keeps_the_effects_running() {
         let (mut e, dir) = song("edit");
         let before = export(&mut e, &dir, "before.wav");
-        let mut s = Session::start(e.project(), e.folder(), 0, &e.sources).unwrap();
+        let mut s = Session::start(e.project(), 0, &e.sources).unwrap();
         let mut cb = s.callback();
         let mut got = pull(&s, &mut cb, 6_000);
         run(&mut e, "track.gain One -6; track.pan Two -40");
-        s.update(e.project(), e.folder(), &e.sources).unwrap();
+        s.update(e.project(), &e.sources).unwrap();
         let after = export(&mut e, &dir, "after.wav");
         let t0 = Instant::now();
         while s.sh.swaps.load(Relaxed) == 0 {
@@ -1418,11 +1418,11 @@ mod tests {
     fn an_effect_change_during_playback_keeps_its_tail() {
         let (mut e, dir) = song("tail");
         run(&mut e, "fx.set One 1 decay 3");
-        let mut s = Session::start(e.project(), e.folder(), 0, &e.sources).unwrap();
+        let mut s = Session::start(e.project(), 0, &e.sources).unwrap();
         let mut cb = s.callback();
         pull(&s, &mut cb, 31_000); // clip One (30,000 frames) has ended: only its reverb tail sounds on the left
         run(&mut e, "fx.set One 1 mix 60; track.mute Two");
-        s.update(e.project(), e.folder(), &e.sources).unwrap();
+        s.update(e.project(), &e.sources).unwrap();
         let t0 = Instant::now();
         while s.sh.swaps.load(Relaxed) == 0 {
             assert!(t0.elapsed() < Duration::from_secs(10));
@@ -1433,14 +1433,14 @@ mod tests {
         assert!(rms > 1e-4, "the reverb tail was cut by the change (rms {rms})");
         // An IR Reverb added while playing has no file yet: playback carries on.
         run(&mut e, "fx.add One irreverb");
-        s.update(e.project(), e.folder(), &e.sources).expect("a fileless IR Reverb must not stop playback");
+        s.update(e.project(), &e.sources).expect("a fileless IR Reverb must not stop playback");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_seek_jumps_without_counting_a_dropout() {
         let (e, dir) = song("seek");
-        let s = Session::start(e.project(), e.folder(), 0, &e.sources).unwrap();
+        let s = Session::start(e.project(), 0, &e.sources).unwrap();
         let mut cb = s.callback();
         pull(&s, &mut cb, 2_000);
         s.seek(12_000);
@@ -1476,7 +1476,7 @@ mod tests {
         }
         /// What `live_update` does after a command, when a device is open.
         fn restage(&mut self, e: &Engine) {
-            self.held = self.stage.restage(&self.held, e.project(), e.work(), &e.sources, &e.rack).unwrap().0;
+            self.held = self.stage.restage(&self.held, e.project(), &e.sources, &e.rack).unwrap().0;
         }
         /// `frames` of stereo sound with the song stopped, in pieces of uneven size.
         fn hear(&mut self, frames: usize) -> Vec<f32> {
@@ -1608,7 +1608,7 @@ mod tests {
         let first = want.iter().position(|x| *x != 0.0).unwrap() / 2;
         assert_eq!(first, 6_001, "the first note starts a quarter beat in (frame 6000; a sine's first sample is 0)");
 
-        let s = Session::start(e.project(), e.folder(), 0, &e.sources).unwrap();
+        let s = Session::start(e.project(), 0, &e.sources).unwrap();
         let mut d = Desk::new(&e);
         drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
         let got = pull(&s, &mut d.cb, want.len() / 2);
@@ -1654,7 +1654,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crucible-play-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let s = Session::start(e.project(), e.folder(), 0, &e.sources).unwrap();
+        let s = Session::start(e.project(), 0, &e.sources).unwrap();
         let mut d = Desk::new(&e);
         drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
         // A key before Record is not in the take.
@@ -1803,7 +1803,7 @@ mod tests {
     #[test]
     fn the_queue_grows_to_fit_a_driver_that_asks_for_big_buffers() {
         let (e, dir) = song("big");
-        let s = Session::start(e.project(), e.folder(), 0, &e.sources).unwrap();
+        let s = Session::start(e.project(), 0, &e.sources).unwrap();
         let mut cb = s.callback();
         let mut buf = vec![0.0f32; 2 * 8192]; // 8,192 frames in one request: 171 ms at 48 kHz
         assert!(buf.len() > s.sh.ahead.load(Relaxed), "the test needs a request larger than the starting queue");

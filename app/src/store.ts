@@ -1,6 +1,6 @@
 // UI state: the engine's state (the truth, replaced after every command) plus view-only choices
 // such as which track is selected. Views redraw when either changes.
-import { exec, PPQ, type Reply, type State } from './engine'
+import { exec, PPQ, type Clip, type Reply, type State } from './engine'
 import { trail } from './trail'
 
 export type Tab = 'mixer' | 'piano' | 'clip' | 'console'
@@ -180,6 +180,20 @@ export function toast(kind: 'error' | 'info', title: string, text = '', code?: s
   while (host.children.length > 4) host.firstElementChild!.remove()
   setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 150) }, kind === 'error' ? 6000 : 3000)
 }
+
+/** Whether a clip's audio file is not where the project says (D-049): drawn red, silent. */
+export function isMissing(c: Clip): boolean {
+  return c.content.kind === 'audio' && !!c.content.frames && !!state.missing?.includes(c.content.source)
+}
+
+/** After a project opens: name its missing audio files (D-049), and what to do about them. */
+export function sayMissing() {
+  const n = state.missing?.length ?? 0
+  if (n) toast('error', `${n} audio file${n === 1 ? ' is' : 's are'} missing`, 'Their clips are red and play as silence. Double-click one and show where the file is now; others missing from that folder are found with it.', 'E5018')
+}
+
+/** The last part of a path: the file's own name. */
+export const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path
 
 export function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)

@@ -1,15 +1,16 @@
-//! Where a project that was never saved keeps its audio (D-042).
+//! Where a project that was never saved keeps files it makes itself (D-042).
 //!
-//! Most programs let you work first and ask where to save later. Crucible copies every imported
-//! file into the project's own `audio` folder (D-039), so a project needs a folder from its first
-//! import. Until the first save it gets one of its own, `<per-user folder>\unsaved\<process>-<n>`,
-//! made on that first import. Saving copies its audio into the folder chosen; this one is then
-//! removed, as it is when the project is replaced or discarded and when the program closes.
+//! Most programs let you work first and ask where to save later. Imported audio is used where it
+//! is (D-049), so it needs no folder; files the project makes itself do: recorded takes, the next
+//! step of D-047. Until the first save such a project gets a folder of its own,
+//! `<per-user folder>\unsaved\<process>-<n>`, made when first needed. Saving copies those files
+//! into the folder chosen; this one is then removed, as it is when the project is replaced or
+//! discarded and when the program closes. Before D-049 every import was copied here.
 //!
 //! A lock file is held open while the folder is in use. A later start can then tell a folder
 //! left by a session that crashed (removed, the next time one is made) from one that belongs to
-//! another Crucible still running (kept). Everything in it is a copy of a file that still exists
-//! where it was imported from, so removing a crashed session's folder loses nothing.
+//! another Crucible still running (kept). Crash recovery for a project never saved is not built,
+//! so removing a crashed session's folder loses nothing that could be recovered today.
 //!
 //! Portability: std only (file locks have been in std since Rust 1.89).
 
@@ -29,15 +30,15 @@ impl Scratch {
     pub(crate) fn new() -> Result<Scratch, DawError> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let root = diag::data_dir()
-            .ok_or_else(|| DawError::new(Code::ProjectSaveFailed, "this system has no per-user folder to hold an unsaved project's audio"))?
+            .ok_or_else(|| DawError::new(Code::ProjectSaveFailed, "this system has no per-user folder to hold an unsaved project's files"))?
             .join("unsaved");
         sweep(&root);
         let dir = root.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let fail = |e: String| DawError::new(Code::ProjectSaveFailed, format!("the unsaved project's folder {}: {e}", dir.display()));
-        std::fs::create_dir_all(dir.join(crate::audio::AUDIO_DIR)).map_err(|e| fail(e.to_string()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
         let lock = File::create(dir.join(LOCK)).map_err(|e| fail(e.to_string()))?;
         lock.try_lock().map_err(|e| fail(e.to_string()))?;
-        diag::info(format!("the project is not saved yet: its audio is kept in {} until it is", dir.display()));
+        diag::info(format!("the project is not saved yet: its own files are kept in {} until it is", dir.display()));
         Ok(Scratch { dir, lock: Some(lock) })
     }
 }
