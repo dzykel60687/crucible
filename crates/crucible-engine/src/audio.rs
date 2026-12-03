@@ -321,13 +321,24 @@ fn load_whole(path: &Path) -> Result<(Vec<Vec<f32>>, u32, String), DawError> {
     }
 }
 
-/// Convert one channel from `from` Hz to `to` Hz: rubato's FFT resampler in 64-bit floating
-/// point, a chunk at a time, its start-up delay trimmed, its length the exact ratio rounded up.
+/// The one rate converter, for import and export: rubato's FFT resampler in 64-bit floating
+/// point with each 4096-frame chunk in a single FFT, which gives its sharpest filter. Measured
+/// 2026-12-03 between 44.1, 48, 96 and 192 kHz: flat to 0.001 dB up to 23 kHz, error and
+/// leftovers from above the new Nyquist near -150 dB. `Fft::new` cuts the chunk into 256-frame
+/// pieces to keep a live stream's delay low; a file has no use for that, and it cost 15 dB at
+/// 20 kHz from 192 to 48 kHz.
+fn resampler(from: u32, to: u32, channels: usize) -> Result<rubato::Fft<f64>, String> {
+    rubato::Fft::new_custom(from as usize, to as usize, 4096, 1, channels, rubato::WindowFunction::BlackmanHarris2, rubato::FixedSync::Input)
+        .map_err(|e| e.to_string())
+}
+
+/// Convert one channel from `from` Hz to `to` Hz (`resampler`), a chunk at a time, its start-up
+/// delay trimmed, its length the exact ratio rounded up.
 fn convert_channel(x: &[f32], from: u32, to: u32) -> Result<Vec<f32>, DawError> {
     use rubato::audioadapter_buffers::direct::SequentialSlice;
-    use rubato::{Fft, FixedSync, Indexing, Resampler};
+    use rubato::{Indexing, Resampler};
     let fail = |e: String| DawError::new(Code::ConvertFailed, format!("{from} Hz to {to} Hz: {e}"));
-    let mut rs = Fft::<f64>::new(from as usize, to as usize, 4096, 1, FixedSync::Input).map_err(|e| fail(e.to_string()))?;
+    let mut rs = resampler(from, to, 1).map_err(fail)?;
     let expected = (x.len() as f64 * f64::from(to) / f64::from(from)).ceil() as usize;
     let mut skip = rs.output_delay();
     let (mut inbuf, mut outbuf) = (vec![0.0f64; rs.input_frames_max()], vec![0.0f64; rs.output_frames_max()]);
@@ -634,7 +645,8 @@ fn same_bytes(a: &Path, b: &Path) -> bool {
     let (mut fa, mut fb) = (BufReader::new(fa), BufReader::new(fb));
     let (mut x, mut y) = (vec![0u8; 65536], vec![0u8; 65536]);
     loop {
-        let n = fa.read(&mut x).unwrap_or(0);
+        // A read error is "not the same" (review A5): never reuse a file that could not be read.
+        let Ok(n) = fa.read(&mut x) else { return false };
         if n == 0 {
             return true;
         }
@@ -1082,7 +1094,8 @@ pub(crate) struct Mixer {
 
 /// Build the mixer. Muted tracks are left out; if any track is soloed, only soloed tracks play.
 /// MIDI clips are silent until instruments exist (M3); placeholder audio clips have no file. Each
-/// file's header is checked here, so a missing or changed file stops an export before it starts.
+/// file's header is checked here: a missing file stops an export, a changed one (E5028) stops
+/// both an export and playback.
 ///
 /// `held` is for playback: the effects the running mixer holds, by id, with the settings and
 /// tempo they were built from. An effect found there unchanged is not built again; a stand-in
@@ -1109,7 +1122,7 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
         }
         let first = voices.len();
         for c in p.clips.iter().filter(|c| part != Part::Live && c.track == t.id && c.has_audio_file()) {
-            let Content::Audio { source, frames, .. } = &c.content else { continue };
+            let Content::Audio { source, frames, rate: placed_rate, .. } = &c.content else { continue };
             let path = PathBuf::from(source);
             // A WAV at the project's rate streams from disk; anything else plays from memory,
             // converted to the project's rate if it has another one (agreed to when it was placed).
@@ -1127,10 +1140,25 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
                         }
                         None
                     } else {
+                        // The file as it is now must still be what was placed (review A3): one
+                        // at another rate would be converted silently, a shorter one cut.
+                        let was = (*placed_rate, *frames);
+                        let changed = |now: (u32, u64)| {
+                            let what = |(r, n): (u32, u64)| format!("{r} Hz, {:.2} s ({n} frames)", n as f64 / f64::from(r.max(1)));
+                            DawError::new(Code::AudioChanged, format!("{}: placed as {}, now {}", path.display(), what(was), what(now)))
+                        };
                         Some(match plain_wav(&path, p.sample_rate) {
-                            Some(n) => (Src::File(path.clone()), n.min(*frames)),
+                            Some(n) => {
+                                if p.sample_rate != was.0 || n < was.1 {
+                                    return Err(changed((p.sample_rate, n)));
+                                }
+                                (Src::File(path.clone()), n.min(*frames))
+                            }
                             None => {
                                 let d = sources.get(&path, p.sample_rate)?;
+                                if d.file_rate != was.0 || d.file_frames < was.1 {
+                                    return Err(changed((d.file_rate, d.file_frames)));
+                                }
                                 let n = d.frames();
                                 (Src::Memory(d), n)
                             }
@@ -1301,12 +1329,21 @@ pub(crate) fn render(
                 }
             }
         }
+        // Only numbers reach the effects (review 2026-12-03, A1): a NaN or infinity from a float
+        // file would stick in an effect's state for good and silence the whole mix. Plugins are
+        // cleaned (and counted) where their sound comes out. Finite samples are untouched.
+        for v in tl.iter_mut().chain(tr.iter_mut()) {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
         for e in &mut s.effects {
             e.process(start, tl, tr);
         }
         let (mut pl, mut pr) = s.peak;
         for j in 0..n {
-            let (a, b) = (tl[j] * s.out.0, tr[j] * s.out.1);
+            // An effect's own fault stays on its track instead of reaching the master.
+            let (a, b) = (finite(tl[j]) * s.out.0, finite(tr[j]) * s.out.1);
             left[j] += a;
             right[j] += b;
             pl = pl.max(a.abs());
@@ -1315,6 +1352,11 @@ pub(crate) fn render(
         s.peak = (pl, pr);
     }
     Ok(())
+}
+
+/// The sample, or silence if it is not a number.
+fn finite(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
 }
 
 /// Small deterministic noise source for dither, so two exports of one project are identical.
@@ -1328,8 +1370,8 @@ impl Xorshift {
     }
 }
 
-/// Rate conversion for an export, streamed a block at a time: rubato's FFT resampler in 64-bit
-/// floating point, as on import (`convert_channel`), both channels together. Its start-up delay
+/// Rate conversion for an export, streamed a block at a time: the same converter as on import
+/// (`resampler`), both channels together. Its start-up delay
 /// is trimmed and its length is the exact ratio rounded up, so a converted export lines up with
 /// the project's timeline.
 struct Converter {
@@ -1354,8 +1396,8 @@ type Out<'a> = dyn FnMut(&[f32], &[f32]) -> Result<(), DawError> + 'a;
 
 impl Converter {
     fn new(from: u32, to: u32) -> Result<Converter, DawError> {
-        use rubato::{Fft, FixedSync, Resampler};
-        let rs = Fft::<f64>::new(from as usize, to as usize, 4096, 2, FixedSync::Input).map_err(|e| Self::fail(from, to, e.to_string()))?;
+        use rubato::Resampler;
+        let rs = resampler(from, to, 2).map_err(|e| Self::fail(from, to, e))?;
         let (chunk, cap, skip) = (rs.input_frames_next(), rs.output_frames_max(), rs.output_delay());
         Ok(Converter { rs, from, to, chunk, inbuf: vec![0.0; 2 * chunk], filled: 0, cap, outbuf: vec![0.0; 2 * cap], l: vec![0.0; cap], r: vec![0.0; cap], skip, fed: 0, made: 0 })
     }
@@ -1998,6 +2040,70 @@ mod tests {
         assert!(l.iter().any(|v| *v != 0.0), "and it did mix something");
     }
 
+    /// A4: a Save as that fails leaves the project as it was: same name, same files, no
+    /// unsaved changes.
+    #[test]
+    fn a_failed_save_as_changes_nothing() {
+        let (mut e, dir, inp) = project("save-fails");
+        let f = inp.join("take.wav");
+        wav(&f, 48_000, 1, "24", &noise(4_800));
+        let source = import_place(&mut e, &f, "Gtr", 0.0);
+        run(&mut e, "project.save").unwrap();
+        let (name, before) = (e.project().name.clone(), e.project().clone());
+        let other = dir.parent().unwrap().join("not-a-project");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("notes.txt"), "someone else's folder").unwrap();
+        let err = run(&mut e, &format!("project.save \"{}\" --copy-audio", other.join("New Name.crucible").display())).unwrap_err();
+        assert_eq!(err.code, Code::ProjectSaveFailed, "{}", err.message);
+        assert_eq!(e.project().name, name, "not renamed");
+        assert!(e.project() == &before, "nothing else changed either");
+        assert!(e.project().clips.iter().any(|c| matches!(&c.content, Content::Audio { source: s, .. } if *s == source)));
+        assert!(!e.is_dirty(), "no unsaved changes appeared");
+    }
+
+    /// A3: a linked file replaced by one at another rate, or by a shorter one, is refused by
+    /// export and playback alike, never converted or cut silently.
+    #[test]
+    fn a_file_changed_since_it_was_placed_is_refused() {
+        let (mut e, dir, inp) = project("changed");
+        let f = inp.join("take.wav");
+        wav(&f, 48_000, 1, "24", &noise(48_000));
+        import_place(&mut e, &f, "Gtr", 0.0);
+        let out = dir.join("x.wav");
+        let export = |e: &mut Engine| run(e, &format!("project.export \"{}\"", out.display()));
+        export(&mut e).unwrap();
+        for (rate, frames, why) in [(44_100, 44_100, "another rate"), (48_000, 24_000, "shorter")] {
+            wav(&f, rate, 1, "24", &noise(frames));
+            let err = export(&mut e).unwrap_err();
+            assert_eq!(err.code, Code::AudioChanged, "{why}: {}", err.message);
+            assert!(err.message.contains("placed as 48000 Hz"), "{}", err.message);
+            let play = mixer(e.project(), 512, Some(&Held::new()), &e.sources).err().map(|x| x.code);
+            assert_eq!(play, Some(Code::AudioChanged), "{why}: playback refuses too");
+        }
+        wav(&f, 48_000, 1, "24", &noise(48_000));
+        export(&mut e).unwrap();
+    }
+
+    /// A1: a NaN or infinity in a file is silence for that one sample. It does not stick in an
+    /// effect and silence everything after it.
+    #[test]
+    fn a_sample_that_is_not_a_number_does_not_silence_the_mix() {
+        let (mut e, dir, inp) = project("nan");
+        let f = inp.join("bad.wav");
+        let mut x = vec![0.25f32; 48_000];
+        x[1_000] = f32::NAN;
+        x[2_000] = f32::INFINITY;
+        wav(&f, 48_000, 1, "32f", &x);
+        import_place(&mut e, &f, "Gtr", 0.0);
+        run(&mut e, "fx.add Gtr echo; fx.add Gtr reverb").unwrap();
+        let out = dir.join("x.wav");
+        run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
+        let y = floats(&out);
+        assert!(y.iter().all(|v| v.is_finite()), "nothing but numbers in the file");
+        let late = y[2 * 40_000..2 * 48_000].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(late > 0.1, "the track still sounds long after the bad samples: {late}");
+    }
+
     #[test]
     fn effects_are_commands_and_shape_the_export() {
         let (mut e, dir, inp) = project("fx");
@@ -2283,5 +2389,48 @@ mod tests {
         run(&mut e, &format!("project.export \"{}\" --bits 24 --rate 44100", out.display())).unwrap();
         assert_eq!(ints(&out).len(), 2 * 44_100);
         assert!(run(&mut e, &format!("project.export \"{}\" --rate 50000", out.display())).is_err(), "only the listed rates");
+    }
+
+    /// Error of `y` against a 0.5 sine at `hz` and `rate`, over its middle (the ends hold the
+    /// converter's filter edges), in dB below the sine. `hz` 0 means "should be silence".
+    fn off_by_db(y: &[f32], rate: u32, hz: f64) -> f64 {
+        let (a, b) = (y.len() / 4, 3 * y.len() / 4);
+        let err: f64 = (a..b).map(|n| (f64::from(y[n]) - 0.5 * (std::f64::consts::TAU * hz * n as f64 / f64::from(rate)).sin()).powi(2)).sum();
+        10.0 * (err / ((b - a) as f64 * 0.125)).log10()
+    }
+
+    /// Rate conversion leaves the audible band alone, top octave included, and removes what the
+    /// new rate cannot hold (2026-12-03: it took 15 dB off 20 kHz from 192 to 48 kHz).
+    #[test]
+    fn conversion_is_flat_to_20_khz_and_removes_what_will_not_fit() {
+        for (from, to) in [(44_100u32, 48_000u32), (48_000, 44_100), (96_000, 48_000), (192_000, 48_000), (176_400, 44_100), (48_000, 96_000)] {
+            let sine = |hz: f64| -> Vec<f32> { (0..from as usize).map(|n| (0.5 * (std::f64::consts::TAU * hz * n as f64 / f64::from(from)).sin()) as f32).collect() };
+            let y = convert_channel(&sine(20_000.0), from, to).unwrap();
+            assert_eq!(y.len(), to as usize, "{from} to {to}: one second stays one second");
+            let off = off_by_db(&y, to, 20_000.0);
+            assert!(off < -120.0, "{from} to {to}: 20 kHz is off by {off:.1} dB");
+            if to < from {
+                let above = f64::from(to) / 2.0 + 1_000.0;
+                let left = off_by_db(&convert_channel(&sine(above), from, to).unwrap(), to, 0.0);
+                assert!(left < -120.0, "{from} to {to}: {above} Hz should be gone, {left:.1} dB is left");
+            }
+        }
+    }
+
+    /// The export's converter is the same one: a 192 kHz project's top octave survives an
+    /// export at 48 kHz.
+    #[test]
+    fn export_from_192_khz_keeps_the_top_octave() {
+        let (mut e, dir, inp) = project("rate-down");
+        run(&mut e, "project.rate 192000").unwrap();
+        let src = inp.join("sine.wav");
+        wav(&src, 192_000, 2, "32f", &sine_stereo(192_000.0, 20_000.0, 192_000));
+        import_place(&mut e, &src, "Gtr", 0.0);
+        let out = dir.join("down.wav");
+        run(&mut e, &format!("project.export \"{}\" --bits 32f --rate 48000", out.display())).unwrap();
+        let left: Vec<f32> = floats(&out).iter().step_by(2).copied().collect();
+        assert_eq!(left.len(), 48_000);
+        let off = off_by_db(&left, 48_000, 20_000.0);
+        assert!(off < -120.0, "20 kHz is off by {off:.1} dB after 192 to 48 kHz");
     }
 }

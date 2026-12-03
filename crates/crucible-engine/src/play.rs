@@ -39,7 +39,7 @@ use crucible_project::{PPQ, Project};
 use serde_json::json;
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -110,7 +110,7 @@ impl Ring {
         Ring { buf: (0..n).map(|_| AtomicU32::new(0)).collect(), mask: n - 1, head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
     }
     fn fill(&self) -> usize {
-        self.head.load(Relaxed).saturating_sub(self.tail.load(Relaxed))
+        self.head.load(Acquire).saturating_sub(self.tail.load(Acquire))
     }
     /// The caller has checked there is room.
     fn push(&self, x: &[f32]) {
@@ -118,15 +118,15 @@ impl Ring {
         for (i, v) in x.iter().enumerate() {
             self.buf[(h + i) & self.mask].store(v.to_bits(), Relaxed);
         }
-        self.head.store(h + x.len(), std::sync::atomic::Ordering::Release);
+        self.head.store(h + x.len(), Release);
     }
     fn pop(&self, out: &mut [f32]) -> usize {
         let t = self.tail.load(Relaxed);
-        let n = out.len().min(self.head.load(std::sync::atomic::Ordering::Acquire).saturating_sub(t));
+        let n = out.len().min(self.head.load(Acquire).saturating_sub(t));
         for (i, o) in out[..n].iter_mut().enumerate() {
             *o = f32::from_bits(self.buf[(t + i) & self.mask].load(Relaxed));
         }
-        self.tail.store(t + n, Relaxed);
+        self.tail.store(t + n, Release); // the slots are free for the writer only after the reads
         n
     }
 }
@@ -267,9 +267,9 @@ fn tape(sh: &Shared, buf: &mut [f32], burst: &mut (usize, Instant)) -> (u64, usi
     burst.0 = if now.duration_since(burst.1) < Duration::from_millis(1) { burst.0 + buf.len() } else { buf.len() };
     burst.1 = now;
     sh.asked.fetch_max(burst.0, Relaxed);
-    let skip = sh.skip_to.load(Relaxed);
+    let skip = sh.skip_to.load(Acquire); // pairs with the feeder's Release: seek_frame is current
     if sh.ring.tail.load(Relaxed) < skip {
-        sh.ring.tail.store(skip, Relaxed);
+        sh.ring.tail.store(skip, Release);
         sh.played.store(sh.seek_frame.load(Relaxed), Relaxed);
     }
     sh.low.fetch_min(sh.ring.fill(), Relaxed);
@@ -592,7 +592,7 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
                     pos = frame;
                     sh.seek_frame.store(frame, Relaxed);
                     sh.waiting.store(true, Relaxed);
-                    sh.skip_to.store(sh.ring.head.load(Relaxed), Relaxed);
+                    sh.skip_to.store(sh.ring.head.load(Relaxed), Release); // after seek_frame (review A6)
                 }
                 Ok(Msg::Quit) | Err(mpsc::TryRecvError::Disconnected) => return,
                 Err(mpsc::TryRecvError::Empty) => break,

@@ -135,6 +135,8 @@ codes! {
         "Note the patch and send the log.";
     HostInitFailed = "E4014", "The plugin host could not start",
         "Send the log.";
+    PluginBadOutput = "W4015", "The plugin gave samples that were not numbers",
+        "A plugin bug: it put out NaN or infinity. Those samples are played as silence, so they cannot reach an effect and silence the whole mix; you may hear a gap. Note the patch and what you were doing, and send the log.";
 
     // ---- 5: projects and commands
     UnknownCommand = "E5001", "Unknown command",
@@ -189,6 +191,8 @@ codes! {
         "Record takes what the MIDI keyboards play on an instrument track. Add an instrument track, choose its instrument (the track's instrument button), make sure the keyboard button on that track is lit, then press Record. Recording sound from an input is not built yet.";
     AudioNotTheSame = "E5027", "That file is not the recording the project is missing",
         "A file chosen for a missing one must be the same recording: same length and sample rate. The message gives both. Choose the original file, or import the new one and place it yourself.";
+    AudioChanged = "E5028", "A file the project uses has changed since it was placed",
+        "Audio is used where it is (D-049), so another program can change the file. This one now has another sample rate, or is shorter than the part the clip plays; Crucible will not convert or cut it silently. The message gives what it was and what it is. Put the original back, or delete the clip and place the file again.";
     ExportRingCut = "W5025", "The export stopped while an instrument was still sounding",
         "A whole-song export lets an instrument ring out until it is silent, for 60 seconds at most. This one was still sounding then (an endless pad, a noisy patch), so the file stops there. To choose where it ends, drag the song's end tab on the ruler, or mark the part to export.";
 

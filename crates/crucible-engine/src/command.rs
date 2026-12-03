@@ -71,6 +71,41 @@ pub struct Spec<C> {
     pub run: fn(&mut C, &Args) -> Result<Reply, DawError>,
 }
 
+/// One word of a command line. A word written in quotes is always a value, never an option,
+/// even when it starts with `--`: a track can be named "--intro" (review A9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub text: String,
+    pub quoted: bool,
+}
+
+impl Token {
+    /// This exact word, written bare: how hand-read options such as `--out` are found.
+    pub fn is(&self, word: &str) -> bool {
+        !self.quoted && self.text == word
+    }
+}
+
+/// A word built in code, not typed: plain, unquoted.
+impl From<&str> for Token {
+    fn from(text: &str) -> Self {
+        Token { text: text.to_string(), quoted: false }
+    }
+}
+
+impl From<String> for Token {
+    fn from(text: String) -> Self {
+        Token { text, quoted: false }
+    }
+}
+
+/// The words as one line for logs and replies, quoted where they need it, so the line reads back
+/// as the same command.
+pub fn join(tokens: &[Token]) -> String {
+    let words: Vec<String> = tokens.iter().map(|t| if t.quoted { quote(&t.text) } else { t.text.clone() }).collect();
+    words.join(" ")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Text(String),
@@ -194,22 +229,23 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// Turn the tokens after the command name into typed arguments, checking every one.
-pub fn parse<C>(spec: &Spec<C>, tokens: &[String]) -> Result<Args, DawError> {
+pub fn parse<C>(spec: &Spec<C>, tokens: &[Token]) -> Result<Args, DawError> {
     let mut args = Args::default();
     let mut i = 0;
     while i < tokens.len() {
-        let tok = &tokens[i];
+        let tok = &tokens[i].text;
+        let option = if tokens[i].quoted { None } else { tok.strip_prefix("--").filter(|n| !n.is_empty()) };
         i += 1;
-        let (arg, raw) = if let Some(name) = tok.strip_prefix("--").filter(|n| !n.is_empty()) {
+        let (arg, raw) = if let Some(name) = option {
             let arg = spec.args.iter().find(|a| a.name == name).ok_or_else(|| {
                 bad(format!("{} has no option --{name}. Usage: {}", spec.name, usage(spec)))
             })?;
-            if arg.kind == Kind::Bool && tokens.get(i).is_none_or(|t| bool_word(t).is_none()) {
+            if arg.kind == Kind::Bool && tokens.get(i).is_none_or(|t| bool_word(&t.text).is_none()) {
                 (arg, "on".to_string())
             } else {
                 let v = tokens.get(i).ok_or_else(|| bad(format!("--{name} needs a value")))?;
                 i += 1;
-                (arg, v.clone())
+                (arg, v.text.clone())
             }
         } else if let Some(words) = spec.args.iter().find(|a| a.kind == Kind::Words && args.get(a.name).is_some()) {
             let joined = format!("{} {tok}", args.text(words.name).unwrap_or_default());
@@ -316,20 +352,22 @@ pub fn describe<C>(spec: &Spec<C>) -> String {
 
 /// Split text into statements of tokens. Statements end at `;` or a line break. Lines whose
 /// first non-blank character is `#` are comments.
-pub fn split_statements(text: &str) -> Result<Vec<Vec<String>>, DawError> {
+pub fn split_statements(text: &str) -> Result<Vec<Vec<Token>>, DawError> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim_start().starts_with('#') {
             continue;
         }
-        let mut tokens: Vec<String> = Vec::new();
+        let mut tokens: Vec<Token> = Vec::new();
         let mut cur = String::new();
         let mut in_token = false;
+        let mut quoted = false;
         let mut chars = line.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
                 '"' | '\'' => {
                     in_token = true;
+                    quoted = true;
                     loop {
                         match chars.next() {
                             Some('"') if c == '"' && chars.peek() == Some(&'"') => {
@@ -344,8 +382,8 @@ pub fn split_statements(text: &str) -> Result<Vec<Vec<String>>, DawError> {
                 }
                 ';' => {
                     if in_token {
-                        tokens.push(std::mem::take(&mut cur));
-                        in_token = false;
+                        tokens.push(Token { text: std::mem::take(&mut cur), quoted });
+                        (in_token, quoted) = (false, false);
                     }
                     if !tokens.is_empty() {
                         out.push(std::mem::take(&mut tokens));
@@ -353,8 +391,8 @@ pub fn split_statements(text: &str) -> Result<Vec<Vec<String>>, DawError> {
                 }
                 c if c.is_whitespace() => {
                     if in_token {
-                        tokens.push(std::mem::take(&mut cur));
-                        in_token = false;
+                        tokens.push(Token { text: std::mem::take(&mut cur), quoted });
+                        (in_token, quoted) = (false, false);
                     }
                 }
                 c => {
@@ -364,7 +402,7 @@ pub fn split_statements(text: &str) -> Result<Vec<Vec<String>>, DawError> {
             }
         }
         if in_token {
-            tokens.push(cur);
+            tokens.push(Token { text: cur, quoted });
         }
         if !tokens.is_empty() {
             out.push(tokens);
@@ -395,8 +433,26 @@ mod tests {
         run: noop,
     };
 
-    fn toks(s: &str) -> Vec<String> {
+    fn toks(s: &str) -> Vec<Token> {
         split_statements(s).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_quoted_value_is_never_an_option() {
+        // Review A9: a track named "--intro" is a name, typed in its place or after --name.
+        for line in ["\"--intro\" --kind audio", "'--solo'", "--name \"--intro\""] {
+            let a = parse(&SPEC, &toks(line)).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert!(a.text("name").is_some_and(|n| n.starts_with("--")), "{line}");
+            let mut t = toks(&canonical(&SPEC, &a));
+            t.remove(0);
+            assert_eq!(parse(&SPEC, &t).unwrap(), a, "{line}");
+        }
+        // Written bare, it is still an option, so a typo is still caught.
+        assert_eq!(parse(&SPEC, &toks("--intro")).unwrap_err().code, Code::BadArgument);
+        // The line logged for it reads back as the same command.
+        let t = toks("track.rename 1 \"--intro\" 'Lead Synth'");
+        assert_eq!(join(&t), "track.rename 1 \"--intro\" \"Lead Synth\"");
+        assert_eq!(toks(&join(&t)), t);
     }
 
     #[test]
@@ -435,7 +491,9 @@ mod tests {
     #[test]
     fn statements_comments_and_paths() {
         let s = split_statements("# comment\na 1; b \"x;y\"\n  c C:\\Music\\Song ;").unwrap();
-        assert_eq!(s, vec![vec!["a", "1"], vec!["b", "x;y"], vec!["c", "C:\\Music\\Song"]]);
+        let words: Vec<Vec<&str>> = s.iter().map(|t| t.iter().map(|w| w.text.as_str()).collect()).collect();
+        assert_eq!(words, vec![vec!["a", "1"], vec!["b", "x;y"], vec!["c", "C:\\Music\\Song"]]);
+        assert!(s[1][1].quoted && !s[2][1].quoted);
         assert!(split_statements("a \"open").is_err());
         assert_eq!(usage(&SPEC), "track.add [name] [--kind audio|instrument] [db] [--solo]");
     }

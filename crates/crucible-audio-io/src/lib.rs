@@ -125,6 +125,27 @@ pub struct ExclusiveStreamReport {
 /// Runs on the audio thread, so it must follow the real-time rule (docs/02-architecture.md).
 pub type OutputCallback = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
 
+/// The callback, kept from taking the audio thread down with it (review 2026-12-03, A2). A
+/// panic inside it is caught here: the device gets silence from then on, the callback is not
+/// called again (its state may be half-changed), and the stream's `failure` says what happened.
+/// The panic hook has already logged the message and the source line. Uncaught, a panic in an
+/// ASIO callback unwinds into the driver's C code and ends the program, and an exclusive-mode
+/// thread dies with nothing reported. Catching costs nothing until something panics.
+pub(crate) fn guarded(mut callback: OutputCallback, failure: std::sync::Arc<std::sync::Mutex<Option<DawError>>>) -> OutputCallback {
+    let mut dead = false;
+    Box::new(move |buf: &mut [f32]| {
+        if !dead && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(buf))).is_err() {
+            dead = true;
+            // Once, on the way down: the stream is no longer real-time work.
+            let why = "the audio callback panicked (the log names the line), so sound stopped. Press Stop, then send the report file";
+            *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(DawError::new(crucible_diagnostics::Code::StreamStopped, why));
+        }
+        if dead {
+            buf.fill(0.0);
+        }
+    })
+}
+
 /// A running exclusive-mode output stream. Dropping it stops the stream.
 pub struct ExclusiveOutput {
     #[cfg(windows)]
@@ -590,5 +611,40 @@ mod hardware_tests {
         assert_eq!(stats.timeouts, 0, "driver stopped signalling");
         // Two seconds of audio at 48 kHz, within 10 percent.
         assert!((86_400.0..=105_600.0).contains(&produced), "produced {produced} frames in 2 s");
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A2: a panicking callback gives silence, is never called again, and is reported.
+    #[test]
+    fn a_panicking_callback_is_caught_reported_and_silenced() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let failure = Arc::new(Mutex::new(None));
+        let mut cb = guarded(
+            Box::new(move |buf: &mut [f32]| {
+                if c.fetch_add(1, Ordering::Relaxed) == 1 {
+                    buf[0] = 0.25; // half-written when it panics
+                    panic!("test panic in the audio callback");
+                }
+                buf.fill(0.5);
+            }),
+            failure.clone(),
+        );
+        let mut buf = [0.0f32; 4];
+        cb(&mut buf);
+        assert_eq!(buf, [0.5; 4]);
+        assert!(failure.lock().unwrap().is_none());
+        cb(&mut buf);
+        assert_eq!(buf, [0.0; 4], "the block that panicked is silence");
+        assert_eq!(failure.lock().unwrap().as_ref().map(|e| e.code), Some(crucible_diagnostics::Code::StreamStopped));
+        buf.fill(1.0);
+        cb(&mut buf);
+        assert_eq!((buf, calls.load(Ordering::Relaxed)), ([0.0; 4], 2), "never called again");
     }
 }

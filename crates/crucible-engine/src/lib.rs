@@ -27,7 +27,7 @@ mod record;
 mod scratch;
 pub mod trail;
 
-/// Test builds count heap allocations per thread, so a test can prove that code meant for the
+/// Test builds count heap allocations and frees per thread, so a test can prove that code meant for the
 /// audio thread allocates nothing (04-audio-quality.md, "No allocation").
 #[cfg(test)]
 pub(crate) mod alloc_count {
@@ -56,6 +56,7 @@ pub(crate) mod alloc_count {
             unsafe { System.alloc(l) }
         }
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            bump(); // a free on the audio thread is as bad as an allocation (review A7)
             unsafe { System.dealloc(p, l) }
         }
         unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
@@ -67,7 +68,7 @@ pub(crate) mod alloc_count {
     #[global_allocator]
     static A: Counting = Counting;
 
-    /// Allocations made on this thread while `f` runs.
+    /// Allocations and frees made on this thread while `f` runs.
     pub fn during(f: impl FnOnce()) -> usize {
         COUNT.with(|c| c.set(Some(0)));
         f();
@@ -328,8 +329,8 @@ impl Engine {
     }
 
     /// Parse and run one command given as tokens, name first.
-    pub fn execute(&mut self, tokens: &[String]) -> Result<Reply, DawError> {
-        let name = tokens.first().ok_or_else(|| DawError::new(Code::UnknownCommand, "empty command"))?;
+    pub fn execute(&mut self, tokens: &[command::Token]) -> Result<Reply, DawError> {
+        let name = &tokens.first().ok_or_else(|| DawError::new(Code::UnknownCommand, "empty command"))?.text;
         let spec = command::find(&ALL_SPECS, name).ok_or_else(|| command::unknown(name, ALL_SPECS.iter().map(|s| s.name)))?;
         let args = command::parse(spec, &tokens[1..])?;
         self.run(spec, args)
@@ -463,7 +464,7 @@ impl Engine {
         for (n, line) in lines.iter().enumerate() {
             let result = command::split_statements(line).and_then(|stmts| {
                 stmts.iter().try_for_each(|tokens| {
-                    let name = tokens.first().map(String::as_str).unwrap_or("");
+                    let name = tokens.first().map_or("", |t| t.text.as_str());
                     let spec = command::find(&ALL_SPECS, name)
                         .filter(|s| matches!(s.effect, Effect::Edit | Effect::History | Effect::Clipboard))
                         .ok_or_else(|| DawError::new(Code::BadArgument, format!("'{name}' cannot appear in a journal")))?;
@@ -475,17 +476,18 @@ impl Engine {
                 let kept = store::set_journal_aside(folder).map(|p| p.display().to_string()).unwrap_or_else(|e| e.to_string());
                 diag::warn(Code::RecoveryIncomplete, format!("journal line {} '{line}' failed: {e}. Full journal kept as {kept}", n + 1));
                 // Re-journal what was replayed, so the recovered state is still crash-safe.
-                if let Ok(mut j) = Journal::open(folder) {
-                    for l in &self.history {
-                        let _ = j.append(l);
-                    }
-                    self.journal = Some(j);
+                // A failure here is said out loud (review A8): crash recovery is then off.
+                match Journal::open(folder).and_then(|mut j| self.history.iter().try_for_each(|l| j.append(l)).map(|()| j)) {
+                    Ok(j) => self.journal = Some(j),
+                    Err(e) => diag::warn(e.code, format!("{}. Crash recovery is off until the next save.", e.message)),
                 }
                 return done;
             }
             done += 1;
         }
-        self.journal = Journal::open(folder).ok();
+        self.journal = Journal::open(folder)
+            .map_err(|e| diag::warn(e.code, format!("{}. Crash recovery is off until the next save.", e.message)))
+            .ok();
         done
     }
 }
@@ -709,7 +711,11 @@ fn project_open(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         }
     }
     if loaded.old_layout && side != folder && store::pending_journal(&side).is_empty() && !store::pending_journal(&folder).is_empty() {
-        let _ = std::fs::create_dir_all(&side).and_then(|()| std::fs::copy(folder.join(store::JOURNAL_FILE), side.join(store::JOURNAL_FILE)));
+        let from = folder.join(store::JOURNAL_FILE);
+        if let Err(err) = std::fs::create_dir_all(&side).and_then(|()| std::fs::copy(&from, side.join(store::JOURNAL_FILE))) {
+            // Said out loud (review A8): the unsaved changes are not replayed, but the journal is kept.
+            diag::warn(Code::RecoveryIncomplete, format!("the old crash journal could not be moved beside the project ({err}); it is still at {}", from.display()));
+        }
     }
     let name = loaded.project.name.clone();
     e.reset(loaded.project, Some(file.clone()));
@@ -757,6 +763,18 @@ fn project_open(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 }
 
 fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    // A save that fails leaves the project as it was (review 2026-12-03, A4): not renamed, and
+    // after --copy-audio not pointing at the copies. A save is not an edit, so `run` does not
+    // roll it back by itself. Nothing after the file is written can fail (see `save_to`).
+    let before = e.project.clone();
+    let r = save_to(e, a);
+    if r.is_err() {
+        e.project = before;
+    }
+    r
+}
+
+fn save_to(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let target = match a.text("folder") {
         // A .crucible file names the folder it is in and the project.
         Some(f) if Path::new(f).extension().is_some_and(|x| x.eq_ignore_ascii_case(store::EXTENSION)) => {

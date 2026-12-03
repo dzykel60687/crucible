@@ -408,12 +408,13 @@ pub fn open_output(
     rate: u32,
     period_frames: Option<u32>,
     src_channels: usize,
-    mut callback: OutputCallback,
+    callback: OutputCallback,
 ) -> Result<ExclusiveOutput, DawError> {
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(SharedStats::default());
     let (ready_tx, ready_rx) = mpsc::channel::<Result<OpenedOutput, DawError>>();
     let failure = Arc::new(Mutex::new(None));
+    let mut callback = crate::guarded(callback, failure.clone());
     let (stop_t, stats_t, failure_t) = (stop.clone(), stats.clone(), failure.clone());
 
     let thread = std::thread::Builder::new()

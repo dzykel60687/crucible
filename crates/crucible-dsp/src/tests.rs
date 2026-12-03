@@ -16,6 +16,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        let _ = ALLOCS.try_with(|c| if let Some(n) = c.get() { c.set(Some(n + 1)) }); // frees count too (review A7)
         unsafe { System.dealloc(p, l) }
     }
 }

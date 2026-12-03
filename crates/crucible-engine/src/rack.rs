@@ -157,7 +157,7 @@ impl Keys {
     pub(crate) fn push(&self, k: Key) -> bool {
         let _one_writer = self.write.lock().unwrap_or_else(|p| p.into_inner());
         let h = self.head.load(Relaxed);
-        if h - self.tail.load(Relaxed) >= self.buf.len() {
+        if h - self.tail.load(std::sync::atomic::Ordering::Acquire) >= self.buf.len() {
             return false;
         }
         self.buf[h % self.buf.len()].store(k.pack(), Relaxed);
@@ -172,7 +172,7 @@ impl Keys {
             return None;
         }
         let v = self.buf[t % self.buf.len()].load(Relaxed);
-        self.tail.store(t + 1, Relaxed);
+        self.tail.store(t + 1, std::sync::atomic::Ordering::Release); // the slot is free only after the read (review A6)
         Some(Key::unpack(v))
     }
 }
@@ -437,8 +437,9 @@ struct Slot {
     class_id: String,
     rate: u32,
     what: What,
-    /// Blocks lost (the plugin was busy, the plugin failed) as last put in the log.
-    told: (u64, u64),
+    /// Blocks lost (the plugin was busy, the plugin failed) and samples that were not numbers,
+    /// as last put in the log.
+    told: (u64, u64, u64),
 }
 
 pub(crate) struct Rack {
@@ -603,7 +604,7 @@ impl Rack {
                 }
             }
         };
-        self.slots.insert(track, Slot { class_id: want.class_id.clone(), rate, what, told: (0, 0) });
+        self.slots.insert(track, Slot { class_id: want.class_id.clone(), rate, what, told: (0, 0, 0) });
     }
 
     /// Another project took over: what was kept of the old one's plugins is of no use now.
@@ -903,11 +904,14 @@ fn instrument_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     for (track, s) in e.rack.slots.iter_mut() {
         let What::Loaded(i) = &s.what else { continue };
         let (c, name) = (i.counters(), &i.info().name);
-        let now = (c.busy.load(Relaxed), c.failed.load(Relaxed));
-        if now != s.told {
+        let now = (c.busy.load(Relaxed), c.failed.load(Relaxed), c.bad.load(Relaxed));
+        if (now.0, now.1) != (s.told.0, s.told.1) {
             diag::event("PLUGIN", format!("{name} on track #{track}: {} block(s) of silence because the plugin was busy with its settings or window, {} because it failed, of {} so far", now.0 - s.told.0, now.1 - s.told.1, c.blocks.load(Relaxed)));
-            s.told = now;
         }
+        if now.2 != s.told.2 {
+            diag::warn(Code::PluginBadOutput, format!("{name} on track #{track}: {} sample(s) that were not numbers (NaN or infinity), played as silence", now.2 - s.told.2));
+        }
+        s.told = now;
     }
     let shown: Vec<(u32, host::Instance)> = e.rack.slots.iter().filter_map(|(t, s)| match &s.what {
         What::Loaded(i) => Some((*t, i.clone())),
@@ -923,7 +927,7 @@ fn instrument_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         let (state, why, extra) = match (e.rack.slots.get(&t.id).map(|s| &s.what), &t.instrument) {
             (Some(What::Loaded(i)), _) => {
                 let c = i.counters();
-                ("loaded", None, json!({ "plugin": i.info(), "editor": open.get(&t.id).copied().unwrap_or(false), "busy_blocks": c.busy.load(Relaxed), "failed_blocks": c.failed.load(Relaxed), "lost_midi": c.lost_midi.load(Relaxed), "blocks": c.blocks.load(Relaxed), "unsaved": c.touched.load(Relaxed) }))
+                ("loaded", None, json!({ "plugin": i.info(), "editor": open.get(&t.id).copied().unwrap_or(false), "busy_blocks": c.busy.load(Relaxed), "failed_blocks": c.failed.load(Relaxed), "lost_midi": c.lost_midi.load(Relaxed), "bad_samples": c.bad.load(Relaxed), "blocks": c.blocks.load(Relaxed), "unsaved": c.touched.load(Relaxed) }))
             }
             (Some(What::Missing(w)), _) => ("missing", Some(w.clone()), json!({})),
             (Some(What::Failed(w)), _) => ("failed", Some(w.clone()), json!({})),

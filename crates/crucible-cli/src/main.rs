@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result};
 use crucible_diagnostics::{self as diag, Code, DawError};
-use crucible_engine::command::{self, opt, req};
+use crucible_engine::command::{self, Token, opt, req};
 use crucible_engine::{Args, Effect, Engine, Kind, Reply, Spec, trail};
 use serde_json::json;
 use std::fmt::Write as _;
@@ -95,7 +95,7 @@ fn main() {
     }
     let result = globals.and_then(|()| {
         if let Some(p) = &project {
-            cli.exec_print(&["project.open".into(), p.clone()])?;
+            cli.exec_print(&["project.open".into(), p.clone().into()])?;
         }
         if let Some(text) = &script {
             cli.run_text(text, "-c")?;
@@ -105,7 +105,7 @@ fn main() {
             print!("{USAGE}");
         } else {
             args[0] = command.clone();
-            cli.exec_print(&args)?;
+            cli.exec_print(&args.iter().map(|a| Token::from(a.as_str())).collect::<Vec<_>>())?;
         }
         if project.is_some() && cli.engine.is_dirty() {
             cli.exec_print(&["project.save".into()])?;
@@ -137,7 +137,7 @@ struct Cli {
 
 impl Cli {
     /// Run one command from either table.
-    fn exec(&mut self, tokens: &[String]) -> Result<Reply, DawError> {
+    fn exec(&mut self, tokens: &[Token]) -> Result<Reply, DawError> {
         // The log gets the command, then its outcome and how long it took (D-037).
         let stamp = trail::begin(tokens);
         let result = self.exec_quietly(tokens);
@@ -145,8 +145,8 @@ impl Cli {
         result
     }
 
-    fn exec_quietly(&mut self, tokens: &[String]) -> Result<Reply, DawError> {
-        let name = alias(tokens.first().map(String::as_str).unwrap_or(""));
+    fn exec_quietly(&mut self, tokens: &[Token]) -> Result<Reply, DawError> {
+        let name = alias(tokens.first().map_or("", |t| t.text.as_str()));
         if let Some(spec) = command::find(HOST, name) {
             let args = command::parse(spec, &tokens[1..])?;
             return (spec.run)(self, &args);
@@ -159,11 +159,11 @@ impl Cli {
     }
 
     /// Run one command and print its result. Errors are returned for the caller to report.
-    fn exec_print(&mut self, tokens: &[String]) -> Result<()> {
+    fn exec_print(&mut self, tokens: &[Token]) -> Result<()> {
         match self.exec(tokens) {
             Ok(reply) => {
                 if self.json {
-                    println!("{}", json!({ "ok": true, "command": tokens.join(" "), "text": reply.text, "data": reply.data }));
+                    println!("{}", json!({ "ok": true, "command": command::join(tokens), "text": reply.text, "data": reply.data }));
                 } else if !reply.text.is_empty() {
                     println!("{}", reply.text);
                 }
@@ -171,7 +171,7 @@ impl Cli {
             }
             Err(e) => {
                 if self.json {
-                    println!("{}", json!({ "ok": false, "command": tokens.join(" "), "code": e.code.id(), "message": e.message }));
+                    println!("{}", json!({ "ok": false, "command": command::join(tokens), "code": e.code.id(), "message": e.message }));
                 }
                 Err(e.into())
             }
@@ -182,7 +182,7 @@ impl Cli {
     fn run_text(&mut self, text: &str, source: &str) -> Result<()> {
         let statements = command::split_statements(text).map_err(|e| DawError::new(e.code, format!("{source}: {}", e.message)))?;
         for (n, tokens) in statements.iter().enumerate() {
-            self.exec_print(tokens).with_context(|| format!("{source}, command {} ({})", n + 1, tokens.join(" ")))?;
+            self.exec_print(tokens).with_context(|| format!("{source}, command {} ({})", n + 1, command::join(tokens)))?;
         }
         Ok(())
     }
@@ -223,7 +223,7 @@ impl Cli {
                 }
             };
             for tokens in &statements {
-                if tokens[0] == "shell" {
+                if tokens[0].text == "shell" {
                     println!("Already in the shell.");
                     continue;
                 }

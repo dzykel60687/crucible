@@ -69,12 +69,12 @@ pub struct Stamp {
 }
 
 /// Call before running a command: logs `> the command`.
-pub fn begin(tokens: &[String]) -> Stamp {
-    let quiet = tokens.first().is_none_or(|n| quiet(n));
+pub fn begin(tokens: &[crate::command::Token]) -> Stamp {
+    let quiet = tokens.first().is_none_or(|n| quiet(&n.text));
     if !quiet {
-        diag::info(format!("> {}", tokens.join(" ")));
+        diag::info(format!("> {}", crate::command::join(tokens)));
     }
-    let brief = tokens.first().is_some_and(|n| matches!(n.as_str(), "help" | "fx.kinds" | "codes"));
+    let brief = tokens.first().is_some_and(|n| matches!(n.text.as_str(), "help" | "fx.kinds" | "codes"));
     Stamp { quiet, brief, started: Instant::now() }
 }
 

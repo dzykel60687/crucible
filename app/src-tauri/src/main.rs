@@ -124,10 +124,10 @@ fn exec(line: String, since: Option<u64>, shared: tauri::State<'_, Shared>, wind
         }
         Ok(statements) => {
             for tokens in statements {
-                let text = tokens.join(" ");
+                let text = command::join(&tokens);
                 let stamp = trail::begin(&tokens);
-                let result = match tokens[0].as_str() {
-                    "help" => Ok(Reply::text(help(tokens.get(1).map(String::as_str)))),
+                let result = match tokens[0].text.as_str() {
+                    "help" => Ok(Reply::text(help(tokens.get(1).map(|t| t.text.as_str())))),
                     // Waits for the person, not for the engine: no lock held, no watchdog.
                     "ui.pick_folder" | "ui.pick_files" => pick(&tokens, &window),
                     // The project file the program was started with (a double-click on a
@@ -144,7 +144,7 @@ fn exec(line: String, since: Option<u64>, shared: tauri::State<'_, Shared>, wind
                     }
                     "report" => {
                         let _busy = Busy::with(&text);
-                        let out = tokens.iter().position(|t| t == "--out").and_then(|i| tokens.get(i + 1)).map(PathBuf::from);
+                        let out = tokens.iter().position(|t| t.is("--out")).and_then(|i| tokens.get(i + 1)).map(|t| PathBuf::from(&t.text));
                         report(&shared, out)
                     }
                     // The window asks for these many times a second: not worth the watchdog's lock.
@@ -180,10 +180,10 @@ static STARTUP_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// The window has no file access of its own (D-022), so the picker is a command like any other
 /// and lands in the log. It runs on a thread of its own, which the dialog needs for its COM
 /// apartment on Windows, and it is not given the engine.
-fn pick(tokens: &[String], window: &tauri::WebviewWindow) -> Result<Reply, DawError> {
-    let value = |name: &str| tokens.iter().position(|t| t == name).and_then(|i| tokens.get(i + 1)).cloned();
-    let files = tokens[0] == "ui.pick_files";
-    let project = files && tokens.iter().any(|t| t == "--project");
+fn pick(tokens: &[command::Token], window: &tauri::WebviewWindow) -> Result<Reply, DawError> {
+    let value = |name: &str| tokens.iter().position(|t| t.is(name)).and_then(|i| tokens.get(i + 1)).map(|t| t.text.clone());
+    let files = tokens[0].is("ui.pick_files");
+    let project = files && tokens.iter().any(|t| t.is("--project"));
     let reply = |picked: Vec<PathBuf>, how: &str| {
         let text = match picked.as_slice() {
             [] => "Nothing chosen".to_string(),
@@ -196,7 +196,7 @@ fn pick(tokens: &[String], window: &tauri::WebviewWindow) -> Result<Reply, DawEr
     // the environment before it starts the window and gets it back here. With `--ask` the real
     // picker is shown all the same; the test checks that it appears, and closes it.
     let canned = std::env::var_os(if project { "CRUCIBLE_TEST_PICK_PROJECT" } else if files { "CRUCIBLE_TEST_PICK_FILES" } else { "CRUCIBLE_TEST_PICK_FOLDER" });
-    if let Some(c) = canned.filter(|_| !tokens.iter().any(|t| t == "--ask")) {
+    if let Some(c) = canned.filter(|_| !tokens.iter().any(|t| t.is("--ask"))) {
         return Ok(reply(std::env::split_paths(&c).collect(), " (the test's answer; no picker was shown)"));
     }
     let (title, start, window) = (value("--title"), value("--start"), window.clone());
@@ -232,14 +232,14 @@ fn probe_command() -> Result<ProbeCommand, DawError> {
 }
 
 /// `plugin.scan [--all] [--timeout n]` and `plugin.folder <folder>`, run without the engine.
-fn scan(tokens: &[String]) -> Result<Reply, DawError> {
+fn scan(tokens: &[command::Token]) -> Result<Reply, DawError> {
     let probe = probe_command()?;
-    if tokens[0] == "plugin.folder" {
+    if tokens[0].is("plugin.folder") {
         let folder = tokens.get(1).ok_or_else(|| DawError::new(Code::BadArgument, "plugin.folder needs a folder"))?;
-        return crucible_engine::add_plugin_folder(&probe, std::path::Path::new(folder));
+        return crucible_engine::add_plugin_folder(&probe, std::path::Path::new(&folder.text));
     }
-    let timeout = tokens.iter().position(|t| t == "--timeout").and_then(|i| tokens.get(i + 1)).and_then(|t| t.parse().ok());
-    crucible_engine::scan_plugins(&probe, tokens.iter().any(|t| t == "--all"), timeout)
+    let timeout = tokens.iter().position(|t| t.is("--timeout")).and_then(|i| tokens.get(i + 1)).and_then(|t| t.text.parse().ok());
+    crucible_engine::scan_plugins(&probe, tokens.iter().any(|t| t.is("--all")), timeout)
 }
 
 /// Plugins must be loaded, asked for their settings and shown on the main thread, and their
@@ -342,7 +342,7 @@ fn cli_tool() -> Result<PathBuf, DawError> {
 /// logs (this one included) into a file on the Desktop, or in the folder asked for. The engine
 /// is not held while it works.
 fn report(shared: &Shared, out: Option<PathBuf>) -> Result<Reply, DawError> {
-    shared.engine().execute(&["log.snapshot".to_string()])?;
+    shared.engine().execute(&["log.snapshot".into()])?;
     let tool = cli_tool()?;
     let mut cmd = diag::quiet_command(&tool);
     cmd.args(["--json", "report", "--no-plugins"]);
@@ -424,7 +424,7 @@ fn main() {
                 // A command that is waiting for this thread gives up, so the engine comes free.
                 Engine::closing();
                 let shared = app.state::<Shared>();
-                let _ = shared.engine().execute(&["transport.stop".to_string()]);
+                let _ = shared.engine().execute(&["transport.stop".into()]);
                 shared.engine().close();
                 diag::finish(Ok(()));
             }

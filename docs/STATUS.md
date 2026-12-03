@@ -2,11 +2,15 @@
 
 Update this file at the end of every session. Keep it short. Newest log entry on top.
 
-## Where things stand (as of 2026-11-29)
+## Where things stand (as of 2026-12-03)
 
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **Committed, not released (2026-12-03):** the sound-and-code review's fixes: the rate converter
+  now keeps the top octave (192 to 48 kHz was 15 dB down at 20 kHz), and list A1-A9 (NaN no longer
+  silences the mix, audio-thread panics are caught, changed files are refused, Save as undoes
+  itself on failure, and smaller ones). `docs/reviews/2026-12-03-sound-and-code-review.md`.
 - **Released: 0.0.8** on GitHub (`v0.0.8`, pre-release, 2026-11-30; see the session log for
   commit and checks; never installed). D-049: imported audio is used where it is, never copied;
   missing files are red and found by a double-click; Save as can copy the audio in. Project
@@ -148,6 +152,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
+| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A fixed and committed) | D1 audio positions in samples before input recording? D2 convert impulse responses at another rate? D3-D8 when? |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
@@ -314,6 +319,34 @@ Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DS
 
 ## Session log
 
+### 2026-12-03, later: fixing list A (Claude Opus 5.5)
+
+His word: "Fix list A now, then commit" (commit only, no push, no release).
+- **Done, one commit with the converter fix (F1):** all of A1-A9; what each fix is and its test
+  are in the review file's list A table. New codes W4015 (plugin gave NaN) and E5028 (file changed
+  since placed); `docs/11-error-codes.md` regenerated. A9 added `command::Token` (word + quoted):
+  every front end now passes tokens, and logged command lines re-quote quoted words.
+- **Verified by machine:** 108 unit tests (5 new for list A; the A1 and A4 tests were seen failing
+  without their fix), clippy clean, tsc clean, window test 128/128 on three runs (the first run after the
+  build had 1 failure that was not captured; treat as a flake to watch).
+- **Not verified:** anything by ear or on his hardware. A2 (panic caught) is tested on the
+  wrapper, not on a real ASIO or exclusive stream. A6 matters only on ARM.
+- Not released: the next version bump carries this.
+
+### 2026-12-03: sound and code review (Claude Opus 5.5)
+
+- His ask: a full check that nothing alters the audio, and of the code against Carmack's
+  principles (he pasted a sample-rate discussion with another AI: no instructions in it).
+  Findings in `docs/reviews/2026-12-03-sound-and-code-review.md`.
+- **Fixed, not committed:** the rate converter lost up to 15 dB at 20 kHz going from 192 to
+  48 kHz (rubato `Fft::new` splits chunks for low delay); now one FFT per chunk, flat to 23 kHz.
+  Two new tests fail on the old setting. 103 unit tests, clippy clean. No window change.
+- Waiting on him: fix list A1-A9 (NaN latch, panic containment, export trusting changed files,
+  failed Save as, queue ordering, and smaller ones) and decisions D1-D8 (audio positions in
+  samples before input recording; IR conversion; read-ahead; flush-to-zero; lints).
+- Lesson: a `git stash` round-trip lost the working fix for a moment (restored from the stash).
+  Compare against old code with a scratch copy, not stash.
+
 ### 2026-11-30: 0.0.8 released, linked audio (Claude Opus 5.5)
 
 - At his word ("Push the linked files changes as 0.0.8"): D-049 released as `v0.0.8`.
@@ -321,8 +354,10 @@ Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DS
   that had gone away would have stalled every Play. The "was it there" answers moved from
   `Engine::found` into `Sources` (shared with the mixers); playback and the IR Reverb trust them,
   an export looks again. Test: a file put back is not looked for by playback until reopened.
-- Verified by machine: 101 unit tests, clippy clean; window test on the release build (see the
-  release line below). Not verified: his share, his files, anything by hand.
+- Verified by machine: 101 unit tests, clippy clean; commit `4986e14`, built from it (log header
+  names it), window test 128 of 128 on that build, tag `v0.0.8` pushed, pre-release with the
+  `.msi`, anonymous download hash matched (`146fe464…`). This STATUS edit is after the commit,
+  not committed. Not verified: his share, his files, anything by hand.
 - Test sheet: `docs/test-reports/2026-11-30-0.0.8-linked-audio.md` (6 steps).
 
 ### 2026-11-29, evening: 0.0.7 released; audio used where it is (Claude Opus 5.5)

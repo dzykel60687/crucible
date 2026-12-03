@@ -92,6 +92,9 @@ pub struct Counters {
     pub blocks: AtomicU64,
     /// MIDI messages lost: more arrived while the plugin was busy than could be kept for it.
     pub lost_midi: AtomicU64,
+    /// Samples the plugin gave that were not numbers (NaN or infinity), made silence before they
+    /// could reach an effect and silence the whole mix (review 2026-12-03, A1).
+    pub bad: AtomicU64,
     /// The plugin's settings were changed from its own window since this was last cleared.
     pub touched: AtomicBool,
     /// The plugin was taken down: its audio halves make silence.
@@ -406,6 +409,16 @@ impl Processor {
                 let out = &self.buf.outputs;
                 l[at..at + k].copy_from_slice(&out[0][..k]);
                 r[at..at + k].copy_from_slice(&out.get(1).unwrap_or(&out[0])[..k]);
+                let mut bad = 0;
+                for v in l[at..at + k].iter_mut().chain(r[at..at + k].iter_mut()) {
+                    if !v.is_finite() {
+                        *v = 0.0;
+                        bad += 1;
+                    }
+                }
+                if bad > 0 {
+                    self.counters.bad.fetch_add(bad, Relaxed);
+                }
             } else {
                 self.counters.failed.fetch_add(1, Relaxed);
                 ok = false;

@@ -224,6 +224,7 @@ impl CpalOutput {
     fn open(asio: bool, req: &OutputRequest, callback: OutputCallback) -> Result<(CpalOutput, OpenedOutput), DawError> {
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let callback = crate::guarded(callback, failure.clone());
         let stats = Arc::new(CpalStats::default());
         let (ready_tx, ready_rx) = mpsc::channel::<Result<OpenedOutput, DawError>>();
         let (stop_t, failure_t, stats_t, req_t) = (stop.clone(), failure.clone(), stats.clone(), req.clone());

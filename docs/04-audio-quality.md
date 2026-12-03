@@ -55,6 +55,7 @@ nothing has been played through a device yet.
 | Device conversion is exact | Every 16-bit value and a sweep of 24-bit values, as import produces them, reach the device unchanged (16, 24-in-32, 32-bit int) | Pass (`convert.rs`). Before this date output scaled by 2^n - 1 and lost the last bit of loud samples |
 | Block size does not change the sound | Effects give identical output for blocks of 1, 64, 256, 480 and 4,096 samples, including the moment they go idle after a tail | Pass. Before this date they differed below -150 dBFS near the end of a tail |
 | The callback allocates nothing | Counted | Pass |
+| Rate conversion keeps the top octave (added 2026-12-03) | A 20 kHz sine converted between 44.1, 48, 96, 176.4 and 192 kHz is within -120 dB of the ideal; a tone above the new Nyquist is under -120 dB | Pass since 2026-12-03. Before, 192 to 48 kHz lost 15 dB at 20 kHz (`docs/reviews/2026-12-03-sound-and-code-review.md`) |
 
 Shared mode is the exception to all of this: Windows mixes and converts the stream itself. The
 transport says so every time it has to fall back to shared mode.
