@@ -1063,6 +1063,44 @@ impl Voice {
     }
 }
 
+/// A strip's gain per side, as f32 bits, where a fader drag reaches the running mixers without a
+/// new mixer being built (review D10). `render` reads it once a block and ramps to it.
+pub(crate) struct Level {
+    pub track: u32,
+    out: [std::sync::atomic::AtomicU32; 2],
+}
+
+impl Level {
+    fn new(track: u32, out: (f32, f32)) -> Arc<Level> {
+        Arc::new(Level { track, out: [out.0.to_bits().into(), out.1.to_bits().into()] })
+    }
+    pub(crate) fn set(&self, out: (f32, f32)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.out[0].store(out.0.to_bits(), Relaxed);
+        self.out[1].store(out.1.to_bits(), Relaxed);
+    }
+    fn get(&self) -> (f32, f32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (f32::from_bits(self.out[0].load(Relaxed)), f32::from_bits(self.out[1].load(Relaxed)))
+    }
+}
+
+/// How long a changed gain or pan takes to arrive, so a fader move never steps (review D10).
+const RAMP_SECONDS: f64 = 0.005;
+
+/// That time in frames.
+pub(crate) fn ramp_frames(rate: u32) -> u32 {
+    (RAMP_SECONDS * f64::from(rate)).round() as u32
+}
+
+/// A track's gain x pan x master per side, as the mix applies it. Silenced tracks are 0.
+pub(crate) fn strip_out(p: &Project, t: &crucible_project::Track, any_solo: bool) -> (f32, f32) {
+    let audible = !t.mute && (!any_solo || t.solo);
+    let (l, r) = pan_gains(t.pan);
+    let g = if audible { gain(t.gain_db) * gain(p.master_gain_db) } else { 0.0 };
+    (g * l, g * r)
+}
+
 /// One audible track: its clips (a range of `Mixer::voices`), its effects, its gain and pan.
 struct Strip {
     /// The track's id, for meters.
@@ -1074,8 +1112,13 @@ struct Strip {
     ids: Vec<(u32, bool)>,
     /// Loudest sample on each side since the meters were last read.
     pub(crate) peak: (f32, f32),
-    /// Track gain x pan x master, per side.
-    out: (f32, f32),
+    /// Track gain x pan x master, per side: where it is headed (shared with the engine, which
+    /// moves it while a fader is dragged), what `render` last read there, and what is applied
+    /// now. `ramp` frames remain of the way from `now` to `aim` (review D10).
+    level: Arc<Level>,
+    aim: (f32, f32),
+    now: (f32, f32),
+    ramp: u32,
     buf: (Vec<f32>, Vec<f32>),
     /// Samples the effects keep sounding after the last clip ends.
     tail: u64,
@@ -1085,6 +1128,43 @@ struct Strip {
     inst_end: u64,
     /// Where the audio thread leaves this track's level for the meters (live strips only).
     meter: Option<Arc<crate::rack::Meter>>,
+    /// Its effects may run on a mixing thread (review D12): it has some, and no instrument (a
+    /// plugin is only ever called from the thread that mixes).
+    crewed: bool,
+}
+
+impl Strip {
+    /// The part of a block that is the track's own business, once its clips or its instrument
+    /// have filled its buffer: its effects. Touches nothing outside the strip, so strips can do
+    /// this side by side on several threads.
+    fn process(&mut self, start: u64, n: usize) {
+        let (tl, tr) = (&mut self.buf.0[..n], &mut self.buf.1[..n]);
+        // Only numbers reach the effects (review 2026-12-03, A1): a NaN or infinity from a float
+        // file would stick in an effect's state for good and silence the whole mix. Plugins are
+        // cleaned (and counted) where their sound comes out. Finite samples are untouched.
+        for v in tl.iter_mut().chain(tr.iter_mut()) {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        for e in &mut self.effects {
+            e.process(start, tl, tr);
+        }
+    }
+}
+
+/// The strips of a mixer, handed to its crew for one block. Each job touches one strip and no
+/// two jobs the same one.
+struct Strips(*mut Strip);
+// SAFETY: see `render`: every strip is reached by exactly one thread during a round.
+unsafe impl Sync for Strips {}
+
+impl Strips {
+    /// Strip `i`. The caller makes sure no other thread has the same one.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn at(&self, i: usize) -> &mut Strip {
+        unsafe { &mut *self.0.add(i) }
+    }
 }
 
 /// Which tracks a mixer is for.
@@ -1113,6 +1193,15 @@ pub(crate) struct Mixer {
     pub voices: Vec<Voice>,
     strips: Vec<Strip>,
     block: usize,
+    /// The master, summed in 64-bit and rounded to 32-bit once (review D11).
+    sum: (Vec<f64>, Vec<f64>),
+    /// Frames a changed gain takes to arrive.
+    ramp: u32,
+    /// The threads that share out the tracks' effects (review D12), where the owner gave it
+    /// some: playback's feeder and an export do; the device's callback never.
+    pub crew: Option<crate::crew::Crew>,
+    /// Which strips' effects the crew may take.
+    shared: Vec<u16>,
     pub live: LiveIn,
     /// Mixers the audio thread is done with are strung together here until another thread
     /// frees them (`play.rs`): the audio thread itself never frees memory.
@@ -1214,23 +1303,30 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
             ids.push((f.id, same));
         }
         let tail = effects.iter().map(|e| e.tail()).sum();
-        let (l, r) = pan_gains(t.pan);
-        let g = if audible { gain(t.gain_db) * gain(p.master_gain_db) } else { 0.0 };
+        let out = strip_out(p, t, any_solo);
         let inst_end = inst.as_ref().map_or(0, |i| i.end(p.sample_rate));
         let meter = (part == Part::Live).then(|| Arc::new(crate::rack::Meter { track: t.id, peak: Default::default() }));
-        strips.push(Strip { track: t.id, voices: first..voices.len(), effects, ids, peak: (0.0, 0.0), out: (g * l, g * r), buf: (vec![0.0; block], vec![0.0; block]), tail, inst, inst_end, meter });
+        let crewed = !effects.is_empty() && inst.is_none();
+        strips.push(Strip { track: t.id, voices: first..voices.len(), effects, ids, peak: (0.0, 0.0), level: Level::new(t.id, out), aim: out, now: out, ramp: 0, buf: (vec![0.0; block], vec![0.0; block]), tail, inst, inst_end, meter, crewed });
     }
-    Ok(Mixer { voices, strips, block, live: LiveIn { rolling: part == Part::All, keys: Vec::with_capacity(256) }, next: None })
+    let ramp = ramp_frames(p.sample_rate);
+    let shared = strips.iter().enumerate().filter(|(_, s)| s.crewed).map(|(i, _)| i as u16).collect();
+    Ok(Mixer { voices, strips, block, sum: (vec![0.0; block], vec![0.0; block]), ramp, crew: None, shared, live: LiveIn { rolling: part == Part::All, keys: Vec::with_capacity(256) }, next: None })
 }
 
 impl Mixer {
     /// A mixer with nothing in it: what the audio thread holds before the first real one.
     pub(crate) fn empty() -> Mixer {
-        Mixer { voices: Vec::new(), strips: Vec::new(), block: 0, live: LiveIn::default(), next: None }
+        Mixer { voices: Vec::new(), strips: Vec::new(), block: 0, sum: (Vec::new(), Vec::new()), ramp: 0, crew: None, shared: Vec::new(), live: LiveIn::default(), next: None }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.strips.is_empty()
+    }
+
+    /// Each strip's level, for the engine to move while a fader is dragged.
+    pub(crate) fn levels(&self) -> Vec<Arc<Level>> {
+        self.strips.iter().map(|s| s.level.clone()).collect()
     }
 
     /// The live strips' meters, for whoever shows them.
@@ -1265,7 +1361,17 @@ impl Mixer {
     /// replaces. An unchanged effect moves over whole; a changed one was built fresh and adopts
     /// the old one's sound. Pointer swaps only.
     pub(crate) fn inherit(&mut self, old: &mut Mixer) {
+        let ramp = self.ramp.max(1);
+        if self.crew.is_none() {
+            self.crew = old.crew.take(); // the mixing threads carry on with the new mixer
+        }
         for s in &mut self.strips {
+            // The gain carries on from where the old mixer had it, and glides to the new one.
+            if let Some(o) = old.strips.iter().find(|o| o.track == s.track)
+                && o.now != s.aim
+            {
+                (s.now, s.ramp) = (o.now, ramp);
+            }
             for (k, (id, stand_in)) in s.ids.iter_mut().enumerate() {
                 let Some((o, j)) = old.strips.iter_mut().find_map(|o| o.ids.iter().position(|i| i.0 == *id).map(|j| (o, j))) else { continue };
                 if *stand_in {
@@ -1319,13 +1425,19 @@ pub(crate) fn render(
     scratch: (&mut [f32], &mut [f32]),
     mut fetch: impl FnMut(usize, u64, &mut [f32], &mut [f32]) -> Result<(), DawError>,
 ) -> Result<(), DawError> {
+    // Denormals are zero while mixing, plugins included (review D4): on the feeder, in the
+    // device's callback and in an export alike, so all three still give the same samples.
+    let _no_denormals = crucible_dsp::denormal::NoDenormals::new();
     let n = left.len();
     debug_assert!(n <= m.block);
-    left.fill(0.0);
-    right.fill(0.0);
     let end = start + n as u64;
-    let Mixer { voices, strips, live, .. } = m;
-    for s in strips {
+    let Mixer { voices, strips, live, sum, ramp, crew, shared, .. } = m;
+    let (ml, mr) = (&mut sum.0[..n], &mut sum.1[..n]);
+    ml.fill(0.0);
+    mr.fill(0.0);
+    // 1. What each track plays goes into its buffer, on this thread: it owns the open files, and
+    //    a plugin is only ever called from the thread that mixes.
+    for s in strips.iter_mut() {
         let (tl, tr) = (&mut s.buf.0[..n], &mut s.buf.1[..n]);
         tl.fill(0.0);
         tr.fill(0.0);
@@ -1356,27 +1468,63 @@ pub(crate) fn render(
                 }
             }
         }
-        // Only numbers reach the effects (review 2026-12-03, A1): a NaN or infinity from a float
-        // file would stick in an effect's state for good and silence the whole mix. Plugins are
-        // cleaned (and counted) where their sound comes out. Finite samples are untouched.
-        for v in tl.iter_mut().chain(tr.iter_mut()) {
-            if !v.is_finite() {
-                *v = 0.0;
+    }
+    // 2. Each track's effects. With a crew and more than one track for it, side by side on
+    //    several threads (review D12); the rest, and everything when there is no crew, here.
+    match crew.as_ref().filter(|_| shared.len() >= 2) {
+        Some(crew) => {
+            let (all, count) = (Strips(strips.as_mut_ptr()), strips.len());
+            // SAFETY: `shared` lists each crewed strip once, so no two jobs reach the same strip;
+            // `meanwhile` reaches only the strips that are not crewed; and `strips` itself is
+            // not used again until `run` has returned, which it does only when every job is done.
+            let ok = crew.run(shared.len(), &|k| unsafe { all.at(usize::from(shared[k])) }.process(start, n), || {
+                for i in 0..count {
+                    let s = unsafe { all.at(i) };
+                    if !s.crewed {
+                        s.process(start, n);
+                    }
+                }
+            });
+            if !ok {
+                return Err(DawError::new(Code::Panic, "an effect failed on a mixing thread; the log has the place"));
             }
         }
-        for e in &mut s.effects {
-            e.process(start, tl, tr);
+        None => strips.iter_mut().for_each(|s| s.process(start, n)),
+    }
+    // 3. Gain and pan, then the master, track by track in the project's order: the sum does not
+    //    depend on which thread finished first.
+    for s in strips.iter_mut() {
+        let (tl, tr) = (&s.buf.0[..n], &s.buf.1[..n]);
+        // Where the fader is now. A new value is reached over a few milliseconds, never in one
+        // step (review D10). An export's gains never move, so it takes the plain path below.
+        let aim = s.level.get();
+        if aim != s.aim {
+            (s.aim, s.ramp) = (aim, (*ramp).max(1));
         }
         let (mut pl, mut pr) = s.peak;
         for j in 0..n {
-            // An effect's own fault stays on its track instead of reaching the master.
-            let (a, b) = (finite(tl[j]) * s.out.0, finite(tr[j]) * s.out.1);
-            left[j] += a;
-            right[j] += b;
-            pl = pl.max(a.abs());
-            pr = pr.max(b.abs());
+            if s.ramp > 0 {
+                let left_to_go = s.ramp as f32;
+                s.now.0 += (s.aim.0 - s.now.0) / left_to_go;
+                s.now.1 += (s.aim.1 - s.now.1) / left_to_go;
+                s.ramp -= 1;
+                if s.ramp == 0 {
+                    s.now = s.aim;
+                }
+            }
+            // An effect's own fault stays on its track instead of reaching the master. The
+            // product of two 32-bit floats is exact in 64 bits, and so is every track's share
+            // of the master until it is rounded once at the end (review D11).
+            let (a, b) = (f64::from(finite(tl[j])) * f64::from(s.now.0), f64::from(finite(tr[j])) * f64::from(s.now.1));
+            ml[j] += a;
+            mr[j] += b;
+            pl = pl.max(a.abs() as f32);
+            pr = pr.max(b.abs() as f32);
         }
         s.peak = (pl, pr);
+    }
+    for j in 0..n {
+        (left[j], right[j]) = (ml[j] as f32, mr[j] as f32);
     }
     Ok(())
 }
@@ -1579,6 +1727,8 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     };
     let fpt = p.frames_per_tick();
     let mut m = mixer_for(p, BLOCK, None, &e.sources, Part::All, Some(&e.rack))?;
+    // The tracks' effects on several cores (review D12): the same samples, sooner.
+    m.crew = crate::crew::Crew::new(crate::crew::hands(), false);
     let start = (super::clips::ticks(a.number("start").unwrap_or(0.0))?.max(0) as f64 * fpt).round() as u64;
     let mut end = match a.number("end") {
         Some(b) => (super::clips::ticks(b)? as f64 * fpt).round() as u64,
@@ -2387,6 +2537,92 @@ mod tests {
         run(&mut e, &format!("project.export \"{}\" --bits 24", out.display())).unwrap();
         assert_eq!(ints(&out), ints(&cd), "at its own rate the file plays untouched");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review D4: denormals are zero while mixing, so a tail decaying into them (ours or a
+    /// plugin's) cannot make the processor crawl. The visible cost: a sample below about
+    /// 1.2e-38 (−758 dBFS) in a 32-bit float file plays as zero. Everything else is untouched,
+    /// and the thread that exported has its own setting back afterwards.
+    #[test]
+    fn denormals_are_flushed_while_mixing_and_only_then() {
+        let (mut e, dir, inp) = project("denormal");
+        let tiny = f32::from_bits(0x0000_4000); // about 2.3e-41
+        let f = inp.join("tiny.wav");
+        wav(&f, 48_000, 1, "32f", &[0.25, tiny, -tiny, 1.0e-30, f32::MIN_POSITIVE, 0.25]);
+        import_place(&mut e, &f, "Gtr", 0.0);
+        let out = dir.join("x.wav");
+        assert!(!crucible_dsp::denormal::NoDenormals::active());
+        run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
+        assert!(!crucible_dsp::denormal::NoDenormals::active(), "the exporting thread got its setting back");
+        let left: Vec<u32> = floats(&out).chunks(2).take(6).map(|s| s[0].to_bits()).collect();
+        assert_eq!(left, [0.25f32, 0.0, 0.0, 1.0e-30, f32::MIN_POSITIVE, 0.25].map(f32::to_bits), "only the two denormals became zero");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Review D11: the master is summed in 64-bit and rounded to 32-bit once. Four tracks: one at
+    /// 0.5, three a quarter of its last bit each. Added one by one in 32-bit, each small one is
+    /// rounded away and the sum stays 0.5; together they are three quarters of a bit, which
+    /// rounds up. One track alone still comes out exactly as it went in.
+    #[test]
+    fn the_master_is_summed_in_64_bit() {
+        let (mut e, dir, inp) = project("sum64");
+        let (big, small) = (inp.join("big.wav"), inp.join("small.wav"));
+        wav(&big, 48_000, 1, "32f", &[0.5; 64]);
+        wav(&small, 48_000, 1, "32f", &[2.0f32.powi(-26); 64]);
+        import_place(&mut e, &big, "Gtr", 0.0);
+        let out = dir.join("x.wav");
+        run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
+        assert_eq!(floats(&out)[0], 0.5, "one track at unity: exact");
+        for name in ["B", "C", "D"] {
+            run(&mut e, &format!("track.add {name}")).unwrap();
+            import_place(&mut e, &small, name, 0.0);
+        }
+        run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
+        let got = floats(&out)[0];
+        let in_32_bit = ((0.5f32 + 2.0f32.powi(-26)) + 2.0f32.powi(-26)) + 2.0f32.powi(-26);
+        assert_eq!(in_32_bit, 0.5, "added one at a time in 32-bit, the small tracks vanish");
+        assert_eq!(got, 0.5 + 2.0f32.powi(-24), "summed in 64-bit they count");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Review D12: the tracks' effects run on several threads. Which thread mixes which track
+    /// must never show: an export with no extra threads, with one and with five is the same
+    /// file, sample for sample, and so is a second run with the same number.
+    #[test]
+    fn an_export_is_the_same_samples_on_any_number_of_threads() {
+        let (mut e, dir, inp) = project("threads");
+        let ir = inp.join("ir.wav");
+        let mut x = Xorshift(11);
+        let h: Vec<f32> = (0..4_800).map(|k| (x.unit() - 0.5) * (-(k as f32) / 900.0).exp()).collect();
+        wav(&ir, 48_000, 1, "32f", &h);
+        for (k, name) in ["Gtr", "B", "C", "D", "E", "F", "G"].into_iter().enumerate() {
+            if k > 0 {
+                run(&mut e, &format!("track.add {name}")).unwrap();
+            }
+            let f = inp.join(format!("{name}.wav"));
+            let mut x = Xorshift(100 + k as u64);
+            wav(&f, 48_000, 2, "24", &(0..2 * 9_000).map(|_| (x.unit() - 0.5) * 0.4).collect::<Vec<f32>>());
+            import_place(&mut e, &f, name, k as f64 * 0.25);
+            run(&mut e, &format!("track.pan {name} {}; track.gain {name} {}", k as i32 * 25 - 75, -(k as f64) * 1.5)).unwrap();
+            match k % 3 {
+                0 => drop(run(&mut e, &format!("fx.add {name} reverb; fx.add {name} echo")).unwrap()),
+                1 => drop(run(&mut e, &format!("fx.add {name} irreverb; fx.file {name} 1 \"{}\"", ir.display())).unwrap()),
+                _ => {} // no effects: stays on the exporting thread
+            }
+        }
+        let out = dir.join("x.wav");
+        let mut export = |hands: usize| {
+            crate::crew::force(hands);
+            run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
+            floats(&out).iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+        };
+        let alone = export(0);
+        assert!(alone.iter().filter(|b| **b != 0).count() > 10_000, "the export has sound in it");
+        for hands in [1, 5, 5, 2] {
+            assert!(export(hands) == alone, "with {hands} more threads the export differs");
+        }
+        crate::crew::force(usize::MAX);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     fn sine_stereo(rate: f64, hz: f64, frames: usize) -> Vec<f32> {

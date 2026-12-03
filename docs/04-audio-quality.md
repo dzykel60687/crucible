@@ -16,6 +16,7 @@ by accident, and in putting the translation tools where they are seen.
 2. **No hidden processing.** No automatic normalising, limiting, dithering or gain change.
    Anything that alters samples is something the user switched on and can see.
 3. **Unity is exact.** A track at 0 dB, centre pan, no plugins, passes samples through unchanged.
+   One stated exception (D-052): a sample below 1.2e-38 in a 32-bit float file plays as zero.
 4. **Recording stores what the driver delivers.** Same bit depth, no dither, no gain. Default 24-bit WAV.
 5. **One render path.** Export runs the same code as playback. See `02-architecture.md`.
 6. **Exclusive device access for real work.** ASIO, or WASAPI exclusive mode. Windows' shared
@@ -58,6 +59,10 @@ nothing has been played through a device yet.
 | Rate conversion keeps the top octave (added 2026-12-03) | A 20 kHz sine converted between 44.1, 48, 96, 176.4 and 192 kHz is within -120 dB of the ideal; a tone above the new Nyquist is under -120 dB | Pass since 2026-12-03. Before, 192 to 48 kHz lost 15 dB at 20 kHz (`docs/reviews/2026-12-03-sound-and-code-review.md`) |
 | Audio lands on its exact frame (added 2026-12-03, D-050) | A click placed at a given frame plays at that frame at 20 BPM/192 kHz, 133.7 BPM/44.1 kHz and 999 BPM/48 kHz; a clip trimmed at odd frames keeps every frame through nine tempo changes, and returns to an identical export | Pass since 2026-12-03. Before, positions fell on a 25 to 600 frame grid and tempo changes re-rounded audio windows |
 | A converted impulse response sounds the same (added 2026-12-03, D-051) | IR Reverb, Normalise off and on, a 48 kHz IR in a 96 kHz project (converted with the person's yes) gives the same level as in a 48 kHz project, within 0.05 dB | Pass. Without the level correction it was 6.03 dB louder; with Normalise on, 3.03 dB until review D9 counted its energy per second |
+| Denormals are zero while mixing, and only then (added 2026-12-03, D-052) | A 32-bit float file with two denormal samples among normal ones exports with exactly those two as zero; the exporting thread has its own setting back afterwards | Pass. Without the guard the denormals pass through. The stated cost: samples below 1.2e-38 (−758 dBFS) play as zero |
+| The master is summed in 64-bit (added 2026-12-03, D-054) | One track at 0.5 and three at a quarter of its last bit: the export holds 0.5 plus one bit, where adding them one by one in 32-bit gives 0.5. One track alone is still exact | Pass |
+| The same samples on any number of threads (added 2026-12-03, D-055) | Seven tracks with Reverb, Echo and IR Reverb: an export with 0, 1, 2 and 5 extra mixing threads is the same file bit for bit, twice in a row | Pass |
+| A fader move glides (added 2026-12-03, D-053) | A gain and pan change during playback: before it the old export exactly, then 5 ms in which no sample leaves the path between old and new, then the new export exactly; a dragged fader builds no new mixer | Pass. Before, the gain changed in one step |
 
 Shared mode is the exception to all of this: Windows mixes and converts the stream itself. The
 transport says so every time it has to fall back to shared mode.

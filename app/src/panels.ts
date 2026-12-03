@@ -3,7 +3,7 @@ import { tp } from './transport'
 import { clipPeaks, levelAt } from './wave'
 import { icon } from './icons'
 import { effectMenu, fxLabel, openEffectEditor, openEffectPicker } from './effects'
-import { bpb, changed, clip, dbToPos, dragNumber, esc, faderDrag, fmtDb, fmtPan, inlineEdit, run, state, toggleMute, toggleSolo, ui, type Tab } from './store'
+import { bpb, changed, clip, dbToPos, dragNumber, esc, faderDrag, fmtDb, fmtPan, inlineEdit, liveDrag, run, state, toggleMute, toggleSolo, ui, type Tab } from './store'
 import { trackColor } from './timeline'
 import { beats, PPQ, q, type Clip, type Track } from './engine'
 
@@ -97,7 +97,7 @@ function strip(t: Track | null): HTMLElement {
   el.onclick = () => { if (t && ui.selTrack !== t.id) { ui.selTrack = t.id; changed() } }
   meterCanvases.set(id, el.querySelector('canvas')!)
 
-  // fader: absolute position, command on release
+  // fader: heard while it is dragged (review D10); the release is the undo step
   // The cap's place comes from a CSS variable, so it is right in the very first frame. Placing it
   // a frame late made every cap jump whenever the mixer was redrawn (found 2026-11-25).
   const fader = el.querySelector<HTMLElement>('.fader')!, dbEl = el.querySelector<HTMLElement>('.db')!
@@ -106,7 +106,7 @@ function strip(t: Track | null): HTMLElement {
     dbEl.textContent = `${fmtDb(db)} dB`
   }
   const target = t ? `track.gain #${t.id}` : 'master.gain'
-  faderDrag(fader, 'y', () => gain, place, (db) => run(`${target} ${db}`))
+  faderDrag(fader, 'y', () => gain, place, (db) => `${target} ${db}`)
   // The number under the fader: click it and type the exact value.
   dbEl.style.cursor = 'text'
   dbEl.addEventListener('click', () => inlineEdit(dbEl, fmtDb(gain), (v) => run(`${target} ${q(v.replace(/\s*db$/i, ''))}`)))
@@ -129,10 +129,12 @@ function strip(t: Track | null): HTMLElement {
       try { knob.setPointerCapture(e.pointerId) } catch { /* synthetic event */ }
       const y0 = e.clientY, p0 = t.pan
       p = p0 // a plain click must not resend a value left over from an earlier drag
-      const mv = (m: PointerEvent) => { p = Math.max(-1, Math.min(1, p0 + (y0 - m.clientY) / 120 * (m.shiftKey ? 0.1 : 1))); drawKnob(p) }
+      // Heard while it turns (review D10); the release is the undo step.
+      const live = liveDrag((v) => `track.pan #${t.id} ${v}`)
+      const mv = (m: PointerEvent) => { p = Math.max(-1, Math.min(1, p0 + (y0 - m.clientY) / 120 * (m.shiftKey ? 0.1 : 1))); drawKnob(p); live.move(Math.round(p * 100)) }
       const up = () => {
         knob.removeEventListener('pointermove', mv); knob.removeEventListener('pointerup', up); knob.removeEventListener('pointercancel', up)
-        if (Math.round(p * 100) !== Math.round(p0 * 100)) run(`track.pan #${t.id} ${Math.round(p * 100)}`)
+        if (Math.round(p * 100) !== Math.round(p0 * 100) || live.moved()) void live.end(Math.round(p * 100))
       }
       knob.addEventListener('pointermove', mv); knob.addEventListener('pointerup', up); knob.addEventListener('pointercancel', up)
     })

@@ -1215,6 +1215,83 @@ not look at them: a 48 kHz project with a 48 kHz IR changed to 96 kHz stopped Pl
   the same level at every other rate. Web Audio's ConvolverNode corrects for the rate the same
   way. The same test now runs with Normalise on and off; on, it fails by 3.03 dB without the fix.
 
+## D-052. Denormals are zero while mixing. *Decided by Dzyan 2026-12-03 ("Go", review D4); the details are Claude's.*
+
+A number below about 1.2e-38 is handled by the processor on a slow path. A reverb or filter tail
+decaying towards silence passes through that range, and so can a plugin's, so the load jumps
+just as the music goes quiet (`12-known-daw-problems.md` P11).
+
+- `render` holds `crucible_dsp::denormal::NoDenormals` for each block: flush-to-zero and
+  denormals-are-zero on x86-64, flush-to-zero on 64-bit ARM, the pair JUCE's `ScopedNoDenormals`
+  sets. The same function mixes for the feeder, the device's callback and an export, so all
+  three still give the same samples. The mixing crew's threads (D-055) hold it for life. The
+  thread's own setting is put back after each block: a driver's thread is left as it was found.
+- The cost, stated: a sample below about 1.2e-38 (−758 dBFS) in a 32-bit float file plays as
+  zero. A 16 or 24-bit file never holds one. Everything else is untouched (test
+  `denormals_are_flushed_while_mixing_and_only_then`, which fails without the guard).
+- A processor switch, not an operating-system one: no seam crate involved.
+
+## D-053. A fader is heard while it is dragged; the drag is one undo step. *Decided by Dzyan 2026-12-03 ("Go", review D10); the details are Claude's.*
+
+Faders and pan knobs sent one command on release, so the sound did not follow the hand, and the
+new gain arrived in one step that could click (`12-known-daw-problems.md` R9). Extends D-022,
+where a drag's final value was the only command.
+
+- While dragging, the window sends the same command with `--drag` (`track.gain`, `track.pan`,
+  `master.gain`): at most one on its way, always the newest value. The engine applies each at
+  once. All of a drag is one undo step, and the history, the journal and the log get one line,
+  from the command that ends the drag (the same one without `--drag`) or, if the window never
+  sends it, from whatever command comes next. Dragged away and back: no undo step.
+- A gain or pan change no longer builds a new mixer: each strip's gain sits in a shared cell
+  (`audio::Level`) that the engine writes and `render` reads once a block. No file is reopened.
+- A changed gain is reached over 5 ms in a straight line, never in one step; also when a new
+  mixer takes over after any other edit, and when an instrument track is muted. An export's
+  gains never move, so its samples are unchanged.
+- Not done: effect sliders (a changed setting rebuilds the effect; STATUS next step 2), mute and
+  solo of audio tracks (the track leaves the mixer at once), automation (none exists).
+- Tests: `a_fader_drag_is_one_undo_step_and_one_journal_line`,
+  `a_dragged_fader_is_heard_at_once_without_a_new_mixer`, and in the window test a fader dragged
+  during playback: the level drops with the button still down and no mixer is built.
+
+## D-054. The master is summed in 64-bit. *Decided by Dzyan 2026-12-03 ("Go", review D11); the details are Claude's.*
+
+Each track's samples times its gain, and the sum of all tracks, are kept in 64-bit and rounded
+to 32-bit once per sample. The product of two 32-bit floats is exact in 64 bits, so one track at
+any gain gives the same bits as before; with several tracks the rounding error of adding them
+one at a time is gone (test `the_master_is_summed_in_64_bit`: four tracks whose 32-bit sum loses
+three of them).
+
+- What it is not: clips, effects and plugins still work in 32-bit, as Live does. REAPER carries
+  64-bit through its whole mixer. No listening evidence says either is audible
+  (`12-known-daw-problems.md`, cross-check).
+- Playback mixes the audio tracks and the instruments separately and adds the two in 32-bit, as
+  before; an export sums everything in one 64-bit pass.
+
+## D-055. Tracks' effects are mixed on several cores; the device's callback stays alone. *Decided by Dzyan 2026-12-03 ("Go", review D12); the details, and the part left open, are Claude's.*
+
+One thread mixed every track (`12-known-daw-problems.md` R6).
+
+- `render` now works in three steps: each track's clips or instrument into its buffer (the
+  calling thread: it owns the files, and a plugin is only ever called from the thread that
+  mixes); each track's effects; then gain, pan and the master in the project's track order.
+  The middle step is shared out to a crew of threads (`crew.rs`) when the mixer's owner has one
+  and at least two tracks have effects: playback's feeder (at audio priority) and an export do.
+  A crew is the processors less two, seven at most, plus the caller.
+- The result never depends on the threads: an export with 0, 1, 2 and 5 extra threads is the
+  same file bit for bit (test `an_export_is_the_same_samples_on_any_number_of_threads`), and
+  playback still equals the export.
+- Measured on the dev laptop (12 logical processors), 32 tracks each with Reverb and Echo: one
+  thread exports 1.4 times faster than the song plays, the crew 4.1 times (2.9 times the speed).
+  `cargo test --release -p crucible-engine budgets -- --ignored --nocapture`.
+- **Left as it was, on purpose:** the device's callback has no crew, so instruments played live,
+  and their effects, are still mixed on its one thread; and in an export an instrument's plugin
+  and effects stay on the exporting thread. Two ways further, both his call (review D13):
+  (a) the callback hands tracks to the crew and waits for them, as Ardour's process graph does (R6): an exception to the real-time rule's "never waits on another thread";
+  (b) instruments that are not being played from a keyboard are mixed ahead by the feeder, as
+  REAPER's anticipative processing does: the rule stays, but a plugin then changes threads when
+  its track's keyboard button is switched, which needs Keyscape and Omnisphere to agree.
+- A panic in an effect on a crew thread ends the block with E9002 instead of hanging the mix.
+
 ---
 
 ## Facts that decisions rest on, with dates

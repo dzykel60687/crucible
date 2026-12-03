@@ -81,6 +81,7 @@ Getting this wrong is the classic way audio software fails, so it is fixed up fr
 | **Audio** | The driver callback. Runs the render graph. Calls each plugin's `process`. | The real-time rule, below. |
 | **Engine control** | Applies commands, edits the project model, builds new graph snapshots. | Hands snapshots to the audio thread by atomic swap. Never calls into a plugin itself: it asks the main thread. |
 | **Feeder** (built 2026-11-23, D-034) | Playback of everything that is not being played live: runs `audio::render`, clip files and effects included, about 40 ms ahead of the listener into a lock-free queue. | Audio priority, but not the callback: it may read disks and take bursts. The callback only copies from its queue. Tracks played live (M3) will be rendered in the callback instead. |
+| **Mixing crew** (built 2026-12-03, D-055) | The effects of the tracks the feeder or an export is mixing, one track per thread at a time: the processors less two, seven at most. | Audio priority for playback, normal for an export. Never the device's callback, which waits for nobody. Hold `NoDenormals` (D-052), as every thread that mixes does while it mixes. The mix is the same samples with or without them. |
 | **Disk** | Record writer, clip stream reader, waveform peak builder. | Talk to the audio thread only through ring buffers. |
 | **Scanner process** | A separate executable that loads plugins to read their metadata. | If a plugin crashes during a scan, only the scanner dies. |
 

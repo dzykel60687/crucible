@@ -226,14 +226,42 @@ export function inlineEdit(target: HTMLElement, value: string, done: (v: string)
   input.onpointerdown = (e) => e.stopPropagation()
 }
 
+/** A dragged control heard while it moves (review D10). `line(v)` is the command that sets it.
+ *  While dragging, the value goes to the engine with `--drag`: at once, at most one command on
+ *  its way, always the newest value, nothing in the console and no redraw. `end` sends the plain
+ *  command, which closes the drag: the whole of it is one undo step and one console line. */
+export function liveDrag(line: (v: number) => string) {
+  let busy = false, next: number | null = null, sent: number | null = null
+  let idle: Promise<void> = Promise.resolve()
+  const pump = async () => {
+    while (next !== null) {
+      const v = next
+      next = null; sent = v
+      try { state = (await exec(`${line(v)} --drag`)).state } catch { /* the command that ends the drag reports it */ }
+    }
+    busy = false
+  }
+  return {
+    move(v: number) {
+      if (v === (next ?? sent)) return
+      next = v
+      if (!busy) { busy = true; idle = pump() }
+    },
+    moved: () => sent !== null || next !== null,
+    async end(v: number) { next = null; await idle; return run(line(v)) },
+  }
+}
+
 /** A volume fader or slider (Dzyan, 2026-11-29: "way too sensitive, way too easy to drag too
  *  far, and hard to get back to exact value"). The drag moves it relative to where it was and
  *  slowly: the whole travel takes 600 pixels of mouse movement whatever the control's size
  *  (Shift: ten times finer). Values land on tenths of a dB, and 0.0 dB holds within half a dB of
  *  it. The wheel steps half a dB (Shift: a tenth) and sends one command once it stops turning.
- *  Double-click: 0 dB. */
-export function faderDrag(el: HTMLElement, axis: 'x' | 'y', get: () => number, preview: (db: number) => void, commit: (db: number) => void) {
+ *  Double-click: 0 dB. `line(db)` is the command that sets the level; a drag is heard as it moves
+ *  (`liveDrag`). */
+export function faderDrag(el: HTMLElement, axis: 'x' | 'y', get: () => number, preview: (db: number) => void, line: (db: number) => string) {
   const TRAVEL = 600
+  const commit = (db: number) => run(line(db))
   const settle = (db: number, fine: boolean) => { const v = Math.round(db * 10) / 10; return !fine && Math.abs(v) <= 0.5 ? 0 : v }
   el.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return
@@ -241,14 +269,16 @@ export function faderDrag(el: HTMLElement, axis: 'x' | 'y', get: () => number, p
     try { el.setPointerCapture(e.pointerId) } catch { /* synthetic event: the drag still works over the element */ }
     const start = dbToPos(get()), at0 = axis === 'x' ? e.clientX : -e.clientY
     let db = get()
+    const live = liveDrag(line)
     const mv = (m: PointerEvent) => {
       const d = (axis === 'x' ? m.clientX : -m.clientY) - at0
       db = settle(posToDb(Math.min(1, Math.max(0, start + d / (TRAVEL * (m.shiftKey ? 10 : 1))))), m.shiftKey)
       preview(db)
+      live.move(db)
     }
     const up = () => {
       el.removeEventListener('pointermove', mv); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up)
-      if (db !== get()) commit(db)
+      if (db !== get() || live.moved()) void live.end(db)
     }
     el.addEventListener('pointermove', mv); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up)
   })
@@ -265,7 +295,7 @@ export function faderDrag(el: HTMLElement, axis: 'x' | 'y', get: () => number, p
   el.addEventListener('dblclick', (e) => { e.stopPropagation(); commit(0) })
 }
 
-export function dragNumber(el: HTMLElement, get: () => number, opts: { min: number; max: number; perPx: number; step: number; preview: (v: number) => void; commit: (v: number) => void; reset?: number; click?: () => void }) {
+export function dragNumber(el: HTMLElement, get: () => number, opts: { min: number; max: number; perPx: number; step: number; preview: (v: number) => void; commit: (v: number) => void; reset?: number; click?: () => void; /** The command that sets it, for a value heard while it is dragged (`liveDrag`). */ live?: (v: number) => string }) {
   el.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return
     e.preventDefault()
@@ -273,17 +303,20 @@ export function dragNumber(el: HTMLElement, get: () => number, opts: { min: numb
     try { el.setPointerCapture(e.pointerId) } catch { /* synthetic event: the drag still works over the element */ }
     const start = get(), y0 = e.clientY
     let v = start, moved = false
+    const live = opts.live ? liveDrag(opts.live) : null
     const move = (m: PointerEvent) => {
       if (Math.abs(y0 - m.clientY) > 2) moved = true
       const fine = m.shiftKey ? 0.1 : 1
       v = Math.round(Math.min(opts.max, Math.max(opts.min, start + (y0 - m.clientY) * opts.perPx * fine)) / opts.step) * opts.step
       opts.preview(v)
+      if (moved) live?.move(+v.toFixed(6))
     }
     const up = () => {
       el.removeEventListener('pointermove', move)
       el.removeEventListener('pointerup', up)
       el.removeEventListener('pointercancel', up)
       if (!moved) opts.click?.()
+      else if (live?.moved()) void live.end(+v.toFixed(6))
       else if (Math.abs(v - start) > 1e-9) opts.commit(v)
     }
     el.addEventListener('pointermove', move)

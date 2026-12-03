@@ -10,6 +10,7 @@
 
 pub mod convolve;
 pub mod delay;
+pub mod denormal;
 pub mod filter;
 pub mod math;
 pub mod reverb;

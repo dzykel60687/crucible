@@ -194,9 +194,9 @@ function renderHeaders() {
     $('.fx', row).onclick = (e) => { e.stopPropagation(); const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); fxMenu(id, { x: r.left, y: r.bottom + 4 }) }
     const g = $('.gain', row), hf = $('.hfader', row)
     // The slider is the mixer's fader lying down: the same law, the same command, calm to drag.
-    faderDrag(hf, 'x', () => t.gain_db, (db) => { hf.style.setProperty('--p', String(dbToPos(db))); g.textContent = `${fmtDb(db)} dB` }, (db) => run(`track.gain #${id} ${db}`))
+    faderDrag(hf, 'x', () => t.gain_db, (db) => { hf.style.setProperty('--p', String(dbToPos(db))); g.textContent = `${fmtDb(db)} dB` }, (db) => `track.gain #${id} ${db}`)
     // The number: drag it up or down, or click it and type the exact value.
-    dragNumber(g, () => t.gain_db, { min: -60, max: 24, perPx: 0.1, step: 0.1, reset: 0, preview: (v) => (g.textContent = `${fmtDb(v)} dB`), commit: (v) => run(`track.gain #${id} ${+v.toFixed(1)}`),
+    dragNumber(g, () => t.gain_db, { min: -60, max: 24, perPx: 0.1, step: 0.1, reset: 0, preview: (v) => (g.textContent = `${fmtDb(v)} dB`), commit: (v) => run(`track.gain #${id} ${+v.toFixed(1)}`), live: (v) => `track.gain #${id} ${+v.toFixed(1)}`,
       click: () => inlineEdit(g, fmtDb(t.gain_db), (v) => run(`track.gain #${id} ${q(v.replace(/\s*db$/i, ''))}`)) })
   })
   rows.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((b) => (b.onclick = () => addTrack(b.dataset.add as 'audio' | 'instrument')))

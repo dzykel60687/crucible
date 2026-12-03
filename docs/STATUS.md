@@ -7,14 +7,15 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Pushed, not released (2026-12-03):** the sound-and-code review's fixes: the rate converter
-  now keeps the top octave (192 to 48 kHz was 15 dB down at 20 kHz), and list A1-A9 (NaN no longer
-  silences the mix, audio-thread panics are caught, changed files are refused, Save as undoes
-  itself on failure, and smaller ones). `docs/reviews/2026-12-03-sound-and-code-review.md`.
-  Then D1 and D2: ticks fine enough that every sample has its own (D-050, **project format 10**:
-  0.0.8 cannot open a project saved by this build), and impulse responses at another rate
-  converted with a yes, level kept (D-051); D9: IR Reverb's Normalise gives the same level at
-  every project rate.
+- **Released: 0.0.9** on GitHub (`v0.0.9`, pre-release, 2026-12-03; see the session log for the
+  commit and checks; never installed). The sound-and-code review
+  (`docs/reviews/2026-12-03-sound-and-code-review.md`): the rate converter keeps the top octave;
+  list A1-A9; audio lands on its exact sample at any tempo and rate (D-050, **project format 10:
+  0.0.8 cannot open a project saved by 0.0.9**); impulse responses at another rate converted with
+  a yes, level kept, Normalise the same at every rate (D-051); denormals off while mixing (D-052);
+  **faders and pan heard while dragged**, one undo step, 5 ms glide (D-053); the master summed in
+  64-bit (D-054); **the effects of audio tracks mixed on several cores** in playback and export
+  (D-055). Test sheet: `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`.
 - **Released: 0.0.8** on GitHub (`v0.0.8`, pre-release, 2026-11-30; see the session log for
   commit and checks; never installed). D-049: imported audio is used where it is, never copied;
   missing files are red and found by a double-click; Save as can copy the audio in. Project
@@ -156,7 +157,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
-| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2 and D9 done and pushed) | D3-D8, D10-D12 when? (D10: hear faders while dragging; D11: 64-bit summing; D12: tracks on several cores) |
+| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D13: instruments on several cores, (a) or (b)?** (D-055). D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
+| 00a | **Test 0.0.9** (install it; it holds 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
@@ -187,7 +189,8 @@ machine (Q6); GUI feel of mouse editing, the five layouts and the piano roll.
    Then: a metronome and count-in; pitch bend and wheel in clips; plugin delay compensation;
    VST3 effects as inserts (M4).
 2. Playback follow-ups that need no hardware: loop playback; send effect-slider drags as they move
-   (today one command on release) with undo grouping; hold the device open between stop and play.
+   (today one command on release; faders and pan do since 0.0.9, D-053: the same `--drag` and
+   `liveDrag` would serve, but a changed setting rebuilds the effect); hold the device open between stop and play.
    From 2026-11-26, each waiting on his answer or a later milestone: hold converted audio at the
    file's own rate and convert while playing (Q16, about four times less memory at 192 kHz); a
    ruler in minutes and seconds (Q14); crash recovery for a project never saved (D-042; a must
@@ -234,6 +237,7 @@ SmartScreen says "unknown publisher" (More info, Run anyway).
 cargo build --release          # binaries land in target/release
 cargo test                     # unit tests, including scanner crash/timeout simulation
 cargo clippy --all-targets     # must stay warning-free
+cargo test --release -p crucible-engine budgets -- --ignored --nocapture   # the budgets, measured (D7); by hand, on a quiet machine
 ```
 
 Stage for Dzyan: copy `crucible.exe`, `crucible.pdb`, `m0-play.exe` and `m0_play.pdb` from
@@ -324,6 +328,34 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-03, last: review D4, D7, D10, D11, D12; released 0.0.9 (Claude Opus 5.5, finished by Claude Fable 5.2)
+
+His word: "Go, we'll do D3,D5,D6,D8 later. Afterwards, commit and release as 0.0.9", answering
+"Say go for D4, D10, D7, D12 (my order); D11 (64-bit mixing) yes or no?". Taken as yes to all
+five; D11 was the one he did not name, said so in the report.
+- **D4, D-052:** `crucible-dsp` `denormal.rs`; `render` holds the guard for every block.
+- **D10, D-053:** `--drag` on `track.gain`, `track.pan`, `master.gain`; `Engine::run` gathers a
+  drag into one undo step and one journal line (`end_drag`); `audio::Level` carries a gain to the
+  running mixers with no mixer built (`play::set_levels`); a 5 ms glide in `render`; `liveDrag`
+  in `store.ts`. `transport.status` now reports `edits_taken_over`.
+- **D11, D-054:** the master in 64-bit, rounded once.
+- **D12, D-055:** `crew.rs`; `render` in three steps; the feeder and an export have a crew, the
+  callback never. Instruments stay on one thread: D13 is his to decide.
+- **D7:** `budget.rs` (ignored test, release build): edits 0.5 ms, undo 0.6 ms, drag step
+  0.07 ms, status 0.001 ms on 200 tracks / 5,000 clips / 100,000 notes; the mix test above.
+  The frame budget and idle CPU are still unmeasured.
+- **Verified by machine:** 122 unit tests (new: denormals, 64-bit sum, any number of threads,
+  the drag as one undo step and one journal line, the dragged fader without a new mixer, the
+  crew's two); the denormal test was seen to fail without the guard; clippy and tsc clean;
+  window test 136 of 136 (new: mid-drag value at the engine, one undo, one log line; during
+  playback the level drops with the button down and no mixer is built).
+- **Not verified:** by ear; any real plugin; his interface; the load on his machines. A crew at
+  audio priority has only run on the dev laptop.
+- **Fragile, said plainly:** the crew is new threading code in the playback path (the claim
+  word, the lifetime of the job pointer: read `crew.rs` before touching it). Audio tracks
+  muted or soloed still cut at once. With a crew the feeder wakes one thread per extra track
+  with effects, per block; what that costs on a small project is unmeasured.
 
 ### 2026-12-03, last: review D9; engineers' complaints cross-checked (Claude Opus 5.5)
 

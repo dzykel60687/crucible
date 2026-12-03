@@ -182,6 +182,8 @@ pub(crate) struct Session {
     tx: mpsc::Sender<Msg>,
     feeder: Option<std::thread::JoinHandle<()>>,
     held: Held,
+    /// The gains of the mixer the feeder has, or is about to take (review D10).
+    levels: Vec<Arc<audio::Level>>,
     rate: u32,
     /// Where the song ends: the frame after the last sound, tails included, or further out if
     /// the person moved the end there (D-043). 0 when there is nothing to play.
@@ -191,7 +193,7 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn start(p: &Project, from: u64, sources: &Sources) -> Result<Session, DawError> {
         let m = audio::mixer(p, BLOCK, Some(&Held::new()), sources)?;
-        let (held, end) = (m.held(p), audio::song_end(p, &m));
+        let (held, end, levels) = (m.held(p), audio::song_end(p, &m), m.levels());
         let sh = Arc::new(Shared {
             ring: Ring::new(1 << 17),
             ahead: AtomicUsize::new(2 * (AHEAD_SECONDS * f64::from(p.sample_rate)) as usize),
@@ -218,7 +220,7 @@ impl Session {
             .name("crucible feeder".into())
             .spawn(move || feed(m, from, rx, &sh_t))
             .map_err(|e| DawError::new(Code::StreamStartFailed, format!("could not start the feeder thread: {e}")))?;
-        Ok(Session { sh, tx, feeder: Some(feeder), held, rate: p.sample_rate, end })
+        Ok(Session { sh, tx, feeder: Some(feeder), held, levels, rate: p.sample_rate, end })
     }
 
     /// The audio callback for the queue alone: interleaved stereo out of it. Real-time safe.
@@ -235,7 +237,7 @@ impl Session {
     /// The project changed: build its mixer here, hand it to the feeder.
     pub(crate) fn update(&mut self, p: &Project, sources: &Sources) -> Result<(), DawError> {
         let m = audio::mixer(p, BLOCK, Some(&self.held), sources)?;
-        (self.held, self.end) = (m.held(p), audio::song_end(p, &m));
+        (self.held, self.end, self.levels) = (m.held(p), audio::song_end(p, &m), m.levels());
         let _ = self.tx.send(Msg::Mixer(Box::new(m)));
         self.wake();
         Ok(())
@@ -363,6 +365,14 @@ fn discard<T: Linked>(pile: &mut Option<Box<T>>, slot: &Slot<T>, old: Option<Box
     *there = Some(mine);
 }
 
+/// What `Stage::restage` learned from the instruments' mixer it built.
+struct Staged {
+    held: Held,
+    meters: Vec<Arc<rack::Meter>>,
+    live: bool,
+    levels: Vec<Arc<audio::Level>>,
+}
+
 /// What the device's callback and the rest of the engine share for as long as the device is open.
 pub(crate) struct Stage {
     tape: Slot<Tape>,
@@ -386,11 +396,11 @@ impl Stage {
         Arc::new(Stage { tape: Slot::new(), live: Slot::new(), old_tapes: Slot::new(), old_mixers: Slot::new(), keys, tap: crate::record::Tap::new(), paused: AtomicBool::new(false), calls: AtomicU64::new(0), peak: [AtomicU32::new(0), AtomicU32::new(0)] })
     }
 
-    /// See `Rig::restage`. Returns what the new mixer holds, its meters, and whether it has any
-    /// track at all.
-    fn restage(&self, held: &Held, p: &Project, sources: &Sources, rack: &rack::Rack) -> Result<(Held, Vec<Arc<rack::Meter>>, bool), DawError> {
+    /// See `Rig::restage`. Returns what the new mixer holds, its meters, whether it has any
+    /// track at all, and its gains.
+    fn restage(&self, held: &Held, p: &Project, sources: &Sources, rack: &rack::Rack) -> Result<Staged, DawError> {
         let m = audio::mixer_for(p, LIVE_BLOCK, Some(held), sources, Part::Live, Some(rack))?;
-        let facts = (m.held(p), m.meters(), !m.is_empty());
+        let facts = Staged { held: m.held(p), meters: m.meters(), live: !m.is_empty(), levels: m.levels() };
         let mut m = Box::new(m);
         // One the audio thread has not taken yet is replaced; what it brought moves on.
         if let Some(mut waiting) = self.live.take() {
@@ -480,6 +490,8 @@ pub(crate) struct Rig {
     /// The effects the instruments' mixer holds, to carry their sound over an edit.
     held: Held,
     meters: Vec<Arc<rack::Meter>>,
+    /// The gains of the instruments' mixer the audio thread has, or will take (review D10).
+    levels: Vec<Arc<audio::Level>>,
     /// Whether the instruments' mixer the audio thread has, or will take, has any track in it.
     live: bool,
 }
@@ -506,7 +518,7 @@ impl Rig {
         for n in &out.notes {
             diag::info(format!("playback: {n}"));
         }
-        Ok(Rig { out, stage, choice: choice.clone(), rate, held: Held::new(), meters: Vec::new(), live: false })
+        Ok(Rig { out, stage, choice: choice.clone(), rate, held: Held::new(), meters: Vec::new(), levels: Vec::new(), live: false })
     }
 
     fn close(self, why: &str) -> Result<(), DawError> {
@@ -520,8 +532,8 @@ impl Rig {
     /// Build the instruments' mixer from the project as it is now and leave it for the audio
     /// thread, which carries the running effects and the sounding notes over into it.
     fn restage(&mut self, p: &Project, sources: &Sources, rack: &rack::Rack) -> Result<(), DawError> {
-        let (held, meters, live) = self.stage.restage(&self.held, p, sources, rack)?;
-        (self.held, self.meters, self.live) = (held, meters, live);
+        let s = self.stage.restage(&self.held, p, sources, rack)?;
+        (self.held, self.meters, self.live, self.levels) = (s.held, s.meters, s.live, s.levels);
         Ok(())
     }
 
@@ -568,6 +580,10 @@ impl Shared {
 /// The feeder thread. Owns the mixer and the open clip files.
 fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
     let _priority = io::AudioPriority::join();
+    // The tracks' effects on several cores (review D12). The crew passes from mixer to mixer
+    // as edits replace them (`Mixer::inherit`) and ends with the last one.
+    m.crew = crate::crew::Crew::new(crate::crew::hands(), true);
+    sh.note(|| format!("the mixing thread has {} more threads for the tracks' effects", m.crew.as_ref().map_or(0, |_| crate::crew::hands())));
     let mut pos = from;
     sh.note(|| format!("the mixing thread started at frame {from} with {} clips", m.voices.len()));
     let open = |m: &Mixer| -> (Vec<Option<Reader>>, Vec<(u64, Src)>) { (m.voices.iter().map(|_| None).collect(), m.voices.iter().map(|v| (v.end(), v.src().clone())).collect()) };
@@ -1046,11 +1062,35 @@ pub(crate) fn release(e: &mut Engine, why: &str) {
 }
 
 /// Called by the engine after every command that is not a read. `plugins`: an instrument was
-/// loaded or taken down.
-pub(crate) fn after_command(e: &mut Engine, file: bool, changed: bool, plugins: bool) {
+/// loaded or taken down. `levels`: the command can only have moved a gain or a pan.
+pub(crate) fn after_command(e: &mut Engine, file: bool, changed: bool, plugins: bool, levels: bool) {
+    if levels && !file && !plugins {
+        if changed {
+            set_levels(e);
+        }
+        return;
+    }
     after_command_playing(e, file, changed);
     if file || changed || plugins {
         live_update(e);
+    }
+}
+
+/// A gain or a pan moved and nothing else (review D10): the mixers that are running, or about to,
+/// are told where it is now, and glide there. No mixer is built and no file reopened, so a fader
+/// can be dragged while the song plays and be heard as it moves.
+fn set_levels(e: &mut Engine) {
+    let any_solo = e.project.tracks.iter().any(|t| t.solo);
+    let (tape, live) = match (&e.player, &e.standby) {
+        (Some(pl), _) => (pl.session.levels.as_slice(), pl.rig.levels.as_slice()),
+        (None, Some(r)) => (&[][..], r.levels.as_slice()),
+        _ => return,
+    };
+    for t in &e.project.tracks {
+        let out = audio::strip_out(&e.project, t, any_solo);
+        for l in tape.iter().chain(live).filter(|l| l.track == t.id) {
+            l.set(out);
+        }
     }
 }
 
@@ -1271,6 +1311,7 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
             "driver": pl.rig.out.driver().name(), "device": pl.rig.out.info(), "notes": pl.rig.out.notes,
             "ahead_ms": sh.ahead.load(Relaxed) as f64 / 2.0 * 1000.0 / f64::from(pl.session.rate),
             "dropouts": pl.dropouts(), "late_wakeups": pl.rig.out.stats().late_wakeups, "load_percent": load, "worst_step_percent": worst,
+            "edits_taken_over": sh.swaps.load(Relaxed),
             "peak": [db(peak[0]), db(peak[1])], "tracks": tracks,
             "recording": recording,
             "error": error.map(|x| x.to_string()),
@@ -1388,8 +1429,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A gain change during playback: before it the old export, after it the new export, exactly.
-    /// That only holds if the reverb and echo carried on untouched through the change.
+    /// A gain change during playback: before it the old export; then the gain glides for 5 ms
+    /// instead of stepping (review D10); after that the new export, exactly. That only holds if
+    /// the reverb and echo carried on untouched through the change.
     #[test]
     fn an_edit_during_playback_keeps_the_effects_running() {
         let (mut e, dir) = song("edit");
@@ -1408,8 +1450,59 @@ mod tests {
         let at = s.sh.swapped_at.load(Relaxed) as usize * 2;
         got.extend(pull(&s, &mut cb, after.len() / 2 - got.len() / 2));
         assert!(at > 0 && at < after.len());
+        let glide = 2 * audio::ramp_frames(e.project().sample_rate) as usize;
         assert!(got[..at] == before[..at], "sound before the edit changed");
-        assert!(got[at..] == after[at..], "sound after the edit is not the edited project's");
+        assert!(got[at + glide..] == after[at + glide..], "sound after the edit is not the edited project's");
+        // In between: no step. The first frame is still nearly the old sound, and no frame is
+        // further from both exports than they are from each other.
+        let step = |k: usize| (before[k] - after[k]).abs();
+        let loud = (at..at + glide).max_by(|a, b| step(*a).total_cmp(&step(*b))).unwrap();
+        assert!(step(loud) > 1e-3, "the edit must be audible for this test to mean anything");
+        assert!((got[at] - before[at]).abs() <= step(at) * 0.02 + 1e-7, "the gain stepped: {} to {}, wanted {}", before[at], got[at], after[at]);
+        for k in at..at + glide {
+            assert!((got[k] - before[k]).abs() <= step(k) + 1e-6 && (got[k] - after[k]).abs() <= step(k) + 1e-6, "frame {} left the path between old and new", (k - at) / 2);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review D10: a fader dragged while the song plays is heard as it moves. No mixer is built
+    /// for it and no file reopened; the gain glides for 5 ms and from then on the sound is the
+    /// edited project's export, exactly. The whole drag is one undo step.
+    #[test]
+    fn a_dragged_fader_is_heard_at_once_without_a_new_mixer() {
+        let (mut e, dir) = song("drag");
+        let before = export(&mut e, &dir, "before.wav");
+        let s = Session::start(e.project(), 0, &e.sources).unwrap();
+        let mut cb = s.callback();
+        let mut got = pull(&s, &mut cb, 6_000);
+        let undo_before = e.undo.len();
+        for db in [-1.0, -2.5, -4.0, -6.0] {
+            run(&mut e, &format!("track.gain One {db} --drag"));
+            // What `set_levels` does while a real player runs: tell the running mixer.
+            let any_solo = e.project().tracks.iter().any(|t| t.solo);
+            for t in &e.project().tracks {
+                for l in s.levels.iter().filter(|l| l.track == t.id) {
+                    l.set(audio::strip_out(e.project(), t, any_solo));
+                }
+            }
+            got.extend(pull(&s, &mut cb, 700));
+        }
+        run(&mut e, "track.gain One -6");
+        assert_eq!(e.undo.len(), undo_before + 1, "the whole drag is one undo step");
+        let after = export(&mut e, &dir, "after.wav");
+        got.extend(pull(&s, &mut cb, after.len() / 2 - got.len() / 2));
+        assert_eq!(s.sh.swaps.load(Relaxed), 0, "no new mixer was built for the drag");
+        assert!(got[..12_000] == before[..12_000], "sound before the drag changed");
+        // The last value was set by frame 6000 + 3 * 700; the feeder is at most its queue ahead
+        // of that. Give the queue and the glide room, then the rest is the edited project exactly.
+        let settled = 2 * (6_000 + 4 * 700 + s.sh.ring.buf.len() / 2);
+        assert!(settled < after.len() / 2, "the song is long enough for this test");
+        assert!(got[settled..] == after[settled..], "after the drag the sound is not the edited project's");
+        // In between, a fader going down never made a sample louder than it was.
+        let louder = (12_000..settled).find(|k| got[*k].abs() > before[*k].abs().max(after[*k].abs()) + 1e-4);
+        assert_eq!(louder, None, "a sample left the range between the old sound and the new");
+        run(&mut e, "undo");
+        assert_eq!(e.project().tracks[0].gain_db, 0.0, "one undo puts the fader back where the drag began");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1476,7 +1569,7 @@ mod tests {
         }
         /// What `live_update` does after a command, when a device is open.
         fn restage(&mut self, e: &Engine) {
-            self.held = self.stage.restage(&self.held, e.project(), &e.sources, &e.rack).unwrap().0;
+            self.held = self.stage.restage(&self.held, e.project(), &e.sources, &e.rack).unwrap().held;
         }
         /// `frames` of stereo sound with the song stopped, in pieces of uneven size.
         fn hear(&mut self, frames: usize) -> Vec<f32> {
@@ -1525,6 +1618,9 @@ mod tests {
         // The fader moves while the key is held: the note carries on, 6 dB down, not struck again.
         run(&mut e, "track.gain Keys -6.0206; track.pan Keys 100");
         d.restage(&e);
+        let glide = audio::ramp_frames(e.project().sample_rate) as usize;
+        let gliding = d.hear(glide);
+        assert!(gliding[0] != 0.0 && gliding[2 * glide - 2].abs() < 1e-3, "the pan glides to the right over 5 ms, no step: left starts at {} and ends at {}", gliding[0], gliding[2 * glide - 2]);
         let down = d.hear(4_800);
         let (left, right): (Vec<f32>, Vec<f32>) = down.as_chunks::<2>().0.iter().map(|f| (f[0], f[1])).unzip();
         assert_eq!(rms(&left), 0.0, "panned hard right");
@@ -1533,6 +1629,7 @@ mod tests {
         // Muted: silence, but the plugin still hears the key come up, so nothing is stuck later.
         run(&mut e, "track.mute Keys on");
         d.restage(&e);
+        d.hear(glide); // the mute fades in 5 ms instead of cutting
         run(&mut e, "instrument.note Keys 69 --off");
         assert_eq!(rms(&d.hear(2_000)), 0.0);
         run(&mut e, "track.mute Keys off; track.pan Keys 0");

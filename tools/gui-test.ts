@@ -274,6 +274,29 @@ await mouse('mousePressed', hf.cx, hf.cy, { clickCount: 2 }); await mouse('mouse
 await sleep(300)
 const zeroLine = await js(`[...document.querySelectorAll('.strip')].filter((s) => /0\\.0 dB/.test(s.querySelector('.db').textContent)).map((s) => Math.round(s.querySelector('.cap').getBoundingClientRect().top))`)
 check('faders at 0 dB sit at the same height on every strip', new Set(zeroLine).size <= 1, zeroLine.join(', '))
+// A fader is heard while it is dragged (review D10): with the button still down the engine
+// already has the new level; letting go adds nothing; one undo puts the whole drag back.
+{
+  await reset()
+  const f = await rectOf('.strip .fader')
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: f.cx, y: f.cy })
+  await mouse('mousePressed', f.cx, f.cy)
+  for (let i = 1; i <= 8; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: f.cx, y: f.cy + 3 * i, button: 'left', buttons: 1 }); await sleep(15) }
+  await sleep(300)
+  const heldAt = (await project()).tracks[0].gain_db
+  check('a fader held mid-drag has already reached the engine, so it is heard while it moves', heldAt < -0.5, `${heldAt} dB with the button still down`)
+  for (let i = 1; i <= 4; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: f.cx, y: f.cy + 24 + 3 * i, button: 'left', buttons: 1 }); await sleep(15) }
+  await mouse('mouseReleased', f.cx, f.cy + 36)
+  await sleep(300)
+  const letGo = (await project()).tracks[0].gain_db
+  const shown = await js(`document.querySelector('.strip .db').textContent`)
+  await key('z', 'KeyZ', 90, 2)
+  await sleep(200)
+  const undone = (await project()).tracks[0].gain_db
+  check('...and the whole drag is one undo step', letGo < heldAt && undone === 0, `held ${heldAt} dB, let go at ${letGo} dB (shown: ${shown}), after one undo ${undone} dB`)
+  const gainLines = (await seen()).commands.filter((c) => c.startsWith('track.gain'))
+  check('...and the log keeps one line for it, not one per mouse move', gainLines.length === 1 && !gainLines[0].includes('--drag'), gainLines.slice(0, 4).join(' | ') || 'no track.gain line')
+}
 // Sliders, faders, knobs and dragged numbers show a small drag cursor, not the system's big
 // double arrow (asked for 2026-11-29).
 const cursors = await js(`[...document.querySelectorAll('#header-rows .hfader, .strip .fader, .strip .pan-knob, .knob-num, .field.edit')].map((e) => getComputedStyle(e).cursor)`)
@@ -461,6 +484,35 @@ if (cdFile && saveRoot) {
   await sleep(500)
   const clean = Number(await js(`document.getElementById('timeline').dataset.overs ?? '0'`))
   check('...and nothing is marked once it is turned down', clean === 0, `${clean} columns marked`)
+  // A fader dragged while the song plays is heard as it moves (review D10): with the button
+  // still down the track's level has already dropped, and no new mixer was built for it.
+  {
+    await click('#t-play')
+    await sleep(500)
+    const before = await status()
+    const s = await rectOf('#header-rows .hfader')
+    const to = Math.max(6, s.cx - 130)
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: s.cx, y: s.cy })
+    await mouse('mousePressed', s.cx, s.cy)
+    for (let i = 1; i <= 8; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: s.cx + (to - s.cx) * i / 8, y: s.cy, button: 'left', buttons: 1 }); await sleep(15) }
+    await sleep(250)
+    const gain = (await project()).tracks[0].gain_db
+    // The level since the last question: ask until an answer holds this track's.
+    let level = null, held = await status()
+    for (let i = 0; i < 12 && level === null && held.playing; i++) {
+      await sleep(60)
+      held = await status()
+      level = held.tracks?.find((t) => t.id === 1)?.peak?.[0] ?? null
+    }
+    await mouse('mouseReleased', to, s.cy)
+    await sleep(250)
+    check('a fader dragged down while the song plays is heard at once: the level drops with the button still down', gain < -8 && level !== null && level < -12 + gain + 4, `fader at ${gain} dB, the track's level ${level === null ? 'never reported' : level.toFixed(1) + ' dBFS'} (the file peaks at -12)`)
+    check('...without a new mixer being built for it', held.edits_taken_over === before.edits_taken_over, `${before.edits_taken_over} before, ${held.edits_taken_over} during`)
+    if ((await status()).playing) await exec('transport.stop')
+    await typeInConsole('undo')
+    await sleep(300)
+    check('...and one undo puts the fader back', (await project()).tracks[0].gain_db === 0, `${(await project()).tracks[0].gain_db} dB`)
+  }
 
   // 12. The end of the song can be dragged further out by its tab on the ruler.
   let v = await view()

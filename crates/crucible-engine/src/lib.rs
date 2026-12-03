@@ -18,7 +18,10 @@
 //! Portability: no OS-specific code, no UI or Tauri dependency.
 
 mod audio;
+#[cfg(test)]
+mod budget;
 mod clips;
+mod crew;
 mod devices;
 mod fx;
 mod play;
@@ -148,6 +151,9 @@ fn first_revision() -> u64 {
 struct Step {
     command: String,
     before: Project,
+    /// A fader drag still under way gathers into this step (review D10): which control, as
+    /// `command track`. `None` once the drag has ended, and for every other step.
+    drag: Option<String>,
 }
 
 impl Default for Engine {
@@ -344,7 +350,16 @@ impl Engine {
                 args.set(a.name, Value::Text(format!("#{id}")));
             }
         }
-        let line = command::canonical(spec, &args);
+        // A fader drag (review D10) is heard as it moves: the window sends the value with
+        // `--drag` many times a second. All of it is one undo step, and the journal and the
+        // history get one line, from the command that ends the drag (the same one without
+        // `--drag`) or, if that never comes, from whatever command comes next.
+        let control = matches!(spec.name, "track.gain" | "track.pan" | "master.gain").then(|| format!("{} {}", spec.name, args.text("track").unwrap_or_default()));
+        let dragging = control.is_some() && args.flag("drag") == Some(true);
+        let line = command::canonical(spec, &args).replace(" --drag on", "").replace(" --drag off", "");
+        if spec.effect != Effect::Read {
+            self.end_drag(control.as_deref());
+        }
         // Another project: the sound held for this one is no longer needed.
         if matches!(spec.name, "project.new" | "project.open") {
             self.sources.clear();
@@ -366,20 +381,41 @@ impl Engine {
             }
         };
         if let Some(before) = before {
-            self.history.push(line.clone());
             let changed = self.project != before;
-            if changed {
-                audio::release_unused(self, &before);
-            }
-            if spec.effect == Effect::Edit && changed {
-                self.undo.push(Step { command: line.clone(), before });
-                if self.undo.len() > UNDO_LIMIT {
-                    self.undo.remove(0);
+            // Only this control's own drag can still be open here (`end_drag` above).
+            let open = self.undo.last().is_some_and(|s| s.drag.is_some());
+            if dragging {
+                if changed {
+                    match self.undo.last_mut().filter(|_| open) {
+                        Some(s) => s.command = line.clone(),
+                        None => self.push_undo(Step { command: line.clone(), before, drag: control.clone() }),
+                    }
+                    self.redo.clear();
                 }
-                self.redo.clear();
-            }
-            if (matches!(spec.effect, Effect::Edit | Effect::History) && changed) || spec.effect == Effect::Clipboard {
-                self.write_journal(&line);
+            } else {
+                self.history.push(line.clone());
+                if changed {
+                    audio::release_unused(self, &before);
+                }
+                // What the journal must hold: this command's change, or the whole drag it ends.
+                let mut moved = changed;
+                if open {
+                    let s = self.undo.last_mut().expect("an open drag is the last step");
+                    (s.drag, s.command) = (None, line.clone());
+                    moved = self.project != s.before;
+                    if !moved {
+                        self.undo.pop(); // dragged away and back: nothing to undo
+                    }
+                    if changed {
+                        self.redo.clear();
+                    }
+                } else if spec.effect == Effect::Edit && changed {
+                    self.push_undo(Step { command: line.clone(), before, drag: None });
+                    self.redo.clear();
+                }
+                if (matches!(spec.effect, Effect::Edit | Effect::History) && moved) || spec.effect == Effect::Clipboard {
+                    self.write_journal(&line);
+                }
             }
             // The plugins follow the project (D-044), and playback follows every edit (D-034).
             // Only another project stops it: saving or importing during playback used to stop it
@@ -389,9 +425,27 @@ impl Engine {
             if file {
                 self.rack.forget();
             }
-            play::after_command(self, file, changed, plugins);
+            play::after_command(self, file, changed, plugins, control.is_some());
         }
         Ok(reply)
+    }
+
+    fn push_undo(&mut self, step: Step) {
+        self.undo.push(step);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+    }
+
+    /// A drag still open on another control than `unless` ends here: the window lost the
+    /// release, or another command came first. Its last value goes into the history and the
+    /// journal, as the command that ends a drag would have put it.
+    fn end_drag(&mut self, unless: Option<&str>) {
+        let Some(s) = self.undo.last_mut().filter(|s| s.drag.is_some() && s.drag.as_deref() != unless) else { return };
+        s.drag = None;
+        let line = s.command.clone();
+        self.history.push(line.clone());
+        self.write_journal(&line);
     }
 
     fn write_journal(&mut self, line: &str) {
@@ -498,6 +552,8 @@ const KINDS: &[&str] = &["audio", "instrument"];
 pub(crate) const ON_OFF: &[&str] = &["on", "off"];
 const DISCARD: command::Arg = opt("discard", Kind::Bool, "drop unsaved changes instead of refusing");
 pub(crate) const TRACK: command::Arg = req("track", Kind::Track, "name, position (1, 2, ...) or id (#3)");
+/// For the commands a fader or knob sends while it is dragged (review D10).
+const DRAG: command::Arg = opt("drag", Kind::Bool, "sent by the window while a fader is dragged: heard at once; the whole drag is one undo step, kept by the same command without it");
 
 /// The engine's command table: the rows below plus the clip, note and clipboard rows in clips.rs.
 static ALL_SPECS: LazyLock<Vec<Spec<Engine>>> = LazyLock::new(|| SPECS.iter().chain(clips::SPECS).chain(audio::SPECS).chain(fx::SPECS).chain(play::SPECS).chain(rack::SPECS).chain(devices::SPECS).chain(trail::SPECS).map(|s| Spec { ..*s }).collect());
@@ -583,8 +639,8 @@ static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "master.gain",
-        args: &[req("db", Kind::Number, "gain in dB, -144 to +24")],
-        help: "Set the master gain.",
+        args: &[req("db", Kind::Number, "gain in dB, -144 to +24"), DRAG],
+        help: "Set the master gain. Heard at once, also while the song plays.",
         effect: Effect::Edit,
         run: master_gain,
     },
@@ -612,15 +668,15 @@ static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "track.gain",
-        args: &[TRACK, req("db", Kind::Number, "gain in dB, -144 to +24")],
-        help: "Set a track's gain.",
+        args: &[TRACK, req("db", Kind::Number, "gain in dB, -144 to +24"), DRAG],
+        help: "Set a track's gain. Heard at once, also while the song plays.",
         effect: Effect::Edit,
         run: track_gain,
     },
     Spec {
         name: "track.pan",
-        args: &[TRACK, req("pan", Kind::Number, "-100 = full left, 0 = centre, 100 = full right")],
-        help: "Set a track's pan.",
+        args: &[TRACK, req("pan", Kind::Number, "-100 = full left, 0 = centre, 100 = full right"), DRAG],
+        help: "Set a track's pan. Heard at once, also while the song plays.",
         effect: Effect::Edit,
         run: track_pan,
     },
@@ -1135,7 +1191,7 @@ fn undo(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         return Ok(Reply::new("Nothing to undo", json!({ "undone": null })));
     };
     let current = std::mem::replace(&mut e.project, step.before);
-    e.redo.push(Step { command: step.command.clone(), before: current });
+    e.redo.push(Step { command: step.command.clone(), before: current, drag: None });
     Ok(Reply::new(format!("Undid: {}", step.command), json!({ "undone": step.command })))
 }
 
@@ -1144,7 +1200,7 @@ fn redo(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         return Ok(Reply::new("Nothing to redo", json!({ "redone": null })));
     };
     let current = std::mem::replace(&mut e.project, step.before);
-    e.undo.push(Step { command: step.command.clone(), before: current });
+    e.undo.push(Step { command: step.command.clone(), before: current, drag: None });
     Ok(Reply::new(format!("Redid: {}", step.command), json!({ "redone": step.command })))
 }
 
@@ -1451,6 +1507,50 @@ mod tests {
         let mut again = Engine::new();
         run(&mut again, &format!("project.open \"{}\"", dir.display())).unwrap();
         assert_eq!(again.project(), &expected, "journal replays the copy, then the paste");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review D10: a fader drag sends its value many times a second. All of it is one undo step,
+    /// one line of history and one line in the crash journal, written by the command that ends
+    /// the drag, or by whatever command comes next if the window never sent it.
+    #[test]
+    fn a_fader_drag_is_one_undo_step_and_one_journal_line() {
+        let dir = temp("drag");
+        let mut e = Engine::new();
+        run(&mut e, &format!("track.add A; track.add B; project.save \"{}\"", dir.display())).unwrap();
+        let (undo, history) = (e.undo.len(), e.history.len());
+        run(&mut e, "track.gain A -1 --drag; track.gain A -2 --drag; track.gain A -3.5 --drag").unwrap();
+        assert_eq!((e.undo.len(), e.history.len()), (undo + 1, history), "one step so far, nothing in the history yet");
+        assert_eq!(e.project().tracks[0].gain_db, -3.5, "the project follows the drag");
+        run(&mut e, "track.gain A -3.5").unwrap(); // the release: the same value, without --drag
+        assert_eq!((e.undo.len(), e.history.len()), (undo + 1, history + 1));
+        assert_eq!(e.history.last().unwrap(), "track.gain --track #1 --db -3.5");
+        // A second drag of the same fader is its own step.
+        run(&mut e, "track.gain A -9 --drag; track.gain A -10").unwrap();
+        assert_eq!(e.undo.len(), undo + 2);
+        run(&mut e, "undo").unwrap();
+        assert_eq!(e.project().tracks[0].gain_db, -3.5, "undo: back to where the second drag began");
+        run(&mut e, "undo").unwrap();
+        assert_eq!(e.project().tracks[0].gain_db, 0.0, "undo: back to where the first drag began");
+        run(&mut e, "redo; redo").unwrap();
+        // Dragged away and back: nothing to undo.
+        let undo = e.undo.len();
+        run(&mut e, "track.pan B 40 --drag; track.pan B 0 --drag; track.pan B 0").unwrap();
+        assert_eq!(e.undo.len(), undo);
+        // The window never sent the release: the next command ends the drag and keeps its value.
+        run(&mut e, "master.gain -4 --drag; master.gain -5 --drag; track.mute B").unwrap();
+        assert_eq!(e.undo.len(), undo + 2, "the drag and the mute");
+        assert!(e.history.iter().any(|l| l == "master.gain --db -5"), "{:?}", e.history);
+        // Two faders in turn, each its own step.
+        run(&mut e, "track.gain A -20 --drag; track.gain B -30 --drag; track.gain B -31").unwrap();
+        assert_eq!(e.undo.len(), undo + 4);
+        let expected = e.project().clone();
+        drop(e); // "crash": nothing saved since the drags
+
+        let mut again = Engine::new();
+        run(&mut again, &format!("project.open \"{}\"", dir.display())).unwrap();
+        assert_eq!(again.project(), &expected, "the journal holds every drag's last value");
+        assert_eq!((again.project().tracks[0].gain_db, again.project().tracks[1].gain_db, again.project().master_gain_db), (-20.0, -31.0, -5.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

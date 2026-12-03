@@ -70,7 +70,9 @@ pub struct Stamp {
 
 /// Call before running a command: logs `> the command`.
 pub fn begin(tokens: &[crate::command::Token]) -> Stamp {
-    let quiet = tokens.first().is_none_or(|n| quiet(&n.text));
+    // A fader drag sends its value many times a second (review D10); the command that ends it
+    // is the line the log keeps.
+    let quiet = tokens.first().is_none_or(|n| quiet(&n.text)) || tokens.iter().any(|t| t.is("--drag"));
     if !quiet {
         diag::info(format!("> {}", crate::command::join(tokens)));
     }

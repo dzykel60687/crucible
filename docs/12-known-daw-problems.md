@@ -222,7 +222,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** decaying tails fall into the subnormal range and spike CPU. Flush-to-zero is a per-thread setting.
 - **Evidence:** "Modifying the MXCSR register only affects the current thread" ([Ardour 4abb907](https://github.com/Ardour/ardour/commit/4abb907a8278c8ab05cd82cb11dfe5a22abc28c5)); Ardour defaults to flush-to-zero plus denormals-are-zero ([8be724d](https://github.com/Ardour/ardour/commit/8be724db1b1812ab4623b2f065de1fad5076493e)). vst3-host has a guard (`src/internal/denormal.rs`, local).
 - **What they do:** set both flags at the start of every processing thread.
-- **Crucible:** M2: set once at audio-thread start and in any future worker. A test asserts they are set.
+- **Crucible:** built 2026-12-03 (D-052): `render` holds `NoDenormals` for every block, on the feeder, in the device's callback and in an export; the mixing crew's threads hold it for life. Tests assert it is set while mixing and put back after.
 - **Severity:** Med.
 
 ### P12. NaN, infinity and runaway output
@@ -463,7 +463,7 @@ of rediscovering them one bug report at a time.
 
 - **Problem:** one audio thread runs every track on one core.
 - **Evidence:** Omnisphere uses one core per instance and "Distributing instruments across multiple cores is managed by the host" ([Omnisphere guide](https://support.spectrasonics.net/manual/Omnisphere2/25/en/topic/performanc-optimzation-new-draft-images)). Ardour runs its graph on worker threads ([graph.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/graph.cc)).
-- **Crucible:** `02-architecture.md` has one audio thread. Fine for two or three instruments (unverified). Cheap insurance: render each track from its own buffers only, so a worker pool can run tracks in parallel later; workers then need MMCSS and denormal flags (A9, P11). Measure in M3.
+- **Crucible:** `02-architecture.md` has one audio thread. Fine for two or three instruments (unverified). Cheap insurance: render each track from its own buffers only, so a worker pool can run tracks in parallel later; workers then need MMCSS and denormal flags (A9, P11). Measure in M3. **2026-12-03 (D-055):** the effects of audio tracks are mixed on several cores in playback and export (2.9 times the speed of one thread on a 32-track test). Instruments are still on the callback's one thread; the two ways further are in D-055 and review D13.
 - **Severity:** Med.
 
 ### R7. Meter accuracy
@@ -484,7 +484,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** engineers mix by ear while a fader moves. A gain or pan change that lands at one block edge jumps from old to new value; a stream of them is a staircase that ticks (zipper noise). Automation applied once per block has the same fault.
 - **Evidence:** zipper noise on channel and master faders ([Steinberg forum](https://forums.steinberg.net/t/zipper-noise-on-channel-and-master-faders/753010), one user, not reproduced by others); sidebands from gain automation in REAPER on an analyser ([KVR](https://www.kvraudio.com/forum/viewtopic.php?p=9045754), disputed). Ableton applies volume automation per sample ([Audio Fact Sheet](https://www.ableton.com/en/live-manual/12/audio-fact-sheet/)).
 - **What they do:** ramp from the old to the new value over a few milliseconds; interpolate automation per sample.
-- **Crucible (checked 2026-12-03):** faders and pan knobs send one command on release (`store.ts` `faderDrag`, `panels.ts`), so the sound does not follow the hand during a drag. Every edit while playing builds a new mixer that takes over at a 256-frame block edge (`play.rs` `feed`), so the new gain arrives as one step: a large jump can click. Export is unaffected (nothing moves mid-render). Fix, review D10: send drags as they move with one undo step per drag (already planned for effect sliders, STATUS next step 2), and ramp each track's gain and pan from the old mixer's values across the first block after a takeover (`Mixer::inherit` already carries effect state across). Automation, when it exists, per sample.
+- **Crucible:** built 2026-12-03 (D-053). Faders and pan knobs send their value while they are dragged; the engine applies it without building a mixer, the gain glides there in 5 ms, and the whole drag is one undo step. A new mixer taking over after any other edit glides too. Still to do: effect sliders, mute and solo of audio tracks, and automation, per sample, when it exists.
 - **Severity:** Med (mixing by ear; never in an export).
 
 ### R10. Hybrid CPUs and the Pro Audio thread limit
@@ -601,7 +601,7 @@ covers it yet beyond this entry.
 |---|---|---|---|
 | 1 | A plugin crash takes the whole DAW and the work (very) | P15, P7 | In-process (D-016); every command is journalled, so work survives; plugin-window edits do not yet (P7). REAPER and Bitwig can isolate plugins |
 | 2 | Load meter low, audio crackles (very) | R12 | Covered: dropout count in the window |
-| 3 | One heavy or live track stuck on one core (very) | R6 | **Gap**: one mixing thread for all tracks. REAPER renders ahead on all cores |
+| 3 | One heavy or live track stuck on one core (very) | R6 | Audio tracks' effects on several cores since 2026-12-03 (D-055). **Gap**: instruments still share the callback's one thread (review D13). REAPER renders ahead on all cores |
 | 4 | Hybrid CPUs, Pro Audio thread limit (common) | R10, A9 | Pro Audio priority built; two threads |
 | 5 | Delay compensation broken on sidechains, returns, monitoring, export (very) | P5 | **Gap**: none yet; planned after recording (STATUS next step 1a). No sends or sidechains exist yet |
 | 6 | Scans slow, hang or blacklist (very) | P1, P2 | Separate scanner process, 60 s timeout (D-019); no cache or blocklist yet |
@@ -615,15 +615,15 @@ covers it yet beyond this entry.
 | 14 | A newer version's project will not open in an older one (common) | F6 | Same as everyone: refused with a code (format 10 does not open in 0.0.8) |
 | 15 | A tempo change moves recorded audio (common) | E2 | Covered: audio keeps its beat, never stretched, sample-exact (D-050) |
 | 16 | Stems do not sum to the mix (common) | R11 | Not built |
-| 17 | High idle CPU or memory (common, mostly Live) | budgets in `01-vision` | 92 MB idle measured; idle CPU and the other budgets not yet measured (review D7) |
+| 17 | High idle CPU or memory (common, mostly Live) | budgets in `01-vision` | 92 MB idle measured; edits measured 2026-12-03 (0.5 ms); idle CPU not yet measured |
 | 18 | Errors that stop the transport (common, Pro Tools) | A5 | Covered: dropouts are counted, playback goes on; a lost device stops it |
 | 19 | Blurry or tiny plugin windows on high-DPI screens (common) | P13 | Partly |
-| 20 | Faders not heard while dragging; zipper noise (occasional) | R9 | **Gap**: sound changes on release, in one step (review D10) |
+| 20 | Faders not heard while dragging; zipper noise (occasional) | R9 | Built 2026-12-03 (D-053): heard while dragged, 5 ms glide. Effect sliders still on release |
 | 21 | MIDI timing jitter playing live (occasional) | M3 | Not measured |
 | 22 | Drift between two interfaces (occasional) | A6 | Planned: one device for input and output |
 | 23 | Interface lost after sleep or unplug (occasional) | A5 | Partly: detected (E2009) |
-| 24 | CPU spikes in silent tails, denormals (occasional) | P11 | **Gap**: no flush-to-zero yet (review D4) |
-| 25 | GUI lag in big sessions (common) | budgets | Edits measured at 2 to 3 ms with 5,000 clips; frame budget not measured (review D7) |
+| 24 | CPU spikes in silent tails, denormals (occasional) | P11 | Built 2026-12-03 (D-052) |
+| 25 | GUI lag in big sessions (common) | budgets | Edits 0.5 ms with 5,000 clips and 100,000 notes (2026-12-03); the frame budget is not measured yet |
 | 26 | Instability on Linux (occasional) | O4 | Later |
 
 Root causes that recur across DAWs, and Crucible's answer: plugins in the host's process (D-016
@@ -637,8 +637,8 @@ sum identically; renders from different DAWs differ only around −100 dB, from 
 additions ([KVR](https://www.kvraudio.com/forum/viewtopic.php?p=8898341)); real differences come
 from pan law, fader curves, warping, rate conversion, dither and export settings. No listening
 evidence was found that a 64-bit mix engine is audibly better than 32-bit. REAPER mixes in 64-bit
-float; Live sums in 64-bit and processes in 32-bit (its Audio Fact Sheet); Crucible is 32-bit
-throughout (review D11). "Gain staging does not matter in float" is half
+float; Live sums in 64-bit and processes in 32-bit (its Audio Fact Sheet); Crucible does the
+same since 2026-12-03 (D-054). "Gain staging does not matter in float" is half
 true: the converter, fixed-point export and analogue-modelling plugins still care about level.
 
 ## Evidence that touches existing decisions

@@ -53,10 +53,10 @@ Budgets, first draft, measured on the weakest machine (the laptop):
 | What | Budget |
 |---|---|
 | Audio thread | No allocation, lock or I/O. Zero overruns in a 60-minute session at the chosen buffer |
-| Edit command | Under 1 ms for a 200-track project, excluding disk |
+| Edit command | Under 1 ms for a 200-track project, excluding disk. Measured 2026-12-03 on the dev laptop with 200 tracks, 5,000 clips and 100,000 notes: an edit 0.5 ms, undo 0.6 ms, a fader drag step 0.07 ms (`cargo test --release -p crucible-engine budgets -- --ignored --nocapture`) |
 | Startup | Main window usable in under 1 second, plugins loading afterwards |
 | Idle | Near 0% CPU when nothing plays and nothing moves |
-| GUI frame | Under 8 ms of the 16 ms frame at 60 fps, with a 5,000-clip timeline |
+| GUI frame | Under 8 ms of the 16 ms frame at 60 fps, with a 5,000-clip timeline. Not measured yet (review D7: the window test needs a 5,000-clip project) |
 | Memory | Under 150 MB for the app itself, plugins excluded. Measured as Task Manager does: private working set summed over the app and its WebView2 processes (`devtool memory <exe>`). 92 MB at idle on 2026-11-23 |
 | Size | `crucible.exe` under 5 MB (1.6 MB on 2026-11-20). Desktop installer under 20 MB |
 
