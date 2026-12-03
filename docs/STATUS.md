@@ -7,8 +7,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Released: 0.0.9** on GitHub (`v0.0.9`, pre-release, 2026-12-03; see the session log for the
-  commit and checks; never installed). The sound-and-code review
+- **Released: 0.0.9** on GitHub (`v0.0.9`, pre-release, 2026-12-03, commit `3833897`; built from
+  the commit, window test 136 of 136, anonymous download hash matched; never installed). The sound-and-code review
   (`docs/reviews/2026-12-03-sound-and-code-review.md`): the rate converter keeps the top octave;
   list A1-A9; audio lands on its exact sample at any tempo and rate (D-050, **project format 10:
   0.0.8 cannot open a project saved by 0.0.9**); impulse responses at another rate converted with
@@ -352,6 +352,9 @@ five; D11 was the one he did not name, said so in the report.
   playback the level drops with the button down and no mixer is built).
 - **Not verified:** by ear; any real plugin; his interface; the load on his machines. A crew at
   audio priority has only run on the dev laptop.
+- **Released:** commit `3833897`, tag `v0.0.9`, `Crucible_0.0.9_x64_en-US.msi` (8.2 MB) built from
+  it; the build's log names the commit; window test 136 of 136 on that build; the anonymous
+  download's SHA-256 equals the local file's (`7908f45c...012ae2`).
 - **Fragile, said plainly:** the crew is new threading code in the playback path (the claim
   word, the lifetime of the job pointer: read `crew.rs` before touching it). Audio tracks
   muted or soloed still cut at once. With a crew the feeder wakes one thread per extra track
