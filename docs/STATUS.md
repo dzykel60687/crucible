@@ -156,7 +156,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
-| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2 and D9 done and pushed) | D3-D8 when? |
+| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2 and D9 done and pushed) | D3-D8, D10-D12 when? (D10: hear faders while dragging; D11: 64-bit summing; D12: tracks on several cores) |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
@@ -325,13 +325,21 @@ Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DS
 
 ## Session log
 
-### 2026-12-03, last: review D9 (Claude Opus 5.5)
+### 2026-12-03, last: review D9; engineers' complaints cross-checked (Claude Opus 5.5)
 
 His word: "I don't [care] about existing projects right now ... everything is test so far. Let's do D9
 and commit". Normalise counted energy per sample; now per second, referenced to 48 kHz
 (`convolve.rs` `NORMALISE_RATE`, D-051). Unchanged at 48 kHz. **Verified by machine:** the IR
 level test runs with Normalise off and on; on, it failed by 3.03 dB before the fix and passes
 within 0.05 dB after; all unit tests and clippy clean. No window change. **Not verified:** by ear.
+
+He also asked: common complaints from engineers about other DAWs, are we catching them, and are we
+more transparent and efficient than REAPER ("That's the bar"). A research agent read Steinberg,
+Ableton, KVR, Ardour and SOS pages; the 26 complaints are mapped in `12-known-daw-problems.md`
+(new R9 to R12, E5, cross-check table). Gaps: one mixing thread (R6, D12), no delay compensation
+(P5), no flush-to-zero (D4), faders heard only on release (R9, D10). Answer given: as transparent
+as REAPER in the arithmetic (both exact; REAPER 64-bit, us 32-bit, D11), stricter defaults; not
+yet as efficient (single thread, budgets unmeasured). No code changed for this part.
 
 ### 2026-12-03, last: review D1 and D2 (Claude Opus 5.5)
 

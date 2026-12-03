@@ -1,6 +1,7 @@
 # 12. Known DAW problems
 
-Status: research notes, gathered 2026-11-21. Not decisions. Anything here that changes a decision
+Status: research notes, gathered 2026-11-21; cross-checked against engineers' complaints on
+2026-12-03 (R9 to R12, E5, and the table near the end). Not decisions. Anything here that changes a decision
 goes to `08-decisions.md` with Dzyan's yes first (rule 5).
 
 ## What this is and how to use it
@@ -478,6 +479,35 @@ of rediscovering them one bug report at a time.
 - **Crucible:** M2: a short fade on stop and locate for disk audio only, never in export; no fade on start, so a clip starting at the playhead is sample-exact.
 - **Severity:** Low.
 
+### R9. Faders you cannot hear while dragging, and values that jump
+
+- **Problem:** engineers mix by ear while a fader moves. A gain or pan change that lands at one block edge jumps from old to new value; a stream of them is a staircase that ticks (zipper noise). Automation applied once per block has the same fault.
+- **Evidence:** zipper noise on channel and master faders ([Steinberg forum](https://forums.steinberg.net/t/zipper-noise-on-channel-and-master-faders/753010), one user, not reproduced by others); sidebands from gain automation in REAPER on an analyser ([KVR](https://www.kvraudio.com/forum/viewtopic.php?p=9045754), disputed). Ableton applies volume automation per sample ([Audio Fact Sheet](https://www.ableton.com/en/live-manual/12/audio-fact-sheet/)).
+- **What they do:** ramp from the old to the new value over a few milliseconds; interpolate automation per sample.
+- **Crucible (checked 2026-12-03):** faders and pan knobs send one command on release (`store.ts` `faderDrag`, `panels.ts`), so the sound does not follow the hand during a drag. Every edit while playing builds a new mixer that takes over at a 256-frame block edge (`play.rs` `feed`), so the new gain arrives as one step: a large jump can click. Export is unaffected (nothing moves mid-render). Fix, review D10: send drags as they move with one undo step per drag (already planned for effect sliders, STATUS next step 2), and ramp each track's gain and pan from the old mixer's values across the first block after a takeover (`Mixer::inherit` already carries effect state across). Automation, when it exists, per sample.
+- **Severity:** Med (mixing by ear; never in an export).
+
+### R10. Hybrid CPUs and the Pro Audio thread limit
+
+- **Problem:** on CPUs with performance and efficiency cores, Windows may put audio work on the slow cores; the MMCSS "Pro Audio" class holds at most 32 threads system-wide, which a many-core DAW can exhaust.
+- **Evidence:** Steinberg confirms the 32-thread limit and ships a tool to raise it ([Steinberg forum](https://forums.steinberg.net/t/cubase-13-mmcss-priority-cannot-be-set/877242)); Cubase's hybrid-core fix slipped across 14.0.x releases ([Steinberg forum](https://forums.steinberg.net/t/core-handling-in-coming-updates-for-win-11/1006105)).
+- **Crucible:** the callback and the feeder join "Pro Audio" (`AudioPriority::join`, checked): two threads, far below 32. When tracks render in parallel (R6), cap workers at the core count and put each in Pro Audio. Which of his machines have hybrid CPUs is unknown.
+- **Severity:** Low today.
+
+### R11. Stems that do not add up to the mix
+
+- **Problem:** stem export that runs the master limiter on each stem gives stems that do not sum back to the mix, with true peaks 1 to 3 dB over the ceiling; group latency went missing on export.
+- **Evidence:** Ableton forum ([1](https://forum.ableton.com/viewtopic.php?p=1798155), [2](https://forum.ableton.com/viewtopic.php?p=1826957)).
+- **Crucible:** no stem export yet. When built: stems before the master by default, and a machine test that the stems sum to the master export bit for bit at unity master; "through the master's effects" says it will not sum.
+- **Severity:** Low (not built).
+
+### R12. A load meter that does not predict dropouts
+
+- **Problem:** DAW load meters show averages; dropouts come from the slowest block, one overloaded core or a driver's interrupt delay, so a meter at 30 % crackles while Task Manager shows 10 %.
+- **Evidence:** [Ableton forum](https://forum.ableton.com/viewtopic.php?p=1823974), [KVR](https://www.kvraudio.com/forum/viewtopic.php?p=8057911).
+- **Crucible:** already covered: the window shows the dropout count itself, and the log records the slowest step as a share of its time slot, late wake-ups and the longest driver gap (`play.rs`, checked).
+- **Severity:** Low.
+
 ---
 
 ## 7. Editing and interface
@@ -507,6 +537,13 @@ of rediscovering them one bug report at a time.
 
 - **Crucible:** already covered by D-022 (only a drag's final value is a command). Extend to plugin parameter gestures: begin edit to end edit is one undo step (P7). Snapping: grid with a modifier to bypass (no source opened).
 - **Severity:** Low.
+
+### E5. Defaults that change the audio
+
+- **Problem:** processing users do not know is happening: Live normalises on Consolidate, fades clip edges by default, gates third-party plugin output below about −100 to −110 dB and auto-warps long samples (its Complex warp modes are never neutral, even at the original tempo); Logic's bounce can normalise; pan laws differ between DAWs (0, −3, −4.5, −6 dB), so a mix does not translate.
+- **Evidence:** [Ableton Audio Fact Sheet](https://www.ableton.com/en/live-manual/12/audio-fact-sheet/), [Ableton forum](https://forum.ableton.com/viewtopic.php?p=1799656), [Ableton warp FAQ](https://help.ableton.com/hc/en-us/articles/9230108251164), [Sound On Sound on pan law](https://www.soundonsound.com/sound-advice/q-what-pan-law-setting-should-use).
+- **Crucible:** already covered by `04-audio-quality.md` rules 1 and 2: no automatic normalising, warping, gain change or resampling without a yes. The effects' silence threshold is −150 dB (`SILENT`, `crucible-dsp` `filter.rs`, checked), below 24-bit's floor. The pan law is fixed and tested (D-030). Default edge fades, when built, are visible and editable (E3).
+- **Severity:** covered; keep a machine test per rule.
 
 ---
 
@@ -551,6 +588,59 @@ Small now, expensive to retrofit.
 - Retry with backoff on the atomic-save rename (O3).
 - Fake test plugins for callbacks from the wrong thread, `kNotImplemented` from `setProcessing`, NaN output and a slow `getState`. The crashing and hanging fakes already exist.
 
+## Cross-check against engineers' complaints (2026-12-03)
+
+Recurring complaints from working engineers about Pro Tools, Logic, Cubase, Live, Studio One,
+FL Studio, Bitwig, Ardour and REAPER, gathered by a research agent from Steinberg, Ableton, KVR,
+Ardour, Image-Line and Sound On Sound pages it opened (Gearspace, the Cockos forum and Admiral
+Bumblebee's "DAW v DAW" tests refused automated reading; worth reading by hand). Commonness is the
+agent's judgement from thread counts, not counted data. **Gap** means nothing built or planned
+covers it yet beyond this entry.
+
+| # | Complaint (how common) | Entry | Crucible now |
+|---|---|---|---|
+| 1 | A plugin crash takes the whole DAW and the work (very) | P15, P7 | In-process (D-016); every command is journalled, so work survives; plugin-window edits do not yet (P7). REAPER and Bitwig can isolate plugins |
+| 2 | Load meter low, audio crackles (very) | R12 | Covered: dropout count in the window |
+| 3 | One heavy or live track stuck on one core (very) | R6 | **Gap**: one mixing thread for all tracks. REAPER renders ahead on all cores |
+| 4 | Hybrid CPUs, Pro Audio thread limit (common) | R10, A9 | Pro Audio priority built; two threads |
+| 5 | Delay compensation broken on sidechains, returns, monitoring, export (very) | P5 | **Gap**: none yet; planned after recording (STATUS next step 1a). No sends or sidechains exist yet |
+| 6 | Scans slow, hang or blacklist (very) | P1, P2 | Separate scanner process, 60 s timeout (D-019); no cache or blocklist yet |
+| 7 | Windows driver trouble: single-client ASIO, rate ownership, exclusive mode (very) | A1-A13 | ASIO and exclusive WASAPI built; rate mismatch refused with a code |
+| 8 | Recorded takes early or late by the driver's wrong latency (common) | A7 | Planned: loopback calibration (his UMC cable test is step one); recording not built |
+| 9 | Export does not match playback (common) | R4 | Covered for built-in effects: playback equals export bit for bit (test). Plugins: offline mode, fallback planned |
+| 10 | Hidden processing: normalise, edge fades, low-level gate, dither (common) | E5 | Covered by rules; −150 dB silence threshold |
+| 11 | Auto-warp, stretching on import (common) | E5, E2 | Covered: never stretches; asks before converting a rate |
+| 12 | Pan laws differ, mixes do not translate (common) | E5 | Fixed and tested (D-030); a mix from another DAW may still sit differently |
+| 13 | Autosave fails, work lost (common) | F5 | Covered: every edit journalled at once, playing or not; atomic save |
+| 14 | A newer version's project will not open in an older one (common) | F6 | Same as everyone: refused with a code (format 10 does not open in 0.0.8) |
+| 15 | A tempo change moves recorded audio (common) | E2 | Covered: audio keeps its beat, never stretched, sample-exact (D-050) |
+| 16 | Stems do not sum to the mix (common) | R11 | Not built |
+| 17 | High idle CPU or memory (common, mostly Live) | budgets in `01-vision` | 92 MB idle measured; idle CPU and the other budgets not yet measured (review D7) |
+| 18 | Errors that stop the transport (common, Pro Tools) | A5 | Covered: dropouts are counted, playback goes on; a lost device stops it |
+| 19 | Blurry or tiny plugin windows on high-DPI screens (common) | P13 | Partly |
+| 20 | Faders not heard while dragging; zipper noise (occasional) | R9 | **Gap**: sound changes on release, in one step (review D10) |
+| 21 | MIDI timing jitter playing live (occasional) | M3 | Not measured |
+| 22 | Drift between two interfaces (occasional) | A6 | Planned: one device for input and output |
+| 23 | Interface lost after sleep or unplug (occasional) | A5 | Partly: detected (E2009) |
+| 24 | CPU spikes in silent tails, denormals (occasional) | P11 | **Gap**: no flush-to-zero yet (review D4) |
+| 25 | GUI lag in big sessions (common) | budgets | Edits measured at 2 to 3 ms with 5,000 clips; frame budget not measured (review D7) |
+| 26 | Instability on Linux (occasional) | O4 | Later |
+
+Root causes that recur across DAWs, and Crucible's answer: plugins in the host's process (D-016
+plus the journal); one core per signal path (R6, open); delay compensation not done across the
+whole graph (P5, open); defaults that change audio silently (rules 1 and 2); two render paths
+(one path, tested); fragile saving (journal, atomic save); the Windows device model (A section);
+an unclear timebase (D-050); loose plugin contracts (P section).
+
+Measured facts versus myth, from the same research: floating-point engines with matched settings
+sum identically; renders from different DAWs differ only around −100 dB, from the order of
+additions ([KVR](https://www.kvraudio.com/forum/viewtopic.php?p=8898341)); real differences come
+from pan law, fader curves, warping, rate conversion, dither and export settings. No listening
+evidence was found that a 64-bit mix engine is audibly better than 32-bit. REAPER mixes in 64-bit
+float; Live sums in 64-bit and processes in 32-bit (its Audio Fact Sheet); Crucible is 32-bit
+throughout (review D11). "Gain staging does not matter in float" is half
+true: the converter, fixed-point export and analogue-modelling plugins still care about level.
+
 ## Evidence that touches existing decisions
 
 For Dzyan, per rule 5. Nothing in `08-decisions.md` was changed.
@@ -560,6 +650,9 @@ For Dzyan, per rule 5. Nothing in `08-decisions.md` was changed.
 - `04-audio-quality.md` determinism test: valid only without third-party plugins (R5).
 - D-022: plugin-window edits are outside the command set, so today they are outside undo, the journal and crash recovery (P7).
 - D-016 (in-process plugins): supported by Ardour's numbers (P15). No change suggested.
+  2026-12-03: a plugin crash taking the whole DAW is the most common complaint across DAWs; REAPER
+  and Bitwig offer per-plugin isolation as an option. Still no change suggested: the journal keeps
+  the work, and P15 already says isolation, if ever, is opt-in per known-bad plugin.
 - D-019 (60 s scan timeout): supported by Carla's experience (P2). The cache and blocklist are missing (P1).
 - D-020: 24-in-32 handling and buffer alignment confirmed in code (A2, A4).
 - T7: answered. hound has a 4 GiB limit (F3).

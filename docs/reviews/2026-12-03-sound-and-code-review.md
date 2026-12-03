@@ -54,6 +54,9 @@ audio threads and the code quality (two read-only agents, their main claims chec
 | D7 | Budgets (1 ms edit, 8 ms frame) are never measured; each edit and each 20 Hz status poll deep-compares the whole project | A release-mode budget test with a large project |
 | D8 | Dropping a file onto the timeline runs four commands from TypeScript: two undo steps, not possible from the CLI (D-022) | One engine command |
 | D9 (found 2026-12-03) | IR Reverb's Normalise (on by default) evens out energy counted per sample, so the same IR is about 3 dB louder in a 96 kHz project than in a 48 kHz one, converted or native. The Web Audio standard's normalisation corrects for the rate | **Done 2026-12-03 (D-051)**: energy counted per second, reference 48 kHz. Test fails by 3.03 dB without it |
+| D10 (found 2026-12-03, `12-known-daw-problems.md` R9) | Faders and pan knobs change the sound only on release, in one step: you cannot mix by ear while dragging, and a large jump can click | Send drags as they move, one undo step per drag (already planned for effect sliders), and ramp gain and pan over one 256-frame block when a new mixer takes over. Export unchanged |
+| D11 (found 2026-12-03) | The mix is 32-bit float throughout; REAPER mixes in 64-bit. Inaudible (no listening evidence either way; errors sit far below 24-bit's floor), but it is the one measurable precision point where REAPER is ahead | Optional: sum tracks into the master in 64-bit. Small cost; changes no sound you can hear, only the claim |
+| D12 (found 2026-12-03, R6) | One mixing thread renders every track: the main efficiency gap against REAPER, which renders ahead on all cores | Render tracks in parallel on a few Pro Audio workers, after D7 measures the baseline; then a same-project comparison with REAPER on his machine |
 
 ## Lower (cleanliness)
 
