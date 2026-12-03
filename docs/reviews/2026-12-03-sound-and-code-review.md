@@ -53,7 +53,7 @@ audio threads and the code quality (two read-only agents, their main claims chec
 | D6 | Lint rules live only in STATUS ("warning-free"); no `[workspace.lints]`, no `cargo fmt` (80 lines over 180 characters); `tools/gui-test.ts` is never type-checked (95 strict errors) | Lints in `Cargo.toml`, a devtool `check`; rustfmt is a whole-repo reformat, his call |
 | D7 | Budgets (1 ms edit, 8 ms frame) are never measured; each edit and each 20 Hz status poll deep-compares the whole project | A release-mode budget test with a large project |
 | D8 | Dropping a file onto the timeline runs four commands from TypeScript: two undo steps, not possible from the CLI (D-022) | One engine command |
-| D9 (found 2026-12-03) | IR Reverb's Normalise (on by default) evens out energy counted per sample, so the same IR is about 3 dB louder in a 96 kHz project than in a 48 kHz one, converted or native. The Web Audio standard's normalisation corrects for the rate | Correct it for the rate (reference 48 kHz). Changes the reverb level of existing projects at other rates, so his call |
+| D9 (found 2026-12-03) | IR Reverb's Normalise (on by default) evens out energy counted per sample, so the same IR is about 3 dB louder in a 96 kHz project than in a 48 kHz one, converted or native. The Web Audio standard's normalisation corrects for the rate | **Done 2026-12-03 (D-051)**: energy counted per second, reference 48 kHz. Test fails by 3.03 dB without it |
 
 ## Lower (cleanliness)
 

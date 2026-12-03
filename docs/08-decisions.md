@@ -1208,10 +1208,12 @@ not look at them: a 48 kHz project with a 48 kHz IR changed to 96 kHz stopped Pl
 - The converted IR is scaled by `file rate / project rate`. A convolution sums one product per IR
   sample, so the same reverb at twice the rate would be 6 dB louder without it (measured: 6.03 dB
   without, under 0.05 dB with; test `an_impulse_response_at_another_rate_sounds_the_same_converted`).
-- Open, found on the way: with Normalise on (the default) the reverb's level already depends on
-  the project's rate, by about 3 dB from 48 to 96 kHz, converted or not, because the energy it
-  evens out is counted per sample. Review item D9; not changed without his word, since fixing it
-  changes existing projects at rates other than the one chosen as reference.
+- Found on the way, review D9, then done 2026-12-03 with his word ("Let's do D9"; no projects to
+  keep yet): Normalise (on by default) counted the energy it evens out per sample, so the same IR
+  was 3.03 dB louder at 96 kHz than at 48, converted or not. It now counts energy per second,
+  referenced to 48 kHz (`NORMALISE_RATE` in `crucible-dsp` `convolve.rs`): unchanged at 48 kHz,
+  the same level at every other rate. Web Audio's ConvolverNode corrects for the rate the same
+  way. The same test now runs with Normalise on and off; on, it fails by 3.03 dB without the fix.
 
 ---
 

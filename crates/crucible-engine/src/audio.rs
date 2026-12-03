@@ -1974,51 +1974,54 @@ mod tests {
 
     /// Review D2: an impulse response at another rate is used only with a yes, and converted it
     /// sounds as it does at its own rate. A convolution sums one product per IR sample, so twice
-    /// the samples would be 6 dB louder without the level correction in `read_ir_at`.
+    /// the samples would be 6 dB louder without the level correction in `read_ir_at`. With
+    /// Normalise on, too (review D9): its energy is measured per second, not per sample.
     #[test]
     fn an_impulse_response_at_another_rate_sounds_the_same_converted() {
-        let mut level = Vec::new();
-        for rate in [48_000u32, 96_000] {
-            let (mut e, dir, inp) = project(&format!("ir{rate}"));
-            let ir = inp.join("ir.wav");
-            let mut x = Xorshift(7);
-            // 0.2 s of decaying noise, recorded at 48 kHz.
-            let h: Vec<f32> = (0..9_600).map(|k| (x.unit() - 0.5) * (-(k as f32) / 1_500.0).exp()).collect();
-            wav(&ir, 48_000, 1, "32f", &h);
-            run(&mut e, &format!("project.rate {rate}")).unwrap();
-            let tone = inp.join("tone.wav");
-            wav(&tone, rate, 2, "32f", &sine_stereo(f64::from(rate), 1_000.0, rate as usize));
-            import_place(&mut e, &tone, "Gtr", 0.0);
-            run(&mut e, "fx.add Gtr irreverb; fx.set Gtr 1 mix 100; fx.set Gtr 1 normalise off").unwrap();
-            let choose = format!("fx.file Gtr 1 \"{}\"", ir.display());
-            if rate != 48_000 {
-                assert_eq!(run(&mut e, &choose).unwrap_err().code, Code::SampleRateMismatch, "another rate needs a yes");
-                run(&mut e, &format!("{choose} --convert")).unwrap();
-            } else {
-                run(&mut e, &choose).unwrap();
-            }
-            assert_eq!(e.project().tracks[0].effects[0].rate, 48_000, "the yes is recorded with the file's rate");
-            let out = dir.join("x.wav");
-            run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
-            // The steady part, from 0.4 s to 0.9 s, left channel.
-            let s: Vec<f64> = floats(&out).chunks(2).map(|f| f64::from(f[0])).collect();
-            let w = &s[(0.4 * f64::from(rate)) as usize..(0.9 * f64::from(rate)) as usize];
-            level.push(10.0 * (w.iter().map(|v| v * v).sum::<f64>() / w.len() as f64).log10());
+        for normalise in ["off", "on"] {
+            let mut level = Vec::new();
+            for rate in [48_000u32, 96_000] {
+                let (mut e, dir, inp) = project(&format!("ir{rate}{normalise}"));
+                let ir = inp.join("ir.wav");
+                let mut x = Xorshift(7);
+                // 0.2 s of decaying noise, recorded at 48 kHz.
+                let h: Vec<f32> = (0..9_600).map(|k| (x.unit() - 0.5) * (-(k as f32) / 1_500.0).exp()).collect();
+                wav(&ir, 48_000, 1, "32f", &h);
+                run(&mut e, &format!("project.rate {rate}")).unwrap();
+                let tone = inp.join("tone.wav");
+                wav(&tone, rate, 2, "32f", &sine_stereo(f64::from(rate), 1_000.0, rate as usize));
+                import_place(&mut e, &tone, "Gtr", 0.0);
+                run(&mut e, &format!("fx.add Gtr irreverb; fx.set Gtr 1 mix 100; fx.set Gtr 1 normalise {normalise}")).unwrap();
+                let choose = format!("fx.file Gtr 1 \"{}\"", ir.display());
+                if rate != 48_000 {
+                    assert_eq!(run(&mut e, &choose).unwrap_err().code, Code::SampleRateMismatch, "another rate needs a yes");
+                    run(&mut e, &format!("{choose} --convert")).unwrap();
+                } else {
+                    run(&mut e, &choose).unwrap();
+                }
+                assert_eq!(e.project().tracks[0].effects[0].rate, 48_000, "the yes is recorded with the file's rate");
+                let out = dir.join("x.wav");
+                run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
+                // The steady part, from 0.4 s to 0.9 s, left channel.
+                let s: Vec<f64> = floats(&out).chunks(2).map(|f| f64::from(f[0])).collect();
+                let w = &s[(0.4 * f64::from(rate)) as usize..(0.9 * f64::from(rate)) as usize];
+                level.push(10.0 * (w.iter().map(|v| v * v).sum::<f64>() / w.len() as f64).log10());
 
-            if rate == 96_000 {
-                // A file whose rate changed since it was chosen is refused (review A3).
-                wav(&ir, 44_100, 1, "32f", &h);
-                assert_eq!(run(&mut e, &format!("project.export \"{}\"", out.display())).unwrap_err().code, Code::AudioChanged);
-            } else {
-                // Changing the project's rate asks about impulse responses too, and records the yes.
-                let _ = run(&mut e, "clip.remove #1");
-                assert_eq!(run(&mut e, "project.rate 96000").unwrap_err().code, Code::SampleRateMismatch, "the IR is at 48 kHz");
-                run(&mut e, "project.rate 96000 --convert").unwrap();
-                assert_eq!(e.project().tracks[0].effects[0].rate, 48_000);
+                if rate == 96_000 {
+                    // A file whose rate changed since it was chosen is refused (review A3).
+                    wav(&ir, 44_100, 1, "32f", &h);
+                    assert_eq!(run(&mut e, &format!("project.export \"{}\"", out.display())).unwrap_err().code, Code::AudioChanged);
+                } else {
+                    // Changing the project's rate asks about impulse responses too, and records the yes.
+                    let _ = run(&mut e, "clip.remove #1");
+                    assert_eq!(run(&mut e, "project.rate 96000").unwrap_err().code, Code::SampleRateMismatch, "the IR is at 48 kHz");
+                    run(&mut e, "project.rate 96000 --convert").unwrap();
+                    assert_eq!(e.project().tracks[0].effects[0].rate, 48_000);
+                }
+                let _ = std::fs::remove_dir_all(dir.parent().unwrap());
             }
-            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+            assert!((level[0] - level[1]).abs() < 0.05, "normalise {normalise}: the reverb's level at 48 kHz {:.3} dB, converted to 96 kHz {:.3} dB", level[0], level[1]);
         }
-        assert!((level[0] - level[1]).abs() < 0.05, "the reverb's level at 48 kHz {:.3} dB, converted to 96 kHz {:.3} dB", level[0], level[1]);
     }
 
     /// D-049: audio is used where it is, saved or not, and nothing is copied; Save as with

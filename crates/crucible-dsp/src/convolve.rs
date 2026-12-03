@@ -180,6 +180,10 @@ impl Convolver {
     }
 }
 
+/// The rate at which Normalise gives the loudest output exactly the dry signal's energy. At any
+/// other rate the level is the same as here, not the same per sample (review D9).
+const NORMALISE_RATE: f64 = 48_000.0;
+
 /// Prepare an impulse response (one, two or four channels at the project rate), off the audio
 /// thread. With `normalise`: trim the silence before the first sound (the same amount on every
 /// channel, so their timing is kept) and even out the energy. Without it the file is used exactly
@@ -204,7 +208,10 @@ pub fn prepare(mut ch: Vec<Vec<f32>>, normalise: bool, length: f64, predelay: us
     }
     if normalise {
         // Energy reaching each output; scale so the loudest output gets as much as the dry signal.
-        let energy = |c: &Vec<f32>| c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>();
+        // Measured per second, not per sample (review D9): the same room at twice the rate has
+        // twice the samples at half the energy each in the audio band, so a per-sample sum would
+        // make it 3 dB louder at 96 kHz than at 48. Web Audio's ConvolverNode corrects the same way.
+        let energy = |c: &Vec<f32>| c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() * rate / NORMALISE_RATE;
         let e: Vec<f64> = ch.iter().map(energy).collect();
         let worst = match e.len() {
             4 => (e[0] + e[2]).max(e[1] + e[3]), // LL + RL into left, LR + RR into right

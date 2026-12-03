@@ -425,8 +425,8 @@ fft-convolver's own benchmark (mono, 512-sample blocks, AMD Ryzen 9900X desktop;
    ([ConvolverNode, calculateNormalizationScale](https://webaudio.github.io/web-audio-api/#ConvolverNode)).
    ReaVerb offers "Normalize impulse" and a −18 dB attenuation for the same reason
    ([guide 11.3](https://www.reaper.fm/guides/ReaEffectsGuide.pdf)). Crucible: energy normalisation
-   on by default, shown in the effect panel, off for the null test. It has no sample-rate
-   correction yet, so its level moves about 3 dB from 48 to 96 kHz (review D9, open).
+   on by default, shown in the effect panel, off for the null test. Energy is counted per second,
+   referenced to 48 kHz, so the level is the same at every project rate (review D9, D-051).
 7. **Cap the length** (proposed: 10 s) and report memory use.
 8. **Precompute the partitions**, then hand the finished convolver to the audio thread in one swap.
    Changing IRs while playing should crossfade between the old and new convolver

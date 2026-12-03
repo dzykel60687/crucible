@@ -13,7 +13,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
   itself on failure, and smaller ones). `docs/reviews/2026-12-03-sound-and-code-review.md`.
   Then D1 and D2: ticks fine enough that every sample has its own (D-050, **project format 10**:
   0.0.8 cannot open a project saved by this build), and impulse responses at another rate
-  converted with a yes, level kept (D-051).
+  converted with a yes, level kept (D-051); D9: IR Reverb's Normalise gives the same level at
+  every project rate.
 - **Released: 0.0.8** on GitHub (`v0.0.8`, pre-release, 2026-11-30; see the session log for
   commit and checks; never installed). D-049: imported audio is used where it is, never copied;
   missing files are red and found by a double-click; Save as can copy the audio in. Project
@@ -155,7 +156,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
-| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1 and D2 done and pushed) | D3-D8 when? D9: correct IR Normalise for the sample rate (changes existing reverb levels at other rates)? |
+| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2 and D9 done and pushed) | D3-D8 when? |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
@@ -323,6 +324,14 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-03, last: review D9 (Claude Opus 5.5)
+
+His word: "I don't [care] about existing projects right now ... everything is test so far. Let's do D9
+and commit". Normalise counted energy per sample; now per second, referenced to 48 kHz
+(`convolve.rs` `NORMALISE_RATE`, D-051). Unchanged at 48 kHz. **Verified by machine:** the IR
+level test runs with Normalise off and on; on, it failed by 3.03 dB before the fix and passes
+within 0.05 dB after; all unit tests and clippy clean. No window change. **Not verified:** by ear.
 
 ### 2026-12-03, last: review D1 and D2 (Claude Opus 5.5)
 
