@@ -1678,12 +1678,13 @@ mod tests {
         assert!(text.contains("2 notes on Keys"), "{text}");
         assert_eq!(data["clips"].as_array().unwrap().len(), 1);
 
-        // One tick is 25 frames at 120 BPM and 48 kHz. The take began at frame 2,400.
+        // One frame is 400 ticks at 120 BPM and 48 kHz (D-050). The take began at frame 2,400.
+        let fr = |frames: i64| frames * 400;
         let c = e.project().clips[0].clone();
-        assert_eq!((c.start, c.length), (96, 1_632), "from where Record was pressed to where it stopped");
+        assert_eq!((c.start, c.length), (fr(2_400), fr(40_800)), "from where Record was pressed to where it stopped");
         let Content::Midi { notes } = &c.content else { panic!("a MIDI clip") };
         let got: Vec<(u8, i64, i64, u8)> = notes.iter().map(|n| (n.pitch, n.start, n.length, n.velocity)).collect();
-        assert_eq!(got, [(60, 96, 960, 100), (64, 1_152, 480, 80)], "each key where it sounded, the held one ended at Stop");
+        assert_eq!(got, [(60, fr(2_400), fr(24_000), 100), (64, fr(28_800), fr(12_000), 80)], "each key where it sounded, the held one ended at Stop");
         run(&mut e, "undo");
         assert!(e.project().clips.is_empty(), "a take is one undo step");
         run(&mut e, "redo");

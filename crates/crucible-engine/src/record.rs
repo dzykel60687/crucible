@@ -227,7 +227,9 @@ pub(crate) fn finish(e: &mut Engine, at: u64, lost: u64) -> Option<(String, serd
         // The clip runs from where recording began to where it stopped, a beat at least.
         let length = (end - start).max(heard.notes.iter().map(|n| n.start + n.length).max().unwrap_or(0)).max(PPQ);
         let text: Vec<String> = heard.notes.iter().map(|n| format!("{}:{}:{}:{}", n.pitch, n.start, n.length, n.velocity)).collect();
-        let tokens = ["clip.take".to_string(), format!("#{}", t.id), crate::clips::beats(start).to_string(), crate::clips::beats(length).to_string(), text.join(",")].map(crate::command::Token::from);
+        // `--ppq` says what the notes' ticks are, so the crash journal replays them right even
+        // if a later build counts ticks differently (format 10 did, D-050).
+        let tokens = ["clip.take".to_string(), format!("#{}", t.id), crate::clips::beats(start).to_string(), crate::clips::beats(length).to_string(), text.join(","), "--ppq".to_string(), PPQ.to_string()].map(crate::command::Token::from);
         match e.execute(&tokens) {
             Ok(r) => {
                 said.push(format!("{} on {}", crate::clips::plural(heard.notes.len(), "note"), t.name));

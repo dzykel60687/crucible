@@ -408,6 +408,12 @@ function wire(s: string, pane: HTMLElement) {
 async function setRate(hz: number) {
   const others = new Map<string, [string, number, number]>()
   for (const c of state.project.clips) if (c.content.kind === 'audio' && c.content.frames && c.content.rate !== hz) others.set(c.content.source, [c.content.source, c.content.rate, c.content.frames / c.content.rate])
+  // Impulse responses too (review D2). One chosen before format 10 records no rate: it was at the
+  // project's then. Their length is not in the state; a few seconds is all the estimate needs.
+  for (const t of state.project.tracks) for (const f of t.effects) {
+    const r = f.rate || state.project.sample_rate
+    if (f.file && r !== hz && !others.has(f.file)) others.set(f.file, [f.file, r, 3])
+  }
   if (!others.size) return run(`project.rate ${hz}`)
   const answer = await askConvert([...others.values()], hz, 'rate')
   if (answer === 'convert') return run(`project.rate ${hz} --convert`)

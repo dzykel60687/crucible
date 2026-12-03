@@ -45,14 +45,15 @@ audio threads and the code quality (two read-only agents, their main claims chec
 
 | # | What | Recommendation |
 |---|---|---|
-| D1 | Audio clip positions, trims and lengths are musical ticks (960 per beat): 25 samples at 120 BPM, 150 at 20 BPM. Tempo changes re-round them and can cut a few samples off a clip's end. Recorded takes need exact sample placement | Store audio positions in samples before input recording |
-| D2 | IR Reverb refuses an impulse response at another rate, and project.rate does not check them: 48 to 96 kHz with a 48 kHz IR stops Play | Convert IRs with the same yes as clips |
+| D1 | Audio clip positions, trims and lengths are musical ticks (960 per beat): 25 samples at 120 BPM, 150 at 20 BPM. Tempo changes re-round them and can cut a few samples off a clip's end. Recorded takes need exact sample placement | **Done 2026-12-03 (D-050)**, differently: ticks 10,000 times finer so every frame has its own, and tempo changes go through whole frames. Tests `a_clip_lands_on_its_exact_frame_at_any_tempo_and_rate` and `tempo_changes_never_lose_a_frame_of_audio` fail at 960 |
+| D2 | IR Reverb refuses an impulse response at another rate, and project.rate does not check them: 48 to 96 kHz with a 48 kHz IR stops Play | **Done 2026-12-03 (D-051)**: converted with the same yes, level kept (6.03 dB louder without the correction). GUI test checks the question |
 | D3 | Streaming reads only 40 ms ahead; every edit while playing reopens and re-seeks every file. Likely dropouts from a network share or spinning disk | 0.5-1 s read-ahead per streamed clip, readers kept across edits |
 | D4 | No flush-to-zero on render threads (effects tails can run into slow denormals) | Set it on callback, feeder and export threads alike, so playback still equals export |
 | D5 | IR Reverb does its largest FFT block in one sample's work, inside the callback on instrument tracks | Spread it across the block or use a helper thread |
 | D6 | Lint rules live only in STATUS ("warning-free"); no `[workspace.lints]`, no `cargo fmt` (80 lines over 180 characters); `tools/gui-test.ts` is never type-checked (95 strict errors) | Lints in `Cargo.toml`, a devtool `check`; rustfmt is a whole-repo reformat, his call |
 | D7 | Budgets (1 ms edit, 8 ms frame) are never measured; each edit and each 20 Hz status poll deep-compares the whole project | A release-mode budget test with a large project |
 | D8 | Dropping a file onto the timeline runs four commands from TypeScript: two undo steps, not possible from the CLI (D-022) | One engine command |
+| D9 (found 2026-12-03) | IR Reverb's Normalise (on by default) evens out energy counted per sample, so the same IR is about 3 dB louder in a 96 kHz project than in a 48 kHz one, converted or native. The Web Audio standard's normalisation corrects for the rate | Correct it for the rate (reference 48 kHz). Changes the reverb level of existing projects at other rates, so his call |
 
 ## Lower (cleanliness)
 
@@ -61,6 +62,9 @@ that reset counters; `Values::get` returns 0 for a misspelt parameter; `bits` co
 per sample in export; `if cfg!(test)` in production code; small forwarders and split `impl`
 blocks; types in `engine.ts` copied by hand from Rust; the window shell parses some commands by
 hand. Pedantic clippy: 979, mostly numeric casts. `anyhow` could go in favour of `DawError`.
+Found 2026-12-03: IR Reverb's help (`crucible-dsp` KINDS) says "WAV or FLAC", but impulse responses
+are read with `hound`, WAV only; the window's picker now says WAV. `PPQ` is copied by hand into
+`app/src/engine.ts` and `tools/gui-test.ts`.
 
 ## Already matching the principles
 

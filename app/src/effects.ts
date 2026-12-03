@@ -1,10 +1,10 @@
 // Built-in effects in the window: the picker, the editor and the mixer slot menu. Every control
 // is drawn from the engine's own parameter table (`fx.kinds`, crucible-dsp's KINDS), so the window
 // has no ideas of its own about an effect's settings, and every change is an `fx.*` command (D-022).
-import { closeLayer, dialog, menu, pickFiles } from './dialogs'
+import { askConvert, closeLayer, dialog, menu, pickFiles } from './dialogs'
 import { exec, q, type Insert, type Track } from './engine'
 import { icon } from './icons'
-import { esc, fileName, run, track } from './store'
+import { esc, fileName, run, state, track } from './store'
 
 type Control = { type: 'number'; min: number; max: number; unit: string } | { type: 'choice'; options: string[] } | { type: 'switch' }
 export interface FxParam { name: string; label: string; default: number; help: string; control: Control }
@@ -102,12 +102,18 @@ export function openEffectEditor(trackId: number, slot: number) {
 }
 
 /** Choose an impulse-response file with the system's picker (used where it is, D-049) and give
- *  it to the IR Reverb in `slot`. An unsaved project takes it too (D-042). */
+ *  it to the IR Reverb in `slot`. An unsaved project takes it too (D-042). One at another rate is
+ *  converted only if the person agrees, as for a clip (review D2). */
 async function chooseImpulse(trackId: number, slot: number) {
-  const [path] = await pickFiles('Impulse response: WAV or FLAC, mono, stereo or 4-channel true stereo')
+  const [path] = await pickFiles('Impulse response: WAV, mono, stereo or 4-channel true stereo')
   if (path) {
-    const [imp] = await run(`audio.import ${q(path)}`)
-    if (imp?.ok) await run(`fx.file #${trackId} ${slot} ${q(imp.data.source)}`)
+    const line = `fx.file #${trackId} ${slot} ${q(path)}`
+    const [r] = await run(line, { handles: ['E5017'] })
+    if (r && !r.ok && r.code === 'E5017') {
+      // Its rate and length are in the message, as for an import.
+      const rate = +(r.message?.match(/is (\d+) Hz/)?.[1] ?? 0), secs = +(r.message?.match(/([\d.]+) s long/)?.[1] ?? 0)
+      if ((await askConvert([[fileName(path), rate, secs]], state.project.sample_rate, 'import')) === 'convert') await run(`${line} --convert`)
+    }
   }
   openEffectEditor(trackId, slot)
 }

@@ -3,12 +3,13 @@
 // it posts to the Vite bridge, which drives `crucible --json shell`. Same engine either way.
 import { invoke } from '@tauri-apps/api/core'
 
-/** Ticks per beat, as in crucible-project. Positions in the state are ticks; commands take beats. */
-export const PPQ = 960
+/** Ticks per beat: must equal `PPQ` in crucible-project (9,600,000 since format 10, D-050, so every
+ *  sample frame has ticks of its own). Positions in the state are ticks; commands take beats. */
+export const PPQ = 9_600_000
 
 export type TrackKind = 'audio' | 'instrument'
 /** An insert effect on a track. Settings not in `params` are at the effect's default (`fx.kinds`). */
-export interface Insert { id: number; kind: string; bypass: boolean; params: Record<string, number>; file?: string }
+export interface Insert { id: number; kind: string; bypass: boolean; params: Record<string, number>; file?: string; /** IR Reverb: the file's rate when chosen or agreed to; 0 or absent before format 10. */ rate?: number }
 /** The plugin on an instrument track (D-044): known by class id on every machine, never by path. */
 export interface Instrument { class_id: string; name: string; vendor: string; version: string; state?: string }
 export interface Track {
@@ -110,8 +111,8 @@ export function q(v: string | number): string {
   return /^[^\s;"'#]+$/.test(s) ? s : `"${s.replace(/"/g, '""')}"`
 }
 
-/** Ticks to a beats argument. Six decimals round-trip every tick exactly. */
-export const beats = (ticks: number) => +(ticks / PPQ).toFixed(6)
+/** Ticks to a beats argument. Eight decimals round-trip every tick exactly. */
+export const beats = (ticks: number) => +(ticks / PPQ).toFixed(8)
 
 /** Clip ids as a command argument: #3,#7. */
 export const ids = (list: Iterable<number>) => [...list].map((i) => `#${i}`).join(',')

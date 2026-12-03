@@ -31,6 +31,8 @@ const argv = process.argv.slice(2)
 const exe = resolve(argv.find((a) => !a.startsWith('--')) ?? join(repo, 'target', 'release', 'crucible-app.exe'))
 const dropouts = !argv.includes('--no-dropouts')
 const port = '9333'
+/** Ticks per beat: must equal `PPQ` in crucible-project (D-050). */
+const PPQ = 9_600_000
 const logFile = join(dirname(exe), 'crucible-app.log')
 // A 44.1 kHz file, for the convert question.
 const cdPath = join(repo, 'dist', 'test-audio', 'cd-44k1.wav')
@@ -464,7 +466,7 @@ if (cdFile && saveRoot) {
   let v = await view()
   await dragWith(tl.x + v.end - v.x, tl.y + 22, tl.x + v.end - v.x + 220, tl.y + 22)
   st = await pageState()
-  check('dragging the end tab on the ruler moves the song\'s end out', st.end > 4 * 960, `end at ${(st.end / 960).toFixed(2)} beats`)
+  check('dragging the end tab on the ruler moves the song\'s end out', st.end > 4 * PPQ, `end at ${(st.end / PPQ).toFixed(2)} beats`)
 
   // 13. Getting around: wheel, Ctrl+wheel out to the whole song, Ctrl+drag, the scroll bar.
   const body = { x: tl.x + tl.w / 2, y: tl.y + 30 + rowH + 80 }
@@ -517,7 +519,7 @@ if (cdFile && saveRoot) {
   await pick('Split into its own clip')
   await sleep(400)
   clipsNow = (await project()).clips
-  check('"Split into its own clip" cuts it out as a clip of its own', clipsNow.length === 3 && clipsNow.some((c) => c.start === 960 && c.length === 960), JSON.stringify(clipsNow.map((c) => [c.start, c.length])))
+  check('"Split into its own clip" cuts it out as a clip of its own', clipsNow.length === 3 && clipsNow.some((c) => c.start === PPQ && c.length === PPQ), JSON.stringify(clipsNow.map((c) => [c.start, c.length])))
   await key('z', 'KeyZ', 90, 2)
   await sleep(300)
   check('...and one Ctrl+Z puts it back', (await project()).clips.length === 1)
@@ -525,21 +527,21 @@ if (cdFile && saveRoot) {
   await key('Delete', 'Delete', 46)
   await sleep(400)
   clipsNow = (await project()).clips
-  check('Del deletes the marked part, leaving a gap', clipsNow.length === 2 && !clipsNow.some((c) => c.start < 1920 && c.start + c.length > 960) && (await mark()) === '', JSON.stringify(clipsNow.map((c) => [c.start, c.length])))
+  check('Del deletes the marked part, leaving a gap', clipsNow.length === 2 && !clipsNow.some((c) => c.start < 2 * PPQ && c.start + c.length > PPQ) && (await mark()) === '', JSON.stringify(clipsNow.map((c) => [c.start, c.length])))
   await key('z', 'KeyZ', 90, 2)
   await sleep(300)
   await drag(bx(3.02), inBody, bx(5.02), inBody)
   await rightAt(bx(3.5), inBody)
   await pick('Fade out over it')
   await sleep(400)
-  check('"Fade out over it", marked to past the clip\'s end, fades its last beat', (await project()).clips[0].fade_out === 960, `fade out ${(await project()).clips[0].fade_out} ticks`)
+  check('"Fade out over it", marked to past the clip\'s end, fades its last beat', (await project()).clips[0].fade_out === PPQ, `fade out ${(await project()).clips[0].fade_out} ticks`)
   await key('Escape', 'Escape', 27)
   check('Escape lets go of the marked part', (await mark()) === '')
   await drag(bx(0) + 4, inStrip, bx(1.02), inStrip)
-  check("dragging a clip's top-left corner fades it in", (await project()).clips[0].fade_in === 960, `fade in ${(await project()).clips[0].fade_in} ticks`)
+  check("dragging a clip's top-left corner fades it in", (await project()).clips[0].fade_in === PPQ, `fade in ${(await project()).clips[0].fade_in} ticks`)
   await drag(bx(2.02), inStrip, bx(3.02), inStrip)
   clipsNow = (await project()).clips
-  check('dragging the name strip still moves the clip', clipsNow[0].start === clips0[0].start + 960, `start ${clipsNow[0].start}`)
+  check('dragging the name strip still moves the clip', clipsNow[0].start === clips0[0].start + PPQ, `start ${clipsNow[0].start}`)
   for (let i = 0; i < 3; i++) await key('z', 'KeyZ', 90, 2)
   await sleep(300)
 
@@ -610,7 +612,7 @@ if (cdFile && saveRoot) {
   const gone = p14.clips.find((c) => c.content.kind === 'audio')
   const row14 = p14.tracks.findIndex((t) => t.id === gone.track)
   const v14 = await view()
-  const gx = tl.x + Math.max(0, (gone.start / 960) * v14.ppb - v14.x) + 30, gy = tl.y + 30 + row14 * rowH + rowH / 2 + 10
+  const gx = tl.x + Math.max(0, (gone.start / PPQ) * v14.ppb - v14.x) + 30, gy = tl.y + 30 + row14 * rowH + rowH / 2 + 10
   await clickAt(gx, gy, 60, 1)
   await clickAt(gx, gy, 60, 2)
   await sleep(1200)
@@ -650,6 +652,27 @@ if (cdFile && saveRoot) {
   await click('#header-rows .tbtn.fx')
   check('FX on a track with effects lists them', /Echo/.test(await js(`document.querySelector('#layer .menu')?.textContent ?? ''`)))
   await escape()
+
+  // 16. IR Reverb with an impulse response at another rate (review D2): the window asks before
+  // converting it, as for a clip, and the yes is kept with the file's rate. The test's picker
+  // answers with the 2-second 44.1 kHz WAV, which serves as a stereo impulse response.
+  await typeInConsole(`fx.add #${track1.id} irreverb`)
+  await sleep(400)
+  await click('#header-rows .tbtn.fx')
+  await click('#layer .menu button', await js(`[...document.querySelectorAll('#layer .menu button')].findIndex((b) => /IR/.test(b.textContent))`))
+  await sleep(700)
+  await click('#layer [data-file]')
+  await sleep(1500)
+  const irAsk = await js(`document.querySelector('#layer .dialog h2')?.textContent ?? ''`)
+  check('choosing an impulse response at another rate asks whether to convert', /Convert/.test(irAsk), irAsk)
+  const irAnswers = await js(`[...document.querySelectorAll('#layer footer button')].map((b) => b.textContent)`)
+  const irConvert = irAnswers.findIndex((b) => b.startsWith('Convert'))
+  if (irConvert >= 0) await click('#layer footer button', irConvert)
+  await sleep(1000)
+  const irFx = (await pageState()).tracks.find((t) => t.id === track1.id).effects.find((f) => /ir/i.test(f.kind))
+  check('...and Convert gives the IR Reverb the file, with the rate agreed to', irFx?.file === cdFile && irFx?.rate === 44100, JSON.stringify(irFx ?? null))
+  await escape()
+  await typeInConsole(`fx.remove #${track1.id} 2`)
 }
 
 // 17. Settings lists MIDI inputs (a keyboard must show up when plugged in).
@@ -765,7 +788,7 @@ await escape()
     const taken = (await project()).clips
     const take = taken.at(-1)
     const note = take?.content?.notes?.[0]
-    check('Record again (or Stop) puts what was played on the timeline as one clip', taken.length === clipsBefore + 1 && take.content.kind === 'midi' && take.content.notes.length === 1 && note.pitch === 62 && note.velocity === 90 && note.length > 300 && note.length < 1600, JSON.stringify(take?.content?.notes ?? null))
+    check('Record again (or Stop) puts what was played on the timeline as one clip', taken.length === clipsBefore + 1 && take.content.kind === 'midi' && take.content.notes.length === 1 && note.pitch === 62 && note.velocity === 90 && note.length / PPQ > 0.31 && note.length / PPQ < 1.67, JSON.stringify(take?.content?.notes ?? null))
     check('...and playback has stopped, with the Record button off', (await status()).playing === false && !(await js(`document.getElementById('t-rec').classList.contains('on')`)))
     await key('z', 'KeyZ', 90, 2)
     await sleep(400)

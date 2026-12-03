@@ -45,8 +45,13 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "fx.file",
-        args: &[TRACK, SLOT, req("source", Kind::Text, "the impulse-response file: its full path, or one relative to the project's folder")],
-        help: "Choose the impulse-response file for an IR Reverb. Import it first with audio.import.",
+        args: &[
+            TRACK,
+            SLOT,
+            req("source", Kind::Text, "the impulse-response file: its full path, or one relative to the project's folder"),
+            opt("convert", Kind::Bool, "agree to convert a file at another rate than the project's while it plays"),
+        ],
+        help: "Choose the impulse-response file for an IR Reverb: a WAV, mono, stereo or 4-channel true stereo, 30 s at most. One at another rate than the project's is refused unless --convert is given.",
         effect: crate::Effect::Edit,
         run: fx_file,
     },
@@ -95,7 +100,7 @@ fn show(p: &crucible_dsp::Param, v: f64) -> String {
 }
 
 fn effect_json(f: &Insert, slot: usize) -> Json {
-    json!({ "slot": slot + 1, "id": f.id, "kind": f.kind, "bypass": f.bypass, "params": f.params, "file": f.file })
+    json!({ "slot": slot + 1, "id": f.id, "kind": f.kind, "bypass": f.bypass, "params": f.params, "file": f.file, "rate": f.rate })
 }
 
 // ---------------------------------------------------------------- commands
@@ -161,7 +166,7 @@ fn fx_add(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if kind.name == "echo" {
         params.insert("character".to_string(), 1.0);
     }
-    let f = Insert { id, kind: kind.name.to_string(), bypass: false, params, file: None };
+    let f = Insert { id, kind: kind.name.to_string(), bypass: false, params, file: None, rate: 0 };
     e.project.tracks[t].effects.insert(at, f);
     let tr = &e.project.tracks[t];
     let hint = if kind.needs_file { ". Choose its impulse response with fx.file" } else { "" };
@@ -204,15 +209,19 @@ fn fx_file(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         return Err(refuse("only IR Reverb takes a file"));
     }
     let path = super::audio::file_arg(e, a.need_text("source")?);
-    let i = check_ir(&path, e.project.sample_rate)?;
+    let i = check_ir(&path)?;
     let source = path.to_string_lossy().into_owned();
+    let (rate, secs) = (e.project.sample_rate, i.frames as f64 / f64::from(i.rate));
+    // Another rate is converted only with the person's yes, as for a clip (review D2).
+    if i.rate != rate && a.flag("convert") != Some(true) {
+        return Err(super::audio::rate_refused(&source, i.rate, rate, secs));
+    }
     e.sources.mark_there(&source);
-    e.project.tracks[t].effects[s].file = Some(source.clone());
+    let f = &mut e.project.tracks[t].effects[s];
+    (f.file, f.rate) = (Some(source.clone()), i.rate);
     let what = match i.channels { 1 => "mono", 2 => "stereo", _ => "true stereo" };
-    Ok(Reply::new(
-        format!("IR Reverb on '{}' now uses {source} ({what}, {:.2} s)", e.project.tracks[t].name, i.frames as f64 / f64::from(i.rate)),
-        effect_json(&e.project.tracks[t].effects[s], s),
-    ))
+    let converted = if i.rate == rate { String::new() } else { format!(", {} Hz converted to {rate} Hz while it plays", i.rate) };
+    Ok(Reply::new(format!("IR Reverb on '{}' now uses {source} ({what}, {secs:.2} s{converted})", e.project.tracks[t].name), effect_json(&e.project.tracks[t].effects[s], s)))
 }
 
 fn fx_move(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -227,12 +236,10 @@ fn fx_move(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     Ok(Reply::new(format!("Moved slot {} to {to} on '{}'", s + 1, e.project.tracks[t].name), json!({ "to": to })))
 }
 
-/// An impulse-response file Crucible can use: 1, 2 or 4 channels, the project's rate, 30 s at most.
-pub(crate) fn check_ir(path: &Path, rate: u32) -> Result<super::audio::Info, DawError> {
+/// An impulse-response file Crucible can use: 1, 2 or 4 channels, 30 s at most. Its rate is for
+/// the caller to judge.
+pub(crate) fn check_ir(path: &Path) -> Result<super::audio::Info, DawError> {
     let i = super::audio::info(path)?;
-    if i.rate != rate {
-        return Err(DawError::new(Code::SampleRateMismatch, format!("{} is {} Hz; the project is {rate} Hz", path.display(), i.rate)));
-    }
     if i.frames as f64 / f64::from(i.rate) > 30.0 {
         return Err(refuse(format!("{} is longer than 30 s, too long for an impulse response", path.display())));
     }
@@ -249,8 +256,20 @@ pub(crate) fn build(f: &Insert, p: &Project, rate: f64) -> Result<Box<dyn crucib
         if !path.is_file() {
             return Err(DawError::new(Code::AudioMissing, format!("{file} (the impulse response of IR Reverb, effect {})", f.id)));
         }
-        check_ir(path, p.sample_rate)?;
-        Some(super::audio::read_ir(path)?.0)
+        let i = check_ir(path)?;
+        // As for a clip (review A3): a file whose rate changed since it was chosen is refused.
+        if f.rate != 0 && f.rate != i.rate {
+            return Err(DawError::new(Code::AudioChanged, format!("{file} (the impulse response of IR Reverb, effect {}): chosen at {} Hz, now {} Hz", f.id, f.rate, i.rate)));
+        }
+        // Another rate than the project's plays converted only if the person agreed (`rate` set
+        // to it by fx.file --convert or project.rate --convert). Chosen before format 10: no yes.
+        if i.rate != p.sample_rate && f.rate != i.rate {
+            return Err(DawError::new(
+                Code::SampleRateMismatch,
+                format!("{file} (the impulse response of IR Reverb, effect {}) is {} Hz; the project is {} Hz. Choose it again to convert it (fx.file --convert)", f.id, i.rate, p.sample_rate),
+            ));
+        }
+        Some(super::audio::read_ir_at(path, p.sample_rate)?)
     } else {
         None
     };

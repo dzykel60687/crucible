@@ -154,6 +154,25 @@ pub(crate) fn read_ir(path: &Path) -> Result<(Vec<Vec<f32>>, u32), DawError> {
     read_wav(path)
 }
 
+/// An impulse response at the project's `rate`: converted if the file is at another (review
+/// D2; the caller has the person's yes). A convolution adds up one product per IR sample, so the
+/// same reverb at twice the rate has twice the samples and would be twice as loud: the converted
+/// IR is scaled by `file rate / rate`, which keeps the sound the same (test
+/// `an_impulse_response_at_another_rate_sounds_the_same_converted`).
+pub(crate) fn read_ir_at(path: &Path, rate: u32) -> Result<Vec<Vec<f32>>, DawError> {
+    let (ch, from) = read_ir(path)?;
+    if from == rate {
+        return Ok(ch);
+    }
+    let k = (f64::from(from) / f64::from(rate)) as f32;
+    ch.iter()
+        .map(|c| convert_channel(c, from, rate).map(|mut v| {
+            v.iter_mut().for_each(|s| *s *= k);
+            v
+        }))
+        .collect()
+}
+
 /// Every channel of a WAV file, as floats, and its rate.
 fn read_wav(path: &Path) -> Result<(Vec<Vec<f32>>, u32), DawError> {
     let i = info(path)?;
@@ -339,7 +358,8 @@ fn convert_channel(x: &[f32], from: u32, to: u32) -> Result<Vec<f32>, DawError> 
     use rubato::{Indexing, Resampler};
     let fail = |e: String| DawError::new(Code::ConvertFailed, format!("{from} Hz to {to} Hz: {e}"));
     let mut rs = resampler(from, to, 1).map_err(fail)?;
-    let expected = (x.len() as f64 * f64::from(to) / f64::from(from)).ceil() as usize;
+    // In whole numbers, so a clip's length counted elsewhere (`project.tempo`) is the same.
+    let expected = crucible_project::frames_at(x.len() as u64, from, to) as usize;
     let mut skip = rs.output_delay();
     let (mut inbuf, mut outbuf) = (vec![0.0f64; rs.input_frames_max()], vec![0.0f64; rs.output_frames_max()]);
     let mut out = Vec::with_capacity(expected);
@@ -677,7 +697,7 @@ fn free_name(dir: &Path, wanted: &str, file: &Path) -> (String, bool) {
 // ---------------------------------------------------------------- commands
 
 /// E5017 for a file at another rate, saying what can be done about it.
-fn rate_refused(what: &str, file_rate: u32, rate: u32, seconds: f64) -> DawError {
+pub(crate) fn rate_refused(what: &str, file_rate: u32, rate: u32, seconds: f64) -> DawError {
     DawError::new(
         Code::SampleRateMismatch,
         format!("{what} is {file_rate} Hz, {seconds:.1} s long; the project is {rate} Hz. Add --convert to convert it to {rate} Hz while it plays (the file itself is kept as it is), or set the project to {file_rate} Hz with project.rate"),
@@ -874,14 +894,21 @@ fn audio_locate(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 }
 
 /// Whether `new` can stand in for the project's missing file `old`: for a clip, the same length
-/// and rate (E5027 names both if not); for an impulse response, one IR Reverb can use.
+/// and rate (E5027 names both if not); for an impulse response, one IR Reverb can use, at the
+/// rate the old one was used at (so a yes to convert is never carried over to another rate).
 fn same_recording(e: &Engine, old: &str, new: &Path) -> Result<(), DawError> {
     let want = e.project.clips.iter().find_map(|c| match &c.content {
         Content::Audio { source, frames, rate, .. } if source == old && *frames > 0 => Some((*frames, *rate)),
         _ => None,
     });
     let Some((frames, rate)) = want else {
-        return super::fx::check_ir(new, e.project.sample_rate).map(|_| ());
+        let i = super::fx::check_ir(new)?;
+        let agreed = e.project.tracks.iter().flat_map(|t| &t.effects).find(|f| f.file.as_deref() == Some(old)).map_or(0, |f| f.rate);
+        let was = if agreed != 0 { agreed } else { e.project.sample_rate };
+        if i.rate != was {
+            return Err(DawError::new(Code::AudioNotTheSame, format!("{} is {} Hz; the missing impulse response {old} was used at {was} Hz", new.display(), i.rate)));
+        }
+        return Ok(());
     };
     let ext = new.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
     let (n, r) = if ext == "wav" || ext == "wave" {
@@ -1426,7 +1453,7 @@ impl Converter {
     /// The rest: the frames still buffered, then silence through the resampler until the whole
     /// converted length is out.
     fn finish(&mut self, out: &mut Out) -> Result<(), DawError> {
-        let expected = (self.fed as f64 * f64::from(self.to) / f64::from(self.from)).ceil() as u64;
+        let expected = crucible_project::frames_at(self.fed, self.from, self.to);
         let mut real = self.filled;
         while self.made < expected {
             self.inbuf[real..self.chunk].fill(0.0);
@@ -1883,11 +1910,115 @@ mod tests {
         // so it now starts one second in instead of half a second: the same audio, later.
         run(&mut e, "undo; project.tempo 60").unwrap();
         let c = &e.project().clips[0];
-        assert_eq!((c.start, c.length), (960, 960));
+        assert_eq!((c.start, c.length), (crucible_project::PPQ, crucible_project::PPQ));
         run(&mut e, &format!("project.export \"{}\"", b.display())).unwrap();
         let (before, after) = (ints(&a), ints(&b));
         assert_eq!(after.len(), 2 * 96_000);
         assert_eq!(&after[2 * 48_000..], &before[2 * 24_000..], "same samples, starting one second in");
+    }
+
+    /// D-050 (review D1): a clip lands on the exact frame it was placed at, at any tempo and rate.
+    /// With 960 ticks a beat it could only land every 600 frames at 20 BPM and 192 kHz.
+    #[test]
+    fn a_clip_lands_on_its_exact_frame_at_any_tempo_and_rate() {
+        for (rate, bpm, frame) in [(192_000u32, 20.0, 12_346u64), (44_100, 133.7, 7_777), (48_000, 999.0, 2_885)] {
+            let (mut e, dir, inp) = project(&format!("frame{rate}"));
+            run(&mut e, &format!("project.rate {rate}; project.tempo {bpm}")).unwrap();
+            let click = inp.join("click.wav");
+            let mut x = vec![0.0f32; 100];
+            x[0] = 0.5;
+            wav(&click, rate, 1, "32f", &x);
+            let beat = frame as f64 * bpm / (60.0 * f64::from(rate));
+            import_place(&mut e, &click, "Gtr", beat);
+            let out = dir.join("x.wav");
+            run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
+            let got = floats(&out).chunks(2).position(|f| f[0] != 0.0);
+            assert_eq!(got, Some(frame as usize), "{rate} Hz, {bpm} BPM");
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        }
+    }
+
+    /// D-050 (review D1): an audio clip trimmed at odd frames keeps every frame through tempo
+    /// changes, down to 20 BPM and up to 999: each tempo plays the same samples from its beat, and
+    /// back at the first tempo the export is identical.
+    #[test]
+    fn tempo_changes_never_lose_a_frame_of_audio() {
+        let (mut e, dir, inp) = project("tempo-frames");
+        let src = inp.join("n.wav");
+        wav(&src, 48_000, 1, "24", &noise(48_001));
+        import_place(&mut e, &src, "Gtr", 1.0);
+        // 120 BPM: a beat is 24,000 frames. Trim 1,001 frames off the front and end 40,007 in.
+        let b = |frames: f64| 1.0 + frames / 24_000.0;
+        run(&mut e, &format!("clip.trim #1 --start {} --end {}", b(1_001.0), b(40_007.0))).unwrap();
+        let want: Vec<i32> = ints(&src)[1_001..40_007].to_vec();
+        let out = dir.join("x.wav");
+        let export = |e: &mut Engine| {
+            run(e, &format!("project.export \"{}\" --bits 24", out.display())).unwrap();
+            let p = e.project();
+            let at = (p.clips[0].start as f64 * p.frames_per_tick()).round() as usize;
+            (ints(&out), at)
+        };
+        let (first, at) = export(&mut e);
+        let left = |s: &[i32], at: usize| s.chunks(2).skip(at).take(want.len()).map(|f| f[0]).collect::<Vec<_>>();
+        assert_eq!(left(&first, at), want, "the trimmed window, exactly");
+        for (k, bpm) in [20.0, 999.0, 97.3, 133.7, 61.13, 120.0, 37.5, 20.0, 999.0].into_iter().enumerate() {
+            run(&mut e, &format!("project.tempo {bpm}")).unwrap();
+            let (s, at) = export(&mut e);
+            assert_eq!(s.len() / 2, at + want.len(), "change {k}, {bpm} BPM: the clip ends where its audio does");
+            assert_eq!(left(&s, at), want, "change {k}, {bpm} BPM: every frame, none lost or added");
+        }
+        run(&mut e, "project.tempo 120").unwrap();
+        assert_eq!(export(&mut e).0, first, "back at 120 BPM the export is identical");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Review D2: an impulse response at another rate is used only with a yes, and converted it
+    /// sounds as it does at its own rate. A convolution sums one product per IR sample, so twice
+    /// the samples would be 6 dB louder without the level correction in `read_ir_at`.
+    #[test]
+    fn an_impulse_response_at_another_rate_sounds_the_same_converted() {
+        let mut level = Vec::new();
+        for rate in [48_000u32, 96_000] {
+            let (mut e, dir, inp) = project(&format!("ir{rate}"));
+            let ir = inp.join("ir.wav");
+            let mut x = Xorshift(7);
+            // 0.2 s of decaying noise, recorded at 48 kHz.
+            let h: Vec<f32> = (0..9_600).map(|k| (x.unit() - 0.5) * (-(k as f32) / 1_500.0).exp()).collect();
+            wav(&ir, 48_000, 1, "32f", &h);
+            run(&mut e, &format!("project.rate {rate}")).unwrap();
+            let tone = inp.join("tone.wav");
+            wav(&tone, rate, 2, "32f", &sine_stereo(f64::from(rate), 1_000.0, rate as usize));
+            import_place(&mut e, &tone, "Gtr", 0.0);
+            run(&mut e, "fx.add Gtr irreverb; fx.set Gtr 1 mix 100; fx.set Gtr 1 normalise off").unwrap();
+            let choose = format!("fx.file Gtr 1 \"{}\"", ir.display());
+            if rate != 48_000 {
+                assert_eq!(run(&mut e, &choose).unwrap_err().code, Code::SampleRateMismatch, "another rate needs a yes");
+                run(&mut e, &format!("{choose} --convert")).unwrap();
+            } else {
+                run(&mut e, &choose).unwrap();
+            }
+            assert_eq!(e.project().tracks[0].effects[0].rate, 48_000, "the yes is recorded with the file's rate");
+            let out = dir.join("x.wav");
+            run(&mut e, &format!("project.export \"{}\" --bits 32f", out.display())).unwrap();
+            // The steady part, from 0.4 s to 0.9 s, left channel.
+            let s: Vec<f64> = floats(&out).chunks(2).map(|f| f64::from(f[0])).collect();
+            let w = &s[(0.4 * f64::from(rate)) as usize..(0.9 * f64::from(rate)) as usize];
+            level.push(10.0 * (w.iter().map(|v| v * v).sum::<f64>() / w.len() as f64).log10());
+
+            if rate == 96_000 {
+                // A file whose rate changed since it was chosen is refused (review A3).
+                wav(&ir, 44_100, 1, "32f", &h);
+                assert_eq!(run(&mut e, &format!("project.export \"{}\"", out.display())).unwrap_err().code, Code::AudioChanged);
+            } else {
+                // Changing the project's rate asks about impulse responses too, and records the yes.
+                let _ = run(&mut e, "clip.remove #1");
+                assert_eq!(run(&mut e, "project.rate 96000").unwrap_err().code, Code::SampleRateMismatch, "the IR is at 48 kHz");
+                run(&mut e, "project.rate 96000 --convert").unwrap();
+                assert_eq!(e.project().tracks[0].effects[0].rate, 48_000);
+            }
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        }
+        assert!((level[0] - level[1]).abs() < 0.05, "the reverb's level at 48 kHz {:.3} dB, converted to 96 kHz {:.3} dB", level[0], level[1]);
     }
 
     /// D-049: audio is used where it is, saved or not, and nothing is copied; Save as with
@@ -2284,18 +2415,18 @@ mod tests {
 
         run(&mut e, "clip.split #1 1").unwrap();
         let c = &e.project().clips;
-        assert_eq!((c[0].fade_in, c[0].fade_out, c[1].fade_in, c[1].fade_out), (480, 0, 0, 960), "the outer fades stay, none at the cut");
+        assert_eq!((c[0].fade_in, c[0].fade_out, c[1].fade_in, c[1].fade_out), (crucible_project::PPQ / 2, 0, 0, crucible_project::PPQ), "the outer fades stay, none at the cut");
         run(&mut e, &format!("project.export \"{}\" --bits 32f", b.display())).unwrap();
         assert_eq!(floats(&b), x, "a split clip with fades sounds the same");
 
         run(&mut e, "undo; project.tempo 60").unwrap();
         let c = &e.project().clips[0];
-        assert_eq!((c.fade_in, c.fade_out), (240, 480), "a quarter and a half second at 60 BPM");
+        assert_eq!((c.fade_in, c.fade_out), (crucible_project::PPQ / 4, crucible_project::PPQ / 2), "a quarter and a half second at 60 BPM");
         run(&mut e, "project.tempo 120").unwrap();
         assert!(run(&mut e, "clip.fade #1 --in -1").is_err(), "a negative fade is refused");
         run(&mut e, "clip.fade #1 --in 5").unwrap();
         let c = &e.project().clips[0];
-        assert_eq!((c.fade_in, c.fade_out), (1920, 0), "a fade longer than the clip is shortened to fit, the other gives way");
+        assert_eq!((c.fade_in, c.fade_out), (2 * crucible_project::PPQ, 0), "a fade longer than the clip is shortened to fit, the other gives way");
         run(&mut e, "track.add Keys --kind instrument; clip.add Keys 0 4").unwrap();
         assert!(run(&mut e, "clip.fade #2 --in 1").is_err(), "MIDI clips have no fades");
     }
@@ -2317,7 +2448,7 @@ mod tests {
         let inside = r.data["inside"].as_array().unwrap().clone();
         assert_eq!(inside.len(), 1);
         let mid = e.project().clips.iter().find(|c| u64::from(c.id) == inside[0].as_u64().unwrap()).unwrap();
-        assert_eq!((mid.start, mid.length), (480, 960), "the marked half second is its own clip");
+        assert_eq!((mid.start, mid.length), (crucible_project::PPQ / 2, crucible_project::PPQ), "the marked half second is its own clip");
         run(&mut e, &format!("project.export \"{}\" --bits 32f", b.display())).unwrap();
         assert_eq!(floats(&b), before, "cutting changes nothing in the sound");
         run(&mut e, "undo").unwrap();
@@ -2334,9 +2465,9 @@ mod tests {
 
         // Out: marked from half way to past the end, the clip fades out over its last half.
         run(&mut e, "range.fade #1 1 3 out").unwrap();
-        assert_eq!(e.project().clips[0].fade_out, 960);
+        assert_eq!(e.project().clips[0].fade_out, crucible_project::PPQ);
         run(&mut e, "range.fade #1 0 0.5 in").unwrap();
-        assert_eq!(e.project().clips[0].fade_in, 480);
+        assert_eq!(e.project().clips[0].fade_in, crucible_project::PPQ / 2);
         assert!(run(&mut e, "range.fade #1 0.5 1 in").is_err(), "no clip starts in the marked part");
         assert!(run(&mut e, "range.delete #1 3 4").is_err(), "nothing to delete there");
         assert!(run(&mut e, "range.split #1 1 0.5").is_err(), "the end must come after the start");

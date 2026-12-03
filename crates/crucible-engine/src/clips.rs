@@ -11,7 +11,7 @@ use super::{Engine, clean_name, db, range};
 use crate::command::{Args, Kind, Reply, Spec, opt, req};
 use crate::Effect;
 use crucible_diagnostics::{Code, DawError};
-use crucible_project::{Clip, Content, Note, PPQ, TrackKind};
+use crucible_project::{self as store, Clip, Content, Note, PPQ, TrackKind};
 use serde_json::json;
 
 const MAX_NOTES: usize = 100_000;
@@ -109,6 +109,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             req("start", Kind::Number, "where the clip starts, in beats from the song start"),
             req("length", Kind::Number, "its length in beats"),
             req("notes", Kind::Text, "the notes as pitch:start:length:velocity in ticks from the clip's start, separated by commas"),
+            opt("ppq", Kind::Int, "ticks per beat the notes are counted in (Stop writes it); without it 960, as in a crash journal from before format 10"),
             opt("name", Kind::Text, "clip name (default: Take and a number)"),
         ],
         help: "Put a recorded take on an instrument track as one MIDI clip. Stop writes this after Record (D-047); one undo step.",
@@ -567,6 +568,12 @@ fn clip_take(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let track = track_id(e, a)?;
     let (start, length) = (ticks(a.need_number("start")?)?, ticks(a.need_number("length")?)?);
     let bad = |what: &str| DawError::new(Code::BadArgument, format!("'{what}' is not a note: each is pitch:start:length:velocity in whole numbers"));
+    // The notes' own ticks per beat. A take journaled before format 10 says none and was in 960ths.
+    let ppq = a.int("ppq").unwrap_or(store::OLD_PPQ);
+    if !(1..=PPQ).contains(&ppq) {
+        return Err(DawError::new(Code::ValueOutOfRange, format!("--ppq {ppq} must be 1 to {PPQ}")));
+    }
+    let scaled = |t: i64| (i128::from(t) * i128::from(PPQ) / i128::from(ppq)).try_into().map_err(|_| refuse("a note lies too far out"));
     let mut notes = Vec::new();
     for part in a.need_text("notes")?.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let n: Vec<i64> = part.split(':').map(|x| x.trim().parse().map_err(|_| bad(part))).collect::<Result<_, _>>()?;
@@ -574,7 +581,7 @@ fn clip_take(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         if !(0..=127).contains(&pitch) || !(1..=127).contains(&velocity) || at < 0 || len <= 0 {
             return Err(bad(part));
         }
-        notes.push(Note { pitch: pitch as u8, start: at, length: len, velocity: velocity as u8 });
+        notes.push(Note { pitch: pitch as u8, start: scaled(at)?, length: scaled(len)?.max(1), velocity: velocity as u8 });
     }
     if notes.len() > MAX_NOTES {
         return Err(refuse(format!("a take of {} notes is more than a clip holds ({MAX_NOTES})", notes.len())));

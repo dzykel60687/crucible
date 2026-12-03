@@ -409,6 +409,8 @@ fft-convolver's own benchmark (mono, 512-sample blocks, AMD Ryzen 9900X desktop;
    the application. Crucible's rule 1 allows one conversion at the edge with a visible label. The
    choice between refusing and converting is Q13 in `09-open-questions.md`; IR files should follow
    whatever Dzyan decides there. A rate mismatch left uncorrected changes the room's size and pitch.
+   **Decided 2026-12-03 (D-051):** converted with the person's yes, as clips are, and scaled by
+   file rate / project rate so the level stays the same.
 3. **Trim leading silence** to just before the first sample within about 60 dB of the peak, keeping
    the direct sound so the IR's timing against the dry signal stays honest. Pre-delay is then a
    separate, explicit control. ReaVerb's start position does the same job by hand
@@ -423,7 +425,8 @@ fft-convolver's own benchmark (mono, 512-sample blocks, AMD Ryzen 9900X desktop;
    ([ConvolverNode, calculateNormalizationScale](https://webaudio.github.io/web-audio-api/#ConvolverNode)).
    ReaVerb offers "Normalize impulse" and a −18 dB attenuation for the same reason
    ([guide 11.3](https://www.reaper.fm/guides/ReaEffectsGuide.pdf)). Crucible: energy normalisation
-   on by default, shown in the effect panel, off for the null test.
+   on by default, shown in the effect panel, off for the null test. It has no sample-rate
+   correction yet, so its level moves about 3 dB from 48 to 96 kHz (review D9, open).
 7. **Cap the length** (proposed: 10 s) and report memory use.
 8. **Precompute the partitions**, then hand the finished convolver to the audio thread in one swap.
    Changing IRs while playing should crossfade between the old and new convolver

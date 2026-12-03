@@ -7,10 +7,13 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Committed, not released (2026-12-03):** the sound-and-code review's fixes: the rate converter
+- **Pushed, not released (2026-12-03):** the sound-and-code review's fixes: the rate converter
   now keeps the top octave (192 to 48 kHz was 15 dB down at 20 kHz), and list A1-A9 (NaN no longer
   silences the mix, audio-thread panics are caught, changed files are refused, Save as undoes
   itself on failure, and smaller ones). `docs/reviews/2026-12-03-sound-and-code-review.md`.
+  Then D1 and D2: ticks fine enough that every sample has its own (D-050, **project format 10**:
+  0.0.8 cannot open a project saved by this build), and impulse responses at another rate
+  converted with a yes, level kept (D-051).
 - **Released: 0.0.8** on GitHub (`v0.0.8`, pre-release, 2026-11-30; see the session log for
   commit and checks; never installed). D-049: imported audio is used where it is, never copied;
   missing files are red and found by a double-click; Save as can copy the audio in. Project
@@ -152,7 +155,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
-| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A fixed and committed) | D1 audio positions in samples before input recording? D2 convert impulse responses at another rate? D3-D8 when? |
+| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1 and D2 done and pushed) | D3-D8 when? D9: correct IR Normalise for the sample rate (changes existing reverb levels at other rates)? |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
@@ -279,7 +282,9 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 
 ## Standing approvals
 
-None standing for commits or pushes. One-off, 2026-11-30: commit, push and release `v0.0.8`
+**Standing, from 2026-12-03:** his word "If and when I ever say 'commit', I also mean push." So
+whenever he says commit, commit and push to origin (privacy scan first). This does not cover tags or
+releases: those still need his word (a version number or "release"). One-off, 2026-11-30: commit, push and release `v0.0.8`
 ("Push the linked files changes as 0.0.8"). One-off, 2026-11-29: commit, push and release `v0.0.7`
 ("Yes to 1 and 2", answering "Release these as 0.0.7 now, before I start input recording: yes or
 no?"; 2 was Q25, a design yes, not a commit). One-off, 2026-11-28 (night): "project as one crucible file. and add
@@ -318,6 +323,27 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-03, last: review D1 and D2 (Claude Opus 5.5)
+
+His word: "Do D1 and D2 then if you recommend those. Then commit and push. If and when I ever say
+'commit', I also mean push." (Now a standing approval, above.)
+- **D1, D-050:** `PPQ` 960 to 9,600,000; format 10, older files scaled on reading; `project.tempo`
+  goes through whole frames, and measures a converted file at the project's rate (it used the
+  file's own rate: a 44.1 kHz file in a 48 kHz project lost 8 % on a tempo change). `clip.take
+  --ppq` keeps old crash journals right. Done differently from the review's wording (samples for
+  audio, ticks for MIDI): two units in every clip command and 25 window places was the riskier
+  change for the same exactness; reasons in D-050.
+- **D2, D-051:** `fx.file --convert`, `project.rate` asks about IRs too, the effect keeps the yes
+  as `rate`, a converted IR is scaled by file rate / project rate. The window asks with the clip
+  question. Found on the way, not changed: D9 (Normalise depends on the rate, ~3 dB per octave).
+- **Verified by machine:** 114 unit tests (6 new: frame-exact placement at three rate/tempo
+  pairs, nine tempo changes keep every frame, format 9 opens unchanged, old-journal takes, exact
+  `frames_at`, IR level within 0.05 dB). The two D1 tests were run with `PPQ` back at 960 and fail
+  (click at frame 12,600 instead of 12,346); the IR test fails by 6.03 dB without the level
+  correction. Clippy and tsc clean. Window test 130/130 (2 new checks: the IR convert question).
+- **Not verified:** by ear or on his hardware. Old projects opening is tested on a hand-made
+  format-9 file, not on one of his.
 
 ### 2026-12-03, later: fixing list A (Claude Opus 5.5)
 

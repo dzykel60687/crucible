@@ -311,7 +311,7 @@ He asked for intuitive mouse work: dragging, moving, copy and paste, clicking. F
 UI would have left undo, the crash journal and the CLI blind to it, so clips and notes moved into
 the project model ahead of the rest of M2 (transport and audio still wait for M0).
 - Model: `Clip { track, start, length, offset, gain_db, content }`, content audio (a source file
-  name) or MIDI notes. Positions are integer ticks, 960 per beat, so edits never drift. Format 2;
+  name) or MIDI notes. Positions are integer ticks, 960 per beat (9,600,000 since D-050), so edits never drift. Format 2;
   format-1 projects open with no clips.
 - Commands: `clip.add/remove/move/copy/trim/split/rename/gain/quantize/list/notes`,
   `note.add/remove/edit`, `edit.copy/cut/paste`, `project.demo`. A command naming several clips
@@ -1170,6 +1170,48 @@ copy it again to an internal folder." Every import was copied into the project's
   use it, as in Reaper.
 - Peak caches are now named by the file and a key of its full path, so two `take.wav` in
   different folders never share one.
+
+## D-050. Ticks fine enough that every sample has its own. *Decided by Dzyan 2026-12-03 ("Do D1 and D2 then if you recommend those", review D1); the method is Claude's.*
+
+The 2026-12-03 review (D1) found that positions were whole ticks at 960 per beat: 25 frames at
+120 BPM and 48 kHz, 150 at 20 BPM, 600 at 20 BPM and 192 kHz. A clip could not sit on an exact
+frame, which recorded takes need, and each tempo change re-rounded audio windows to that grid.
+
+- **`PPQ` is now 9,600,000** (960 × 10,000; it still divides by 2, 3, 4, 5, 6, 8, 10, 12, 15
+  and 16). At the slowest tempo (20 BPM) and highest rate (192 kHz) a frame is more than 16
+  ticks, so a clip placed at a frame plays at exactly that frame. Format 10; an older file's ticks
+  are multiplied by 10,000 when read, so it opens with everything where it was.
+- **Tempo changes go through whole frames.** `project.tempo` reads each audio window (offset,
+  length, fades) back as the exact frame count it stood for, then writes it at the new tempo.
+  Nothing is lost however often the tempo changes (test: nine changes from 20 to 999 BPM and back,
+  every frame kept, export identical). Audio clips still stay on their beat, as before.
+- **Rejected: audio positions in samples, MIDI in ticks** (the review's first wording). Two units
+  in one `start` field would run through every clip command, the clipboard, the marked-part
+  commands and about 25 places in the window, with nothing to stop one being read as the other.
+  Ardour 7 met the same problem with a time type that carries its unit; one fine unit is simpler
+  here and as exact at the frame.
+- `clip.take` carries `--ppq`, so a crash journal written before format 10 (in 960ths) replays a
+  take where it was played. The window's `PPQ` (`app/src/engine.ts`) and the GUI test's must match.
+- Also fixed on the way: `project.tempo` measured a converted file's length at the file's own
+  rate, so a 44.1 kHz file in a 48 kHz project lost its last 8 % on a tempo change.
+
+## D-051. Impulse responses at another rate are converted with a yes, as clips are. *Decided by Dzyan 2026-12-03 (review D2); the details are Claude's.*
+
+IR Reverb refused an impulse response at another rate than the project's, and `project.rate` did
+not look at them: a 48 kHz project with a 48 kHz IR changed to 96 kHz stopped Play.
+
+- `fx.file` refuses an IR at another rate (E5017) unless `--convert`; the window asks with the same
+  question as for a clip. `project.rate` lists impulse responses with the clips and needs the same
+  `--convert`. The yes is kept as the effect's `rate` (the file's rate), so a file whose rate later
+  changes is refused (E5028), as a clip is. An IR chosen before format 10 has no rate kept: at
+  another rate it is refused until chosen again.
+- The converted IR is scaled by `file rate / project rate`. A convolution sums one product per IR
+  sample, so the same reverb at twice the rate would be 6 dB louder without it (measured: 6.03 dB
+  without, under 0.05 dB with; test `an_impulse_response_at_another_rate_sounds_the_same_converted`).
+- Open, found on the way: with Normalise on (the default) the reverb's level already depends on
+  the project's rate, by about 3 dB from 48 to 96 kHz, converted or not, because the energy it
+  evens out is counted per sample. Review item D9; not changed without his word, since fixing it
+  changes existing projects at rates other than the one chosen as reference.
 
 ---
 

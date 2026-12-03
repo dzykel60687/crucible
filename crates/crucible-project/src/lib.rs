@@ -52,7 +52,9 @@ use std::sync::Arc;
 /// 7: audio clips carry fades (`fade_in`, `fade_out`); an older build would play them without.
 /// 8: the project is one `<name>.crucible` file with the plugins' settings inside (D-046).
 /// 9: audio files are paths, used where they are (D-049); before, names in an `audio` folder.
-pub const FORMAT: u32 = 9;
+/// 10: ticks are 10,000 times finer ([`PPQ`], D-050), and an IR Reverb records its file's rate
+/// (`rate`, D2 of the 2026-12-03 review). An older file's ticks are scaled up when it is read.
+pub const FORMAT: u32 = 10;
 /// A project file's extension.
 pub const EXTENSION: &str = "crucible";
 /// Folder for plugin settings as loose files, one per instrument: in the working folder
@@ -67,8 +69,16 @@ const STATES_KEY: &str = "plugin_states";
 const SIDE_NOTE: &str = "which project.txt";
 
 /// Musical time resolution: ticks per quarter note. Positions are whole ticks, never floats, so
-/// edits never drift. 960 divides by 2, 3, 4, 5, 6, 8, 10, 12, 15 and 16.
-pub const PPQ: i64 = 960;
+/// edits never drift. It divides by 2, 3, 4, 5, 6, 8, 10, 12, 15 and 16, as 960 did.
+///
+/// Fine enough that every sample frame has ticks of its own (D-050): at the slowest tempo
+/// (20 BPM) and the highest rate (192 kHz) a beat is 576,000 frames, so a frame is more than 16
+/// ticks. A clip placed at a frame therefore plays at exactly that frame, and an audio clip's
+/// length survives any number of tempo changes to the frame (`project.tempo` goes through whole
+/// frames). Before format 10 it was 960: 25 frames per tick at 120 BPM, 150 at 20 BPM.
+pub const PPQ: i64 = 9_600_000;
+/// The resolution before format 10. An older file's ticks are multiplied by `PPQ / OLD_PPQ`.
+pub const OLD_PPQ: i64 = 960;
 
 /// Sample rates a project may use.
 pub const SAMPLE_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
@@ -129,6 +139,16 @@ pub struct Clip {
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
+}
+
+/// How many frames `frames` at `from` Hz become at `to` Hz: the exact ratio rounded up, in
+/// whole numbers so no rounding error creeps in. The rate converter makes exactly this many,
+/// and a clip's length at the project's rate is counted with it.
+pub fn frames_at(frames: u64, from: u32, to: u32) -> u64 {
+    if from == to || from == 0 {
+        return frames;
+    }
+    (u128::from(frames) * u128::from(to)).div_ceil(u128::from(from)) as u64
 }
 
 impl Clip {
@@ -240,6 +260,15 @@ pub struct Effect {
     /// IR Reverb: the impulse-response file's full path, as for an audio clip's `source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// IR Reverb: the file's sample rate when it was chosen, or when the person agreed to convert
+    /// it. Another rate than the project's is converted while it plays only if it matches this;
+    /// a file whose rate has changed since is refused, as a clip's is. 0: chosen before format 10.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rate: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +326,27 @@ impl Project {
     /// Sample frames per tick at the project's tempo and rate.
     pub fn frames_per_tick(&self) -> f64 {
         f64::from(self.sample_rate) * 60.0 / (self.tempo_bpm * PPQ as f64)
+    }
+
+    /// Multiply every tick in the project by `k`: positions, lengths, fades, notes and the end.
+    /// For reading a file from before format 10. `None` if a value would not fit.
+    fn scale_ticks(&mut self, k: i64) -> Option<()> {
+        self.end = self.end.checked_mul(k)?;
+        for i in 0..self.clips.len() {
+            let c = self.clip_mut(i);
+            for v in [&mut c.start, &mut c.length, &mut c.offset, &mut c.fade_in, &mut c.fade_out] {
+                *v = v.checked_mul(k)?;
+            }
+            match &mut c.content {
+                Content::Audio { source_length, .. } => *source_length = source_length.checked_mul(k)?,
+                Content::Midi { notes } => {
+                    for n in notes {
+                        (n.start, n.length) = (n.start.checked_mul(k)?, n.length.checked_mul(k)?);
+                    }
+                }
+            }
+        }
+        Some(())
     }
 
     /// The clip at `i`, for editing. Copies it first if an undo step or a front end's last view
@@ -568,6 +618,10 @@ pub fn load(path: &Path) -> Result<Loaded, DawError> {
     }
     let mut project: Project = serde_json::from_value(value).map_err(|e| fail(e.to_string()))?;
     project.validate().map_err(fail)?;
+    // Ticks 10,000 times finer from format 10 (D-050): the same places, in the new unit.
+    if format < 10 {
+        project.scale_ticks(PPQ / OLD_PPQ).ok_or_else(|| fail("a position or length is too large".into()))?;
+    }
     // Audio files to full paths (D-049). Before format 9 they were names in the `audio` folder.
     let folder = project_folder(&file);
     let folder = std::path::absolute(&folder).unwrap_or(folder);
@@ -891,7 +945,7 @@ mod tests {
             p.add_clip(Clip { id: 0, track: t, name: format!("c{n}"), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content });
         }
         p.next_effect_id = 2;
-        p.tracks[0].effects.push(Effect { id: 1, kind: "ir".into(), bypass: false, params: Default::default(), file: Some(outside.to_string_lossy().into_owned()) });
+        p.tracks[0].effects.push(Effect { id: 1, kind: "ir".into(), bypass: false, params: Default::default(), file: Some(outside.to_string_lossy().into_owned()), rate: 0 });
         let file = save(&p, &dir, &States::new()).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"source\": \"takes/take 1.wav\""), "inside: relative, with /\n{text}");
@@ -942,6 +996,44 @@ mod tests {
         assert!(p1.clips.is_empty() && p1.next_clip_id == 1 && p1.name == "Old");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&old_dir);
+    }
+
+    /// D-050: a file from before format 10 counted 960 ticks a beat. Every tick in it is scaled
+    /// up on reading, so it opens with everything where it was.
+    #[test]
+    fn a_format_9_file_opens_with_everything_where_it_was() {
+        let dir = temp("format9");
+        let mut p = Project::default();
+        let (keys, gtr) = (p.add_track("Keys".into(), TrackKind::Instrument), p.add_track("Gtr".into(), TrackKind::Audio));
+        let notes = vec![Note { pitch: 60, start: 240, length: 960, velocity: 100 }];
+        p.add_clip(Clip { id: 0, track: keys, name: "A".into(), start: 3_840, length: 7_680, offset: 480, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes } });
+        let audio = Content::Audio { source: "x.wav".into(), source_length: 1_920, frames: 48_000, rate: 48_000 };
+        p.add_clip(Clip { id: 0, track: gtr, name: "B".into(), start: 960, length: 1_440, offset: 120, gain_db: 0.0, fade_in: 96, fade_out: 192, content: audio });
+        p.end = 9_600;
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["format"] = 9.into();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Old.crucible");
+        std::fs::write(&file, v.to_string()).unwrap();
+        let q = load(&file).unwrap().project;
+        let k = PPQ / OLD_PPQ;
+        assert_eq!((q.format, q.end), (FORMAT, 9_600 * k));
+        let (a, b) = (&q.clips[0], &q.clips[1]);
+        assert_eq!((a.start, a.length, a.offset), (3_840 * k, 7_680 * k, 480 * k));
+        let Content::Midi { notes } = &a.content else { panic!("MIDI") };
+        assert_eq!((notes[0].start, notes[0].length), (240 * k, 960 * k));
+        assert_eq!((b.start, b.length, b.offset, b.fade_in, b.fade_out), (960 * k, 1_440 * k, 120 * k, 96 * k, 192 * k));
+        let Content::Audio { source_length, frames, .. } = &b.content else { panic!("audio") };
+        assert_eq!((*source_length, *frames), (1_920 * k, 48_000), "frames are frames, not ticks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frames_at_is_the_exact_ratio_rounded_up() {
+        assert_eq!(frames_at(44_100, 44_100, 48_000), 48_000);
+        assert_eq!(frames_at(147, 44_100, 48_000), 160, "exact: no float error rounds it up to 161");
+        assert_eq!(frames_at(148, 44_100, 48_000), 162);
+        assert_eq!((frames_at(5, 0, 48_000), frames_at(5, 48_000, 48_000)), (5, 5));
     }
 
     #[test]

@@ -926,24 +926,28 @@ fn project_rename(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 fn project_tempo(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let bpm = range("tempo", a.need_number("bpm")?, 20.0, 999.0, " BPM")?;
     // Audio keeps its real duration: each clip stays on its beat, and its window into the file
-    // (offset, length) and the file's length are re-expressed in ticks at the new tempo.
+    // (offset, length, fades) and the file's length are re-expressed in ticks at the new tempo.
+    // They go through whole frames (D-050): a frame is many ticks, so each value is read back as
+    // the exact frame count it stood for and nothing is lost however often the tempo changes.
     let old = e.project.frames_per_tick();
     e.project.tempo_bpm = bpm;
     let new = e.project.frames_per_tick();
+    let rate = e.project.sample_rate;
+    let to_ticks = |frames: f64| (frames / new).round() as i64;
+    let retime = |t: i64| to_ticks((t as f64 * old).round());
     for i in 0..e.project.clips.len() {
         if !e.project.clips[i].has_audio_file() {
             continue;
         }
         let c = e.project.clip_mut(i);
-        let to_ticks = |frames: f64| (frames / new).round() as i64;
-        let (from, len) = (c.offset as f64 * old, c.length as f64 * old);
-        let (fade_in, fade_out) = (c.fade_in as f64 * old, c.fade_out as f64 * old);
-        if let Content::Audio { source_length, frames, .. } = &mut c.content {
-            *source_length = (*frames as f64 / new).ceil().max(1.0) as i64;
-            c.offset = to_ticks(from).min(*source_length - 1);
-            c.length = to_ticks(len).clamp(1, *source_length - c.offset);
+        let (from, len, fade_in, fade_out) = (retime(c.offset), retime(c.length), retime(c.fade_in), retime(c.fade_out));
+        if let Content::Audio { source_length, frames, rate: file_rate, .. } = &mut c.content {
+            // The file's length as it plays, at the project's rate (converted if it is at another).
+            *source_length = (store::frames_at(*frames, *file_rate, rate) as f64 / new).ceil().max(1.0) as i64;
+            c.offset = from.min(*source_length - 1);
+            c.length = len.clamp(1, *source_length - c.offset);
         }
-        (c.fade_in, c.fade_out) = (to_ticks(fade_in), to_ticks(fade_out));
+        (c.fade_in, c.fade_out) = (fade_in, fade_out);
         c.fit_fades();
     }
     Ok(Reply::new(format!("Tempo {} BPM", e.project.tempo_bpm), json!({ "tempo_bpm": e.project.tempo_bpm })))
@@ -966,14 +970,31 @@ fn project_rate(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     // Clips whose files are at another rate are converted while they play, if agreed to. What
     // that costs in memory is said up front: about 4 bytes per sample, two channels assumed.
-    let mut others: Vec<(&str, u32, f64)> = Vec::new();
+    let mut others: Vec<(String, u32, f64)> = Vec::new();
     for c in &e.project.clips {
         if let Content::Audio { source, rate, frames, .. } = &c.content
             && *frames > 0
             && i64::from(*rate) != hz
-            && !others.iter().any(|o| o.0 == source.as_str())
+            && !others.iter().any(|o| o.0 == *source)
         {
-            others.push((source, *rate, *frames as f64 / f64::from(*rate)));
+            others.push((source.clone(), *rate, *frames as f64 / f64::from(*rate)));
+        }
+    }
+    // Impulse responses too (review D2): at another rate than the new one, they need the same yes.
+    // One chosen before format 10 has no rate recorded; its file says. A missing one is skipped:
+    // it is asked about when it is found again.
+    let mut irs: Vec<(usize, usize, u32)> = Vec::new();
+    for (ti, t) in e.project.tracks.iter().enumerate() {
+        for (fi, f) in t.effects.iter().enumerate() {
+            let Some(file) = f.file.as_deref() else { continue };
+            let Some(i) = fx::check_ir(Path::new(file)).ok() else { continue };
+            let r = if f.rate != 0 { f.rate } else { i.rate };
+            if i64::from(r) != hz {
+                irs.push((ti, fi, r));
+                if !others.iter().any(|o| o.0 == file) {
+                    others.push((file.to_string(), r, i.frames as f64 / f64::from(i.rate)));
+                }
+            }
         }
     }
     let memory_mb: f64 = others.iter().map(|o| o.2 * hz as f64 * 2.0 * 4.0 / 1_048_576.0).sum();
@@ -983,6 +1004,10 @@ fn project_rate(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             Code::SampleRateMismatch,
             format!("{} file(s) in this project are at other rates: {list}{}. Add --convert to convert them to {hz} Hz while they play (about {memory_mb:.0} MB of memory; the files stay as they are)", others.len(), if others.len() > 3 { ", ..." } else { "" }),
         ));
+    }
+    // The yes, recorded on each impulse response it covers.
+    for (ti, fi, r) in irs {
+        e.project.tracks[ti].effects[fi].rate = r;
     }
     e.project.sample_rate = hz as u32;
     let mut text = format!("Sample rate {hz} Hz");
@@ -1427,6 +1452,21 @@ mod tests {
         run(&mut again, &format!("project.open \"{}\"", dir.display())).unwrap();
         assert_eq!(again.project(), &expected, "journal replays the copy, then the paste");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-050: a recorded take's notes are in ticks. A crash journal from before format 10 wrote
+    /// them in 960ths with no --ppq; they still replay where they were played.
+    #[test]
+    fn a_take_from_an_old_crash_journal_lands_where_it_was_played() {
+        let mut e = Engine::new();
+        run(&mut e, "track.add Keys --kind instrument").unwrap();
+        run(&mut e, "clip.take --track Keys --start 0 --length 2 --notes 60:480:960:100").unwrap();
+        run(&mut e, &format!("clip.take --track Keys --start 4 --length 2 --notes 60:{}:{PPQ}:100 --ppq {PPQ}", PPQ / 2)).unwrap();
+        for c in &e.project().clips {
+            let Content::Midi { notes } = &c.content else { panic!("a MIDI clip") };
+            assert_eq!((notes[0].start, notes[0].length), (PPQ / 2, PPQ), "half a beat in, one beat long");
+        }
+        assert_eq!(run(&mut e, "clip.take Keys 8 1 60:0:1:100 --ppq 0").unwrap_err().code, Code::ValueOutOfRange);
     }
 
     #[test]
