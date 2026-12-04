@@ -2,11 +2,16 @@
 
 Update this file at the end of every session. Keep it short. Newest log entry on top.
 
-## Where things stand (as of 2026-12-03)
+## Where things stand (as of 2026-12-04)
 
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **Released: 0.0.10** on GitHub (`v0.0.10`, pre-release, 2026-12-04): 0.0.9 plus D-056,
+  instruments playing their clips mixed ahead on several cores, a seamless hand-over when a
+  keyboard takes a track mid-song, and the setting Settings, Audio, "Live instruments: One core /
+  Several cores" (off by default). He is testing it on the home desktop (UMC202HD, Axiom 61).
+  Same sheet, steps 11 to 13 are the new ones.
 - **Released: 0.0.9** on GitHub (`v0.0.9`, pre-release, 2026-12-03, commit `3833897`; built from
   the commit, window test 136 of 136, anonymous download hash matched; never installed). The sound-and-code review
   (`docs/reviews/2026-12-03-sound-and-code-review.md`): the rate converter keeps the top octave;
@@ -157,8 +162,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
-| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 built (after 0.0.9, pushed, not released): try it with Keyscape and Omnisphere, steps 11 to 13 of the 0.0.9 sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
-| 00a | **Test 0.0.9** (install it; it holds 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
+| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 released in 0.0.10: try it with Keyscape (and Omnisphere on the Lynx), steps 11 to 13 of the sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
+| 00a | **Test 0.0.10** (install it; it holds 0.0.9 and 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
@@ -289,7 +294,9 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 
 **Standing, from 2026-12-03:** his word "If and when I ever say 'commit', I also mean push." So
 whenever he says commit, commit and push to origin (privacy scan first). This does not cover tags or
-releases: those still need his word (a version number or "release"). One-off, 2026-11-30: commit, push and release `v0.0.8`
+releases: those still need his word (a version number or "release"). One-off, 2026-12-04: release
+D-056 as `v0.0.10` ("Release D-056 as 0.0.10, im going to test it now on main PC with UMC and
+Axiom"). One-off, 2026-11-30: commit, push and release `v0.0.8`
 ("Push the linked files changes as 0.0.8"). One-off, 2026-11-29: commit, push and release `v0.0.7`
 ("Yes to 1 and 2", answering "Release these as 0.0.7 now, before I start input recording: yes or
 no?"; 2 was Q25, a design yes, not a commit). One-off, 2026-11-28 (night): "project as one crucible file. and add
@@ -328,6 +335,13 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-04, last: released 0.0.10 (Claude Opus 5.5)
+
+His word: "Release D-056 as 0.0.10, im going to test it now on main PC with UMC and Axiom".
+- Version 0.0.10 in the four files; no dependency changed, so no new notices. The 0.0.9 test
+  sheet now names 0.0.10 (steps 1 to 10 hold for both, 11 to 13 are D-056).
+- **Released:** built from this commit; the checks and the download hash follow in the next docs commit.
 
 ### 2026-12-03, last: D-056 built (Claude Opus 5.5)
 
