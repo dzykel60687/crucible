@@ -947,6 +947,30 @@ check('no errors in the window\'s own code', pageErrors.length === 0, pageErrors
   check('Browse shows the system\'s own folder picker (closed again by the test)', /closed/.test(said) && answer?.[0]?.ok === true && answer[0].data?.folder == null, said.trim().slice(0, 160) || 'the picker never answered')
 }
 
+// 18b. D-057: an audio track hears its input live. The listen button lights and the engine says
+// the track listens; the input button's menu chooses input 2; the button again turns it off.
+// Whether this machine's inputs open is not the point here (the dev laptop has no interface).
+{
+  await typeInConsole('track.add Guitar --kind audio')
+  const last = async (sel) => (await js(`document.querySelectorAll(${JSON.stringify(sel)}).length`)) - 1
+  const row = `[...document.querySelectorAll('#header-rows .track')].at(-1)`
+  const listens = async () => ((await exec('input.status'))[0]?.data?.listening ?? []).map((l) => l.name)
+  check('an audio track has an input button (In 1) and a listen button', await js(`${row}.querySelector('.tinst.in')?.textContent === 'In 1' && !!${row}.querySelector('.tbtn.l')`), await js(`${row}.querySelector('.row1').textContent`))
+  await click('#header-rows .tbtn.l', await last('#header-rows .tbtn.l'))
+  await sleep(800)
+  const on = await listens()
+  check('the listen button lights, and the engine hears the track\'s input', on.includes('Guitar') && await js(`!!${row}.querySelector('.tbtn.l.on')`), `engine: ${JSON.stringify(on)}`)
+  await click('#header-rows .tinst.in', await last('#header-rows .tinst.in'))
+  const items = await js(`[...document.querySelectorAll('#layer .menu button')].map((b) => b.textContent)`)
+  await click('#layer .menu button', items.findIndex((t) => t.startsWith('Input 2')))
+  await sleep(400)
+  const t = (await project()).tracks.at(-1)
+  check('the input button\'s menu chooses input 2, saved with the track', JSON.stringify(t.sound_in) === '[2]' && await js(`${row}.querySelector('.tinst.in')?.textContent === 'In 2'`), `${items.join(' | ')} -> ${JSON.stringify(t.sound_in)}`)
+  await click('#header-rows .tbtn.l', await last('#header-rows .tbtn.l'))
+  await sleep(500)
+  check('...and the listen button turns it off again', (await listens()).length === 0 && await js(`!${row}.querySelector('.tbtn.l.on')`), JSON.stringify(await listens()))
+}
+
 // 19. Closing the window with unsaved changes asks first; "Don't save" then closes it (D-042).
 // Last, because the window is gone afterwards. The close is asked for the way the title bar's X
 // asks: from outside the page.

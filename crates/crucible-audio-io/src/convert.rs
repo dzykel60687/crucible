@@ -85,9 +85,58 @@ pub fn write_interleaved(src: &[f32], src_ch: usize, dst: &mut [u8], dev_ch: usi
     }
 }
 
+/// The other way (D-057): the device's interleaved bytes into floats, every channel kept.
+/// Integers are divided by the same power of two `write_interleaved` multiplies by, so a 24-bit
+/// input comes back as exactly the floats a 24-bit file of the same samples would give, and goes
+/// out again bit for bit. `src` holds whole frames; `dst` gets one float per sample.
+///
+/// Allocation-free: safe to call from the audio thread.
+pub fn read_interleaved(src: &[u8], fmt: DeviceSampleFormat, dst: &mut [f32]) {
+    let bps = fmt.bytes_per_sample();
+    for (o, b) in dst.iter_mut().zip(src.chunks_exact(bps)) {
+        let word = |n: usize| {
+            let mut w = [0u8; 8];
+            w[..n].copy_from_slice(&b[..n]);
+            w
+        };
+        *o = match fmt {
+            DeviceSampleFormat::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            DeviceSampleFormat::F64 => f64::from_le_bytes(word(8)) as f32,
+            DeviceSampleFormat::I16 => f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0,
+            DeviceSampleFormat::I24In32 => (i32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> 8) as f32 / 8_388_608.0,
+            DeviceSampleFormat::I24Low => (i32::from_le_bytes([b[0], b[1], b[2], b[3]]) << 8 >> 8) as f32 / 8_388_608.0,
+            DeviceSampleFormat::I24Packed => (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0,
+            DeviceSampleFormat::I32 => (f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 2_147_483_648.0) as f32,
+        };
+        if !o.is_finite() {
+            *o = 0.0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_comes_in_goes_out_with_the_same_bits() {
+        // Every 24-bit value at the edges and some in between, through every integer layout.
+        let ints: Vec<i32> = vec![-8_388_608, -8_388_607, -1, 0, 1, 12_345, 4_194_304, 8_388_607];
+        for fmt in [DeviceSampleFormat::I24In32, DeviceSampleFormat::I24Low, DeviceSampleFormat::I24Packed, DeviceSampleFormat::I32] {
+            let src: Vec<f32> = ints.iter().map(|&v| v as f32 / 8_388_608.0).collect();
+            let bytes = conv(&src, 1, 1, fmt);
+            let mut back = vec![9.0f32; src.len()];
+            read_interleaved(&bytes, fmt, &mut back);
+            assert_eq!(back, src, "{fmt:?}");
+            assert_eq!(conv(&back, 1, 1, fmt), bytes, "{fmt:?} out again");
+        }
+        let src = [-1.0f32, -0.5, 0.0, 0.25, 32_767.0 / 32_768.0];
+        let mut back = [0.0f32; 5];
+        read_interleaved(&conv(&src, 1, 1, DeviceSampleFormat::I16), DeviceSampleFormat::I16, &mut back);
+        assert_eq!(back, src);
+        read_interleaved(&conv(&src, 1, 1, DeviceSampleFormat::F32), DeviceSampleFormat::F32, &mut back);
+        assert_eq!(back, src);
+    }
 
     fn conv(src: &[f32], src_ch: usize, dev_ch: usize, fmt: DeviceSampleFormat) -> Vec<u8> {
         let frames = src.len() / src_ch;

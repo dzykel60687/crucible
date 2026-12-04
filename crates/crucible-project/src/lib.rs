@@ -225,10 +225,35 @@ pub struct Track {
     /// The MIDI channel the track listens to: 0 is all, else 1 to 16.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub input_channel: u8,
+    /// Which of the audio interface's inputs an audio track hears and will record (D-057), numbered
+    /// from 1: one (a guitar or a microphone, heard in the middle) or two (left and right). Empty is
+    /// input 1. Older builds ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sound_in: Vec<u16>,
 }
 
 fn is_zero(v: &u8) -> bool {
     *v == 0
+}
+
+impl Track {
+    /// The inputs an audio track hears, numbered from 1, as (left, right): the same one twice for a
+    /// single input, which is heard in the middle (D-057).
+    pub fn sound_inputs(&self) -> (u16, u16) {
+        match self.sound_in.as_slice() {
+            [] => (1, 1),
+            [one] => (*one, *one),
+            [l, r, ..] => (*l, *r),
+        }
+    }
+
+    /// Those inputs in words: "input 1", "inputs 1-2".
+    pub fn sound_in_text(&self) -> String {
+        match self.sound_inputs() {
+            (l, r) if l == r => format!("input {l}"),
+            (l, r) => format!("inputs {l}-{r}"),
+        }
+    }
 }
 
 /// A plugin on an instrument track. The class id is the plugin's identity on every machine; the
@@ -311,7 +336,7 @@ impl Project {
     pub fn add_track(&mut self, name: String, kind: TrackKind) -> u32 {
         let id = self.next_track_id;
         self.next_track_id += 1;
-        self.tracks.push(Track { id, name, kind, gain_db: 0.0, pan: 0.0, mute: false, solo: false, effects: Vec::new(), instrument: None, input: None, input_channel: 0 });
+        self.tracks.push(Track { id, name, kind, gain_db: 0.0, pan: 0.0, mute: false, solo: false, effects: Vec::new(), instrument: None, input: None, input_channel: 0, sound_in: Vec::new() });
         id
     }
 

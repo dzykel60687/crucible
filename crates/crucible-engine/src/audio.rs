@@ -1131,6 +1131,9 @@ struct Strip {
     meter: Option<Arc<crate::rack::Meter>>,
     /// Its instrument and effects may run on a mixing thread (D-055, D-056): it has either.
     crewed: bool,
+    /// An audio track heard live from the interface (D-057): the device channels, from 0, that
+    /// become its left and right. One input is the same channel twice: heard in the middle.
+    input: Option<(usize, usize)>,
 }
 
 impl Strip {
@@ -1140,6 +1143,14 @@ impl Strip {
     /// this side by side on several threads.
     fn process(&mut self, start: u64, n: usize, live: &LiveIn) {
         let (tl, tr) = (&mut self.buf.0[..n], &mut self.buf.1[..n]);
+        if let Some((a, b)) = self.input {
+            // What came in from the interface for this block, as the device's callback left it.
+            let ch = live.in_ch;
+            let at = |j: usize, c: usize| if c < ch { live.input.get(j * ch + c).copied().unwrap_or(0.0) } else { 0.0 };
+            for j in 0..n {
+                (tl[j], tr[j]) = (at(j, a), at(j, b));
+            }
+        }
         if let Some(inst) = &mut self.inst {
             if live.paused {
                 // An export has the plugins: this mixer leaves them alone meanwhile.
@@ -1209,6 +1220,11 @@ pub(crate) struct LiveIn {
     pub paused: bool,
     /// Keys played since the last block. Never grows past the room it was made with.
     pub keys: Vec<crate::rack::Key>,
+    /// Some track hears the interface's inputs (D-057): the callback fills `input` before each
+    /// block, `in_ch` samples a frame, interleaved, silence where none came.
+    pub listens: bool,
+    pub input: Vec<f32>,
+    pub in_ch: usize,
 }
 
 /// Everything needed to mix a project, built once (it allocates and reads impulse responses),
@@ -1278,7 +1294,12 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
         {
             i.take_over_at(at.clone());
         }
-        if (part == Part::Live && inst.is_none()) || (part != Part::Live && !audible && inst.is_none()) {
+        // An audio track whose input is heard live (D-057): the callback's, like a keyboard's instrument.
+        let input = (part == Part::Live && t.kind == crucible_project::TrackKind::Audio && rack.is_some_and(|r| r.listen.contains(&t.id))).then(|| {
+            let (l, r) = t.sound_inputs();
+            (usize::from(l.max(1)) - 1, usize::from(r.max(1)) - 1)
+        });
+        if (part == Part::Live && inst.is_none() && input.is_none()) || (part != Part::Live && !audible && inst.is_none()) {
             continue;
         }
         let first = voices.len();
@@ -1335,7 +1356,7 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
             let frames_of = |t: i64| ((t as f64 * fpt).round() as u64).min(len);
             voices.push(Voice { src, at: (c.start as f64 * fpt).round() as u64, from, len, gain: gain(c.gain_db), fade_in: frames_of(c.fade_in), fade_out: frames_of(c.fade_out) });
         }
-        if voices.len() == first && inst.is_none() {
+        if voices.len() == first && inst.is_none() && input.is_none() {
             continue; // nothing on this track makes sound yet
         }
         let (mut effects, mut ids) = (Vec::new(), Vec::new());
@@ -1352,8 +1373,9 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
         let inst_end = inst.as_ref().map_or(0, |i| i.end(p.sample_rate));
         let meter = (part == Part::Live).then(|| Arc::new(crate::rack::Meter { track: t.id, peak: Default::default() }));
         let crewed = !effects.is_empty() || inst.is_some();
-        strips.push(Strip { track: t.id, voices: first..voices.len(), effects, ids, peak: (0.0, 0.0), level: Level::new(t.id, out), aim: out, now: out, ramp: 0, buf: (vec![0.0; block], vec![0.0; block]), tail, inst, inst_end, meter, crewed });
+        strips.push(Strip { track: t.id, voices: first..voices.len(), effects, ids, peak: (0.0, 0.0), level: Level::new(t.id, out), aim: out, now: out, ramp: 0, buf: (vec![0.0; block], vec![0.0; block]), tail, inst, inst_end, meter, crewed, input });
     }
+    let listens = strips.iter().any(|s| s.input.is_some());
     let ramp = ramp_frames(p.sample_rate);
     let shared = strips.iter().enumerate().filter(|(_, s)| s.crewed).map(|(i, _)| i as u16).collect();
     // The feeder lets go of a track the callback takes over at the first block it mixes without it.
@@ -1361,7 +1383,7 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
         (Part::Tape, Some(s)) => s.handovers.iter().map(|h| h.1.clone()).collect(),
         _ => Vec::new(),
     };
-    Ok(Mixer { voices, strips, block, sum: (vec![0.0; block], vec![0.0; block]), ramp, crew: None, shared, handovers, live: LiveIn { rolling: part != Part::Live, paused: false, keys: Vec::with_capacity(256) }, next: None })
+    Ok(Mixer { voices, strips, block, sum: (vec![0.0; block], vec![0.0; block]), ramp, crew: None, shared, handovers, live: LiveIn { rolling: part != Part::Live, paused: false, keys: Vec::with_capacity(256), listens, input: if listens { vec![0.0; block * crucible_audio_io::input::MAX_CHANNELS] } else { Vec::new() }, in_ch: 0 }, next: None })
 }
 
 impl Mixer {

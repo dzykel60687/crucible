@@ -415,11 +415,30 @@ pub(crate) struct Stage {
     /// Loudest sample handed to the device on each side since last read, as f32 bits (for
     /// non-negative floats, larger bits = larger value).
     peak: [AtomicU32; 2],
+    /// The interface's inputs, when the device was opened with them (D-057).
+    pub(crate) capture: Option<Arc<io::Capture>>,
+    /// Times the inputs ran short (silence was heard on a listening track), and times the callback
+    /// threw old input away because it had piled up (the input's clock runs ahead of the output's).
+    pub(crate) in_short: AtomicU64,
+    pub(crate) in_trimmed: AtomicU64,
 }
 
 impl Stage {
-    fn new(keys: Arc<rack::Keys>) -> Arc<Stage> {
-        Arc::new(Stage { tape: Slot::new(), live: Slot::new(), old_tapes: Slot::new(), old_mixers: Slot::new(), keys, tap: crate::record::Tap::new(), paused: AtomicBool::new(false), calls: AtomicU64::new(0), peak: [AtomicU32::new(0), AtomicU32::new(0)] })
+    fn new(keys: Arc<rack::Keys>, capture: Option<Arc<io::Capture>>) -> Arc<Stage> {
+        Arc::new(Stage {
+            tape: Slot::new(),
+            live: Slot::new(),
+            old_tapes: Slot::new(),
+            old_mixers: Slot::new(),
+            keys,
+            tap: crate::record::Tap::new(),
+            paused: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            capture,
+            in_short: AtomicU64::new(0),
+            in_trimmed: AtomicU64::new(0),
+        })
     }
 
     /// See `Rig::restage`. Returns what the new mixer holds, its meters, whether it has any
@@ -456,6 +475,8 @@ impl Stage {
         let (mut l, mut r, mut sl, mut sr) = (vec![0.0f32; LIVE_BLOCK], vec![0.0f32; LIVE_BLOCK], vec![0.0f32; LIVE_BLOCK], vec![0.0f32; LIVE_BLOCK]);
         // Song time for the instruments' effects while the song itself stands still.
         let mut clock = 0u64;
+        // The inputs are being taken (D-057): enough had come in to start, and none has run short since.
+        let mut primed = false;
         Box::new(move |buf: &mut [f32]| {
             st.calls.fetch_add(1, Relaxed);
             let was = st.tape.try_take().map(|new| std::mem::replace(&mut tape_now, new));
@@ -473,6 +494,28 @@ impl Stage {
                     (0, 0)
                 }
             };
+            // The interface's inputs (D-057). With ASIO they came in during this same driver call, just
+            // before it; in shared mode a little is kept in hand. What nobody hears is not kept.
+            let frames = buf.len() / 2;
+            let listening = live_now.live.listens && !st.paused.load(Relaxed);
+            let mut cap = None;
+            if let Some(c) = st.capture.as_deref() {
+                let ready = c.frames_ready();
+                if !listening || c.channels() == 0 {
+                    c.skip(ready);
+                    primed = false;
+                } else {
+                    let cushion = c.cushion();
+                    primed = primed || ready >= frames + cushion;
+                    // More waiting than ever needed: the input's clock runs ahead of the output's, or
+                    // the callback was held up. The oldest goes, so the delay stays as short as it was.
+                    if primed && ready > frames + cushion + c.period().max(frames) {
+                        c.skip(ready - frames - cushion);
+                        st.in_trimmed.fetch_add(1, Relaxed);
+                    }
+                    cap = Some(c);
+                }
+            }
             live_now.live.keys.clear();
             if live_now.is_empty() || st.paused.load(Relaxed) {
                 // Nobody to play them: keys must not pile up and sound later.
@@ -484,7 +527,7 @@ impl Stage {
                 {
                     keys.push(k);
                 }
-                let (frames, rolling) = (buf.len() / 2, got / 2);
+                let rolling = got / 2;
                 // A take notes each key with where in the song it sounds: the start of this
                 // buffer, which is where the instruments below play it.
                 if rolling > 0 && st.tap.is_on() {
@@ -500,6 +543,22 @@ impl Stage {
                     let k = LIVE_BLOCK.min(if run { rolling - at } else { frames - at });
                     live_now.live.rolling = run;
                     let start = if run { from + at as u64 } else { clock };
+                    if live_now.live.listens {
+                        let ch = cap.map_or(0, |c| c.channels()).min(io::input::MAX_CHANNELS);
+                        live_now.live.in_ch = ch;
+                        let into = &mut live_now.live.input[..k * ch];
+                        let got = match cap {
+                            Some(c) if primed => c.read(into),
+                            _ => 0,
+                        };
+                        if got < k {
+                            into[got * ch..].fill(0.0);
+                            if primed {
+                                primed = false;
+                                st.in_short.fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
                     let _ = audio::render(&mut live_now, start, &mut l[..k], &mut r[..k], (&mut sl, &mut sr), |_, _, _, _| Ok(()));
                     for j in 0..k {
                         buf[2 * (at + j)] += l[j];
@@ -536,9 +595,11 @@ pub(crate) struct Rig {
 }
 
 impl Rig {
-    fn open(choice: &OutputChoice, rate: u32, keys: &Arc<rack::Keys>) -> Result<Rig, DawError> {
-        let stage = Stage::new(keys.clone());
-        let req = io::OutputRequest { driver: choice.driver, device: choice.device.clone(), sample_rate: rate, buffer_frames: choice.buffer, channels: 2 };
+    /// Open the output. `inputs`: read the interface's inputs too, for a track that listens (D-057).
+    fn open(choice: &OutputChoice, rate: u32, keys: &Arc<rack::Keys>, inputs: bool) -> Result<Rig, DawError> {
+        let capture = inputs.then(io::Capture::new);
+        let stage = Stage::new(keys.clone(), capture.clone());
+        let req = io::OutputRequest { driver: choice.driver, device: choice.device.clone(), sample_rate: rate, buffer_frames: choice.buffer, channels: 2, input: capture };
         diag::event("AUDIO", format!("opening the output | asked for: {}", choice.text()));
         let others = crate::devices::others_on(choice.device.as_deref());
         if !others.is_empty() {
@@ -557,11 +618,21 @@ impl Rig {
         for n in &out.notes {
             diag::info(format!("playback: {n}"));
         }
+        match (&out.input, &out.input_error) {
+            (Some(i), _) => diag::event("AUDIO", format!("inputs open | {} [{}, {} channel(s), {}]", i.device, i.driver, i.channels, i.format)),
+            (None, Some(err)) => diag::warn(err.code, format!("the inputs cannot be heard: {}", err.message)),
+            _ => {}
+        }
         let crew = if choice.spread { Crew::new(crew::hands(), true).map(Arc::new) } else { None };
         if let Some(c) = &crew {
             diag::event("AUDIO", format!("instruments played live are mixed on {} threads (audio.output --spread on)", c.size() + 1));
         }
         Ok(Rig { out, stage, choice: choice.clone(), rate, held: Held::new(), meters: Vec::new(), levels: Vec::new(), crew, live: false })
+    }
+
+    /// Whether the device was opened with its inputs (D-057), whether or not they opened.
+    fn inputs(&self) -> bool {
+        self.stage.capture.is_some()
     }
 
     fn close(self, why: &str) -> Result<(), DawError> {
@@ -832,7 +903,7 @@ impl Player {
         // ahead. The callback gives those up before the feeder starts, so no plugin is ever
         // played by both.
         let split = Split { live: rack.live_tracks().to_vec(), handovers: Vec::new() };
-        if rack.any_loaded() {
+        if rack.any_loaded() || !rack.listen.is_empty() {
             if let Err(e) = rig.restage(p, sources, rack, Some(&split)) {
                 return Err(Box::new((e, rig)));
             }
@@ -1021,10 +1092,15 @@ fn db(x: f32) -> Option<f64> {
     (x > 0.0).then(|| 20.0 * f64::from(x).log10())
 }
 
-/// Keep the device for the instruments, or let it go when none is loaded.
+/// Whether some audio track hears its input live (D-057, `track.listen`).
+pub(crate) fn listening(e: &Engine) -> bool {
+    e.project.tracks.iter().any(|t| t.kind == crucible_project::TrackKind::Audio && e.rack.listen.contains(&t.id))
+}
+
+/// Keep the device for the instruments and the inputs, or let it go when nothing needs it.
 fn park(e: &mut Engine, rig: Rig, why: &str) -> Result<(), DawError> {
-    if e.rack.any_loaded() {
-        diag::event("AUDIO", format!("the output stays open for the instruments | {}", rig.device_text()));
+    if e.rack.any_loaded() || listening(e) {
+        diag::event("AUDIO", format!("the output stays open for the instruments or the inputs | {}", rig.device_text()));
         e.standby = Some(rig);
         // Stopped: the callback mixes every instrument again (D-056).
         live_update(e);
@@ -1038,11 +1114,18 @@ fn park(e: &mut Engine, rig: Rig, why: &str) -> Result<(), DawError> {
 /// open or release the device as instruments come and go. Never an error: instruments that
 /// cannot be heard say why in `instrument.status`.
 pub(crate) fn live_update(e: &mut Engine) {
-    let want = e.rack.any_loaded();
+    let inputs = listening(e);
+    let want = e.rack.any_loaded() || inputs;
+    // A track that starts listening while the song plays on a device opened without its inputs
+    // (D-057): playback starts again from where it is, with them. A short gap, said in the log.
+    if inputs && e.take.is_none() && e.player.as_ref().is_some_and(|pl| !pl.rig.inputs()) {
+        reopen_with_inputs(e);
+    }
     if e.player.is_none() {
         let (rate, choice) = (e.project.sample_rate, e.output().clone());
-        if let Some(r) = e.standby.take_if(|r| !want || r.rate != rate || r.choice != choice)
-            && let Err(err) = r.close(if want { "the output or the rate changed" } else { "no instrument is loaded" })
+        if let Some(r) = e.standby.take_if(|r| !want || r.rate != rate || r.choice != choice || r.inputs() != inputs)
+            && let why = if !want { "nothing needs it: no instrument is loaded and no track listens to its input" } else if r.inputs() != inputs { "the inputs are opened or closed" } else { "the output or the rate changed" }
+            && let Err(err) = r.close(why)
         {
             diag::warn(err.code, format!("releasing the audio device: {}", err.message));
         }
@@ -1056,9 +1139,9 @@ pub(crate) fn live_update(e: &mut Engine) {
             return;
         }
         if e.standby.is_none() {
-            match Rig::open(&choice, rate, &e.rack.keys) {
+            match Rig::open(&choice, rate, &e.rack.keys, inputs) {
                 Ok(r) => {
-                    diag::event("AUDIO", format!("output open for the instruments | {}", r.device_text()));
+                    diag::event("AUDIO", format!("output open for the instruments or the inputs | {}", r.device_text()));
                     (e.standby, e.rack.silent) = (Some(r), None);
                 }
                 Err(err) => {
@@ -1103,6 +1186,39 @@ pub(crate) fn live_update(e: &mut Engine) {
     }
 }
 
+/// The song plays on a device opened without its inputs and a track now listens (D-057): stop and
+/// start again from the same place, on the device opened with them. ASIO cannot add inputs to a
+/// running driver; this costs a gap of a fraction of a second, once.
+fn reopen_with_inputs(e: &mut Engine) {
+    let Some(pl) = e.player.take() else { return };
+    let at = pl.session.position();
+    let rig = pl.finish("a track listens to its input");
+    let (choice, rate) = (rig.choice.clone(), rig.rate);
+    if let Err(err) = rig.close("opened again with its inputs") {
+        diag::warn(err.code, format!("releasing the audio device: {}", err.message));
+    }
+    let rig = match Rig::open(&choice, rate, &e.rack.keys, true) {
+        Ok(r) => r,
+        Err(err) => {
+            diag::warn(err.code, format!("playback stopped: the device could not be opened again with its inputs: {}", err.message));
+            e.stop_note = Some(format!("the device could not be opened again with its inputs: {err}"));
+            return;
+        }
+    };
+    match Player::start(&e.project, at, rig, &e.sources, &e.rack) {
+        Ok(pl) => {
+            diag::event("AUDIO", format!("playing on from {:.2} s with the inputs open", at as f64 / f64::from(rate)));
+            e.player = Some(pl);
+        }
+        Err(failed) => {
+            let (err, rig) = *failed;
+            diag::warn(err.code, format!("playback could not go on with the inputs open: {}", err.message));
+            e.stop_note = Some(err.to_string());
+            e.standby = Some(rig);
+        }
+    }
+}
+
 /// An export takes the instruments (`on`), or gives them back. Waits until the audio thread has
 /// let go of them: two of its rounds, or a moment if the device is not running.
 pub(crate) fn pause_live(e: &Engine, on: bool) {
@@ -1132,12 +1248,55 @@ pub(crate) fn live_levels(e: &Engine) -> LiveLevels {
     match (&e.player, &e.standby) {
         (Some(pl), _) => LiveLevels { tracks: Vec::new(), master: None, output: json!({ "open": true, "playing": true, "device": pl.device_text() }) },
         (None, Some(r)) => LiveLevels {
-            tracks: r.meters.iter().map(|m| (m.track, m.peak[0].swap(0, Relaxed), m.peak[1].swap(0, Relaxed))).collect(),
+            tracks: r.meters.iter().filter(|m| !e.rack.listen.contains(&m.track)).map(|m| (m.track, m.peak[0].swap(0, Relaxed), m.peak[1].swap(0, Relaxed))).collect(),
             master: Some([r.stage.peak[0].swap(0, Relaxed), r.stage.peak[1].swap(0, Relaxed)]),
             output: json!({ "open": true, "playing": false, "device": r.device_text(), "driver": r.out.driver().name(), "buffer_ms": r.out.info().buffer_ms, "dropouts": r.out.driver_xruns() }),
         },
         _ => LiveLevels { tracks: Vec::new(), master: None, output: json!({ "open": false, "playing": false }) },
     }
+}
+
+/// Why a track that listens to its input is not heard, if something stands in the way (D-057).
+pub(crate) fn input_trouble(e: &Engine) -> Option<String> {
+    match e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()) {
+        None => Some(e.rack.silent.clone().unwrap_or_else(|| "the audio device is not open".to_string())),
+        Some(r) if !r.inputs() => Some("the device was opened without its inputs".to_string()),
+        Some(r) => r.out.input_error.as_ref().map(|err| err.to_string()),
+    }
+}
+
+/// For `input.status`: the inputs' levels and how they are coping (D-057). The listening tracks'
+/// levels only while the song is stopped (`transport.status` has them while it plays), and the
+/// output's only when no instrument is loaded (`instrument.status` has it then).
+pub(crate) fn input_levels(e: &Engine) -> InputLevels {
+    let Some(r) = e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()) else {
+        return InputLevels { trouble: input_trouble(e), ..InputLevels::default() };
+    };
+    let c = r.stage.capture.as_deref();
+    let stopped = e.player.is_none();
+    InputLevels {
+        tracks: if stopped { r.meters.iter().filter(|m| e.rack.listen.contains(&m.track)).map(|m| (m.track, m.peak[0].swap(0, Relaxed), m.peak[1].swap(0, Relaxed))).collect() } else { Vec::new() },
+        master: (stopped && !e.rack.any_loaded()).then(|| [r.stage.peak[0].swap(0, Relaxed), r.stage.peak[1].swap(0, Relaxed)]),
+        device: r.out.input.as_ref().map(|i| format!("{} [{}, {} channel(s), {}, buffer {} frames]", i.device, i.driver, i.channels, i.format, c.map_or(0, |c| c.period()))),
+        trouble: input_trouble(e),
+        inputs: c.map(|c| c.take_peaks()).unwrap_or_default(),
+        short: r.stage.in_short.load(Relaxed),
+        trimmed: r.stage.in_trimmed.load(Relaxed),
+        lost: c.map_or(0, |c| c.lost()),
+    }
+}
+
+/// See `input_levels`. Levels of tracks and the output are f32 bits; the inputs' are floats.
+#[derive(Default)]
+pub(crate) struct InputLevels {
+    pub tracks: Vec<(u32, u32, u32)>,
+    pub master: Option<[u32; 2]>,
+    pub device: Option<String>,
+    pub trouble: Option<String>,
+    pub inputs: Vec<f32>,
+    pub short: u64,
+    pub trimmed: u64,
+    pub lost: u64,
 }
 
 /// See `live_levels`. Levels are f32 bits.
@@ -1271,12 +1430,13 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     e.stop_note = None;
     // The device the instruments already have open is used as it is; anything else is opened.
     let (choice, rate) = (e.output().with(a), e.project.sample_rate);
-    if let Some(r) = e.standby.take_if(|r| r.choice != choice || r.rate != rate) {
-        r.close("another output was asked for")?;
+    let inputs = listening(e);
+    if let Some(r) = e.standby.take_if(|r| r.choice != choice || r.rate != rate || r.inputs() != inputs) {
+        r.close("another output was asked for, or the inputs are opened or closed")?;
     }
     let rig = match e.standby.take() {
         Some(r) => r,
-        None => Rig::open(&choice, rate, &e.rack.keys)?,
+        None => Rig::open(&choice, rate, &e.rack.keys, inputs)?,
     };
     let pl = match Player::start(&e.project, from.unwrap_or(0), rig, &e.sources, &e.rack) {
         Ok(pl) => pl,
@@ -1665,7 +1825,14 @@ mod tests {
 
     impl Desk {
         fn new(e: &Engine) -> Desk {
-            let stage = Stage::new(e.rack.keys.clone());
+            let stage = Stage::new(e.rack.keys.clone(), None);
+            let mut d = Desk { cb: stage.callback(), stage, held: Held::new() };
+            d.restage(e);
+            d
+        }
+        /// A desk whose device has inputs (D-057): the test writes into `cap` as the input stream would.
+        fn with_input(e: &Engine, cap: Arc<io::Capture>) -> Desk {
+            let stage = Stage::new(e.rack.keys.clone(), Some(cap));
             let mut d = Desk { cb: stage.callback(), stage, held: Held::new() };
             d.restage(e);
             d
@@ -2145,5 +2312,119 @@ mod tests {
         assert_eq!(s.sh.underruns.load(Relaxed), before, "a request the queue had time to fill was still short");
         assert!(buf.iter().any(|x| *x != 0.0), "the request was answered with silence");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// D-057: a guitar on input 1 of a two-input interface is heard in both ears at its own level,
+    /// in the very buffer it came in (ASIO: one driver call), sample for sample. It follows the
+    /// track's pan, its choice of input and its mute; switched off, what comes in is not kept.
+    #[test]
+    fn a_guitar_on_input_1_is_heard_in_both_ears_at_once() {
+        let mut e = Engine::new();
+        run(&mut e, "project.new Band --discard; track.add Guitar --kind audio; track.listen Guitar");
+        let cap = io::Capture::new();
+        cap.open_as(2, true);
+        let mut d = Desk::with_input(&e, cap.clone());
+        let n = 300; // more than one of the callback's blocks
+        let one: Vec<f32> = (0..n).map(|j| (j as f32 * 0.05).sin() * 0.5).collect();
+        let two: Vec<f32> = (0..n).map(|j| if j % 2 == 0 { 0.25 } else { -0.25 }).collect();
+        let x: Vec<f32> = (0..n).flat_map(|j| [one[j], two[j]]).collect();
+        let call = |d: &mut Desk| {
+            cap.push(&x, 2);
+            let mut buf = vec![9.0f32; 2 * n];
+            (d.cb)(&mut buf);
+            buf
+        };
+        let out = call(&mut d);
+        for j in 0..n {
+            assert_eq!((out[2 * j], out[2 * j + 1]), (one[j], one[j]), "frame {j}: input 1, unchanged, in both ears, with no delay");
+        }
+        assert_eq!(d.stage.in_short.load(Relaxed), 0);
+
+        run(&mut e, "track.pan Guitar 100");
+        d.restage(&e);
+        let out = (0..4).map(|_| call(&mut d)).last().unwrap();
+        assert!(out.iter().step_by(2).all(|v| *v == 0.0) && out.iter().skip(1).step_by(2).zip(&one).all(|(a, b)| a == b), "panned right: the right side only, after the glide");
+
+        run(&mut e, "track.pan Guitar 0; track.source Guitar 2");
+        d.restage(&e);
+        let out = (0..4).map(|_| call(&mut d)).last().unwrap();
+        assert!((0..n).all(|j| out[2 * j] == two[j] && out[2 * j + 1] == two[j]), "input 2 chosen: input 2 is heard");
+
+        run(&mut e, "track.mute Guitar");
+        d.restage(&e);
+        assert_eq!(rms(&(0..4).map(|_| call(&mut d)).last().unwrap()), 0.0, "muted");
+
+        run(&mut e, "track.mute Guitar off; track.listen Guitar off");
+        d.restage(&e);
+        let out = call(&mut d);
+        assert_eq!(rms(&out), 0.0, "not listening: nothing is heard");
+        assert_eq!(cap.frames_ready(), 0, "and what came in is not kept for later");
+        e.close();
+    }
+
+    /// D-057, shared mode: the input is a stream of its own with its own buffer (480 frames here)
+    /// and the output asks for 128 at a time. The callback starts once it holds one and a half of
+    /// the input's buffers beyond what it needs, then plays every input sample in order with one
+    /// steady delay. Starved, it plays silence and counts it; flooded, it drops the oldest so the
+    /// delay does not grow, and counts that.
+    #[test]
+    fn a_shared_mode_input_keeps_one_steady_delay() {
+        let mut e = Engine::new();
+        run(&mut e, "project.new Band --discard; track.add Mic --kind audio; track.listen Mic");
+        let cap = io::Capture::new();
+        cap.open_as(1, false);
+        let mut d = Desk::with_input(&e, cap.clone());
+        let (period, ask) = (480usize, 128usize);
+        let sig = |i: usize| (i + 1) as f32 / 65_536.0; // exact, and never 0: its value is its place
+        let pushed = Cell::new(0usize);
+        let mut delays = Vec::new();
+        let step = |d: &mut Desk, k: usize, feed: bool| -> Option<i64> {
+            while feed && pushed.get() + period <= (k + 1) * ask {
+                cap.push(&(pushed.get()..pushed.get() + period).map(sig).collect::<Vec<_>>(), 1);
+                pushed.set(pushed.get() + period);
+            }
+            let mut buf = vec![0.0f32; 2 * ask];
+            (d.cb)(&mut buf);
+            if buf[0] == 0.0 {
+                assert_eq!(rms(&buf), 0.0, "a buffer is all sound or all silence here");
+                return None;
+            }
+            let i0 = (buf[0] * 65_536.0).round() as usize - 1;
+            // Starved, a buffer may run dry part of the way: sound, then silence.
+            let played = (0..ask).find(|&j| buf[2 * j] == 0.0).unwrap_or(ask);
+            assert!(!feed || played == ask, "fed, a buffer is never short");
+            for j in 0..ask {
+                let want = if j < played { sig(i0 + j) } else { 0.0 };
+                assert_eq!((buf[2 * j], buf[2 * j + 1]), (want, want), "every input sample, in order, in both ears");
+            }
+            Some((k * ask) as i64 - i0 as i64)
+        };
+        for k in 0..200 {
+            if let Some(dl) = step(&mut d, k, true) {
+                delays.push(dl);
+            }
+        }
+        assert!(delays.len() > 180, "it starts within a few buffers: {} of 200 played", delays.len());
+        assert!(delays.iter().all(|x| *x == delays[0]), "one steady delay: {:?}", &delays[..10]);
+        assert!(delays[0] as usize <= ask + period * 3 / 2 + period, "the delay stays within the cushion: {}", delays[0]);
+        assert_eq!((d.stage.in_short.load(Relaxed), d.stage.in_trimmed.load(Relaxed)), (0, 0));
+
+        for k in 200..230 {
+            step(&mut d, k, false);
+        }
+        assert_eq!(d.stage.in_short.load(Relaxed), 1, "starved once: counted once, silence after");
+        // The input comes back; everything it held up meanwhile arrives at once.
+        for _ in 0..8 {
+            cap.push(&(pushed.get()..pushed.get() + period).map(sig).collect::<Vec<_>>(), 1);
+            pushed.set(pushed.get() + period);
+        }
+        let mut back = Vec::new();
+        for k in 230..300 {
+            back.extend(step(&mut d, k, true));
+        }
+        assert!(d.stage.in_trimmed.load(Relaxed) >= 1, "the pile-up was trimmed");
+        let last = *back.last().unwrap();
+        assert!(back.iter().rev().take(20).all(|x| *x == last), "steady again");
+        e.close();
     }
 }

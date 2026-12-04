@@ -1337,6 +1337,53 @@ Review D13, from D-055. Two parts, which work together, not instead of each othe
 
 ---
 
+## D-057. Hearing an input through a track: a guitar in both ears. *Asked for by Dzyan 2026-12-04 ("Problem is it's monitor and only coming through left ear ... can you implement that now?"); the design is Claude's, Proposed.*
+
+His guitar is on input 1 of the UMC202HD. The interface's Direct Monitor and Windows' "Listen to
+this device" both put input 1 on the left only, because the interface's input pair is a stereo
+pair. A DAW puts a single input in the middle. This is the first half of Q19 (recording sound):
+hearing the input. Recording it is the next step and uses the same input path.
+
+- **Per track, two settings.** `track.source <track> 1|2|1-2` (saved with the project, an edit;
+  empty means input 1, so older projects and older builds are unchanged: the field is ignored by
+  0.0.10 and before). `track.listen <track> on|off` (this session only, like the keyboard button).
+  Audio tracks only. The window: an "In 1" button (its menu: Input 1, Input 2, Inputs 1-2) and a
+  headphones button on each audio track; the same lines in the track's right-click menu.
+- **One input is heard in the middle**, exactly as a mono file is: the same samples on both sides,
+  then the track's effects, fader and pan (balance law, so full level on both sides at centre). A
+  pair is left and right.
+- **Mixed in the device's own callback**, as instruments played live are (D-044): a live strip
+  whose source is the input. Never ahead by the feeder: what comes in cannot be mixed early.
+- **The inputs are the output's device.** ASIO: the same driver's inputs, opened just before its
+  output so that in every driver call the input's callback runs first (cpal runs a driver's
+  callbacks in the order they were added; read in `asio-sys` 0.4.0 and cpal 0.18.2, 2026-12-04).
+  What comes in goes out in the same buffer: no delay of Crucible's own beyond the driver's.
+  Exclusive or shared output: the shared-mode input whose name matches the output's ("IN 1-2
+  (BEHRINGER UMC 202HD 192k)" beside "OUT 1-2 ..."), never another device's (a laptop microphone
+  must not stand in for an interface). That path keeps one and a half of the input's buffers in
+  hand, so in shared mode the input is heard later than with ASIO; the reply and the log say so.
+- **The samples are the driver's, untouched**: integers scaled by the same power of two as output
+  and import, so a 24-bit input reaches the mix with exactly its 24 bits and goes out again bit
+  for bit (`convert::read_interleaved`, test). Windows may still convert a shared-mode input.
+- **Opened only when a track listens.** Opening an input on Windows shows the microphone-in-use
+  sign, so the device is opened with its inputs only while some track listens, and again without
+  them when none does. While the song plays, a track that starts listening on a device opened
+  without its inputs restarts playback from the same place with them: a gap of a fraction of a
+  second, once (ASIO cannot add inputs to a running driver). During a take, not until Stop.
+- **Nothing kept that nobody hears**: while no track listens, what comes in is thrown away at
+  once. Starved (the input stopped), the track plays silence and the stage counts it; flooded
+  (the input's clock ahead of the output's, or the callback held up), the oldest is dropped so the
+  delay does not grow, and that is counted too (`input.status`).
+- **Turn the interface's Direct Monitor off while listening**, or the guitar is heard twice: dry
+  on the left from the interface, and through Crucible in both ears. The button's tooltip says so.
+- Not built: recording the input; an input meter of its own (the track's meter shows its level
+  after the fader); an input device other than the output's; latency figures in the window.
+- Tests: `a_guitar_on_input_1_is_heard_in_both_ears_at_once` (sample for sample, no delay, then
+  pan, input 2, mute, off), `a_shared_mode_input_keeps_one_steady_delay` (fails without the
+  cushion), `what_comes_in_goes_out_with_the_same_bits`, the queue's two, the window test's three.
+- Not verified: an ASIO input on real hardware (the dev laptop has no ASIO interface; its headset
+  microphone opened in shared mode beside the headset's speaker, matched by name); by ear.
+
 ## Facts that decisions rest on, with dates
 
 Verified on 2026-11-19 unless noted. Sources in `10-references.md`.

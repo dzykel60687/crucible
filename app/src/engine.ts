@@ -19,6 +19,8 @@ export interface Track {
   input?: string
   /** MIDI channel 1 to 16. Absent or 0: all. */
   input_channel?: number
+  /** An audio track: the interface's inputs it hears, numbered from 1, one or two (D-057). Absent: input 1. */
+  sound_in?: number[]
 }
 export interface Note { pitch: number; start: number; length: number; velocity: number }
 /** Audio: `frames` and `rate` are 0 for a placeholder with no file (the demo song). */

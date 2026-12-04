@@ -24,12 +24,14 @@ use crucible_diagnostics::DawError;
 use serde::Serialize;
 
 pub mod convert;
+pub mod input;
 mod output;
 #[cfg(windows)]
 mod wasapi_endpoints;
 #[cfg(windows)]
 mod wasapi_exclusive;
 
+pub use input::{Capture, InputInfo};
 pub use output::{Driver, Output, OutputRequest, asio_drivers, open_output};
 
 /// Raises the calling thread to audio priority until dropped. For threads that feed the audio

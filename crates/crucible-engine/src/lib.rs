@@ -24,6 +24,7 @@ mod clips;
 mod crew;
 mod devices;
 mod fx;
+mod listen;
 mod play;
 mod rack;
 mod record;
@@ -556,7 +557,7 @@ pub(crate) const TRACK: command::Arg = req("track", Kind::Track, "name, position
 const DRAG: command::Arg = opt("drag", Kind::Bool, "sent by the window while a fader is dragged: heard at once; the whole drag is one undo step, kept by the same command without it");
 
 /// The engine's command table: the rows below plus the clip, note and clipboard rows in clips.rs.
-static ALL_SPECS: LazyLock<Vec<Spec<Engine>>> = LazyLock::new(|| SPECS.iter().chain(clips::SPECS).chain(audio::SPECS).chain(fx::SPECS).chain(play::SPECS).chain(rack::SPECS).chain(devices::SPECS).chain(trail::SPECS).map(|s| Spec { ..*s }).collect());
+static ALL_SPECS: LazyLock<Vec<Spec<Engine>>> = LazyLock::new(|| SPECS.iter().chain(clips::SPECS).chain(audio::SPECS).chain(fx::SPECS).chain(play::SPECS).chain(rack::SPECS).chain(listen::SPECS).chain(devices::SPECS).chain(trail::SPECS).map(|s| Spec { ..*s }).collect());
 
 static SPECS: &[Spec<Engine>] = &[
     Spec {

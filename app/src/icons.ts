@@ -18,6 +18,8 @@ export const icon = {
   plus: s('<path d="M12 5v14M5 12h14"/>'),
   wave: s('<path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10M21 12h0"/>'),
   keys: s('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v9M12 5v9M16 5v9M8 14v5M12 14v5M16 14v5"/>'),
+  // Headphones: hear a track's input live (D-057).
+  listen: s('<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4.5" height="6.5" rx="1.5"/><rect x="16.5" y="14" width="4.5" height="6.5" rx="1.5"/>'),
   mono: s('<circle cx="12" cy="12" r="7"/>'),
   ab: s('<path d="M4 18 8 6l4 12M5.3 14h5.4"/><path d="M14 6h3.5a3 3 0 0 1 0 6H14zM14 12h4a3 3 0 0 1 0 6h-4z"/>'),
   search: s('<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>'),

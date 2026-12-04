@@ -509,6 +509,9 @@ pub(crate) struct Rack {
     attic: HashMap<(u32, String), Vec<u8>>,
     /// The tracks the keyboards play.
     live: Vec<u32>,
+    /// The audio tracks whose input is heard live (D-057, `track.listen`). Like `live`, a state of
+    /// this session, not of the project.
+    pub(crate) listen: Vec<u32>,
     midi: MidiIn,
     pub(crate) keys: Arc<Keys>,
     /// The program's main window (its native handle): plugins' windows float above it.
@@ -536,7 +539,7 @@ impl PluginService {
 
 impl Rack {
     pub(crate) fn new() -> Rack {
-        Rack { post: None, probe: None, slots: HashMap::new(), attic: HashMap::new(), live: Vec::new(), midi: MidiIn::default(), keys: Arc::new(Keys::new()), owner: None, serviced: Arc::default(), silent: None }
+        Rack { post: None, probe: None, slots: HashMap::new(), attic: HashMap::new(), live: Vec::new(), listen: Vec::new(), midi: MidiIn::default(), keys: Arc::new(Keys::new()), owner: None, serviced: Arc::default(), silent: None }
     }
 
     pub(crate) fn set_main_thread(&mut self, post: MainThread) {

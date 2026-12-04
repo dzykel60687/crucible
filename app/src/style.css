@@ -225,6 +225,11 @@ svg { display: block; }
 .tbtn.k svg { width: 14px; height: 14px; }
 .tbtn.k.on { background: var(--accent); color: #fff; }
 .tbtn.k.hit { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); }
+/* D-057: an audio track's input (which one it hears) and its listen button. */
+.tinst.in { flex: none; }
+.tbtn.l { flex: none; display: grid; place-items: center; height: 22px; }
+.tbtn.l svg { width: 14px; height: 14px; }
+.tbtn.l.on { background: var(--accent); color: #fff; }
 .inst-pick { display: flex; flex-direction: column; gap: 10px; }
 .inst-pick .plugin-list { max-height: min(46vh, 420px); overflow-y: auto; }
 .inst-pick .sub { color: var(--text-faint); font-size: var(--fs-s); overflow-wrap: anywhere; }

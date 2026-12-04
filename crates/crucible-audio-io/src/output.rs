@@ -8,6 +8,7 @@
 // the whole output layer there. Exclusive mode is the Windows-only module wasapi_exclusive.rs.
 
 use crate::convert::{DeviceSampleFormat, write_interleaved};
+use crate::input::{Capture, InputInfo, InputStream, open_input};
 use crate::{ExclusiveOutput, OpenedOutput, OutputCallback, StreamStats};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crucible_diagnostics::{Code, DawError};
@@ -51,6 +52,9 @@ pub struct OutputRequest {
     pub buffer_frames: Option<u32>,
     /// Channels the callback produces. Extra device channels get silence.
     pub channels: usize,
+    /// Also read the device's inputs into this queue (D-057). With ASIO they are the same
+    /// driver's; otherwise the shared-mode input whose name matches the output's.
+    pub input: Option<Arc<Capture>>,
 }
 
 /// A running output stream. Dropping it stops the stream.
@@ -60,6 +64,12 @@ pub struct Output {
     info: OpenedOutput,
     /// Things the user should know, e.g. why a preferred driver was not used.
     pub notes: Vec<String>,
+    /// The inputs, when they were asked for and opened (D-057).
+    pub input: Option<InputInfo>,
+    /// Why they were asked for and are not open. The output plays on regardless.
+    pub input_error: Option<DawError>,
+    /// A shared-mode input's own thread (an ASIO input lives with the output's stream).
+    _input_hold: Option<InputHold>,
 }
 
 enum Kind {
@@ -116,23 +126,50 @@ fn asio_host() -> Option<cpal::Host> {
 /// Open an output and start calling the callback for audio. `make` builds the callback; it is
 /// asked again when one driver fails and the next is tried.
 pub fn open_output(req: &OutputRequest, make: &mut dyn FnMut() -> OutputCallback) -> Result<Output, DawError> {
-    let wrap = |driver, kind: Kind, info: OpenedOutput, notes| Output { driver, kind, info, notes };
+    let mut out = open_output_only(req, make)?;
+    // A shared-mode input beside an exclusive or shared output (D-057). An ASIO output opened
+    // its driver's inputs itself, before its own stream, so they share each driver call.
+    if let Some(capture) = &req.input
+        && out.driver != Driver::Asio
+    {
+        match hold_input(&out.info.device, req.sample_rate, capture) {
+            Ok((hold, info)) => (out.input, out._input_hold) = (Some(info), Some(hold)),
+            Err(e) => out.input_error = Some(e),
+        }
+    }
+    if let Some(i) = &out.input
+        && out.driver != Driver::Asio
+    {
+        out.notes.push(format!("The inputs of {} are read in shared mode: Windows may convert them, and they are heard about one input buffer later than with ASIO.", i.device));
+    }
+    Ok(out)
+}
+
+fn open_output_only(req: &OutputRequest, make: &mut dyn FnMut() -> OutputCallback) -> Result<Output, DawError> {
+    let wrap = |driver, kind: Kind, info: OpenedOutput, notes, input: InputSaid| {
+        let (input, input_error) = match input {
+            Some(Ok(i)) => (Some(i), None),
+            Some(Err(e)) => (None, Some(e)),
+            None => (None, None),
+        };
+        Output { driver, kind, info, notes, input, input_error, _input_hold: None }
+    };
     let exclusive = |cb| crate::open_exclusive_output(req.device.clone(), req.sample_rate, req.buffer_frames, req.channels, cb);
     match req.driver {
         Some(Driver::Asio) => {
             let drivers = asio_drivers();
             let (asio_req, note) = for_asio(req, &drivers, true)?;
             let o = CpalOutput::open(true, &asio_req, make())?;
-            Ok(wrap(Driver::Asio, Kind::Cpal(o.0), o.1, note.into_iter().collect()))
+            Ok(wrap(Driver::Asio, Kind::Cpal(o.0), o.1, note.into_iter().collect(), o.2))
         }
         Some(Driver::Exclusive) => {
             let o = exclusive(make())?;
             let info = o.info().clone();
-            Ok(wrap(Driver::Exclusive, Kind::Exclusive(o), info, vec![]))
+            Ok(wrap(Driver::Exclusive, Kind::Exclusive(o), info, vec![], None))
         }
         Some(Driver::Shared) => {
             let o = CpalOutput::open(false, req, make())?;
-            Ok(wrap(Driver::Shared, Kind::Cpal(o.0), o.1, vec![SHARED_NOTE.to_string()]))
+            Ok(wrap(Driver::Shared, Kind::Cpal(o.0), o.1, vec![SHARED_NOTE.to_string()], None))
         }
         None => {
             let mut notes = Vec::new();
@@ -140,23 +177,89 @@ pub fn open_output(req: &OutputRequest, make: &mut dyn FnMut() -> OutputCallback
             // ASIO first, if one of its drivers belongs to the chosen output (or nothing was chosen).
             if let Ok((asio_req, note)) = for_asio(req, &drivers, false) {
                 match CpalOutput::open(true, &asio_req, make()) {
-                    Ok(o) => return Ok(wrap(Driver::Asio, Kind::Cpal(o.0), o.1, note.into_iter().collect())),
+                    Ok(o) => return Ok(wrap(Driver::Asio, Kind::Cpal(o.0), o.1, note.into_iter().collect(), o.2)),
                     Err(e) => notes.push(format!("ASIO was tried first and failed: {e}")),
                 }
             }
             match exclusive(make()) {
                 Ok(o) => {
                     let info = o.info().clone();
-                    Ok(wrap(Driver::Exclusive, Kind::Exclusive(o), info, notes))
+                    Ok(wrap(Driver::Exclusive, Kind::Exclusive(o), info, notes, None))
                 }
                 Err(e) => {
                     notes.push(format!("Exclusive mode was tried and failed: {e}"));
                     notes.push(SHARED_NOTE.to_string());
                     let o = CpalOutput::open(false, req, make())?;
-                    Ok(wrap(Driver::Shared, Kind::Cpal(o.0), o.1, notes))
+                    Ok(wrap(Driver::Shared, Kind::Cpal(o.0), o.1, notes, None))
                 }
             }
         }
+    }
+}
+
+/// A shared-mode input on a thread of its own: cpal streams stay on the thread that made them.
+/// Dropping it ends the stream.
+struct InputHold {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for InputHold {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
+}
+
+/// Open the shared-mode input that belongs to the output named `output` (the same interface:
+/// "IN 1-2 (BEHRINGER UMC 202HD 192k)" beside "OUT 1-2 (BEHRINGER UMC 202HD 192k)"). Never some
+/// other device's input: a laptop's microphone must not stand in for an interface.
+fn hold_input(output: &str, rate: u32, capture: &Arc<Capture>) -> Result<(InputHold, InputInfo), DawError> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<InputInfo, DawError>>();
+    let (stop_t, capture_t, output_t) = (stop.clone(), capture.clone(), output.to_string());
+    let thread = std::thread::Builder::new()
+        .name("crucible input stream".into())
+        .spawn(move || {
+            let host = cpal::default_host();
+            let named = |d: &cpal::Device| d.description().map(|x| x.name().to_string()).unwrap_or_default();
+            let all: Vec<cpal::Device> = host.input_devices().map(|d| d.collect()).unwrap_or_default();
+            let names: Vec<String> = all.iter().map(named).collect();
+            let device = match crate::closest_name(&output_t, &names) {
+                Some(n) => all.into_iter().find(|d| named(d) == n),
+                None => None,
+            };
+            let Some(device) = device else {
+                let _ = ready_tx.send(Err(DawError::new(
+                    Code::DeviceNotFound,
+                    format!("no input belongs to the output '{output_t}'. Inputs on this machine: {}", if names.is_empty() { "none".to_string() } else { names.join("; ") }),
+                )));
+                return;
+            };
+            match open_input(&device, "shared", rate, None, &capture_t, false) {
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+                Ok((stream, info)) => {
+                    let _ = ready_tx.send(Ok(info));
+                    while !stop_t.load(Ordering::Relaxed) {
+                        std::thread::park_timeout(Duration::from_millis(50));
+                    }
+                    drop(stream);
+                }
+            }
+        })
+        .map_err(|e| DawError::new(Code::StreamStartFailed, format!("could not start the input thread: {e}")))?;
+    match ready_rx.recv() {
+        Ok(Ok(info)) => Ok((InputHold { stop, thread: Some(thread) }, info)),
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            Err(e)
+        }
+        Err(_) => Err(DawError::new(Code::StreamStartFailed, "the input thread ended before opening the device")),
     }
 }
 
@@ -183,6 +286,12 @@ fn for_asio(req: &OutputRequest, drivers: &[String], only_one_will_do: bool) -> 
         )),
     }
 }
+
+/// How the inputs went, when an ASIO output was asked to read them too: `None` when not asked.
+type InputSaid = Option<Result<InputInfo, DawError>>;
+
+/// What the stream's thread keeps: the output, and the ASIO inputs that share its driver.
+type Streams = (cpal::Stream, Option<InputStream>);
 
 const SHARED_NOTE: &str = "Shared mode: Windows mixes this with other programs' sound and converts it to the device's own format, so it is not bit-exact and adds delay.";
 
@@ -221,12 +330,15 @@ struct CpalOutput {
 const STEP: usize = 2048;
 
 impl CpalOutput {
-    fn open(asio: bool, req: &OutputRequest, callback: OutputCallback) -> Result<(CpalOutput, OpenedOutput), DawError> {
+    /// Open the stream. The third part says how the inputs went, when an ASIO output was asked to
+    /// read them too (`req.input`).
+    fn open(asio: bool, req: &OutputRequest, callback: OutputCallback) -> Result<(CpalOutput, OpenedOutput, InputSaid), DawError> {
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let callback = crate::guarded(callback, failure.clone());
         let stats = Arc::new(CpalStats::default());
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<OpenedOutput, DawError>>();
+        type Ready = Result<(OpenedOutput, InputSaid), DawError>;
+        let (ready_tx, ready_rx) = mpsc::channel::<Ready>();
         let (stop_t, failure_t, stats_t, req_t) = (stop.clone(), failure.clone(), stats.clone(), req.clone());
         let thread = std::thread::Builder::new()
             .name(if asio { "crucible asio stream" } else { "crucible shared stream" }.into())
@@ -234,17 +346,20 @@ impl CpalOutput {
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
                 }
-                Ok((stream, info)) => {
-                    let _ = ready_tx.send(Ok(info));
+                Ok((streams, info, input)) => {
+                    let _ = ready_tx.send(Ok((info, input)));
                     while !stop_t.load(Ordering::Relaxed) && failure_t.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
                         std::thread::park_timeout(Duration::from_millis(50));
                     }
-                    drop(stream);
+                    // The output first: its callback reads what the input's leaves.
+                    let (output, input) = streams;
+                    drop(output);
+                    drop(input);
                 }
             })
             .map_err(|e| DawError::new(Code::StreamStartFailed, format!("could not start the stream thread: {e}")))?;
         match ready_rx.recv() {
-            Ok(Ok(info)) => Ok((CpalOutput { stop, failure, stats, thread: Some(thread) }, info)),
+            Ok(Ok((info, input))) => Ok((CpalOutput { stop, failure, stats, thread: Some(thread) }, info, input)),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -275,7 +390,7 @@ fn start(
     mut callback: OutputCallback,
     stats: Arc<CpalStats>,
     failure: Arc<Mutex<Option<DawError>>>,
-) -> Result<(cpal::Stream, OpenedOutput), DawError> {
+) -> Result<(Streams, OpenedOutput, InputSaid), DawError> {
     let what = if asio { "ASIO" } else { "shared-mode" };
     let host = if asio {
         asio_host().ok_or_else(|| DawError::new(Code::NoOutputDevice, "no ASIO driver is installed, or this build has no ASIO support"))?
@@ -307,6 +422,16 @@ fn start(
         }
     };
     let name = named(&device);
+    // ASIO inputs (D-057): the same driver, opened before the output so that, in each driver
+    // call, the input's callback runs first and what came in goes out in the same buffer.
+    let mut input = None;
+    let mut input_said = None;
+    if asio && let Some(capture) = &req.input {
+        match open_input(&device, "asio", req.sample_rate, req.buffer_frames, capture, true) {
+            Ok((s, info)) => (input, input_said) = (Some(s), Some(Ok(info))),
+            Err(e) => input_said = Some(Err(e)),
+        }
+    }
     let driver_err = |e: cpal::Error| {
         let code = match e.kind() {
             cpal::ErrorKind::DeviceBusy => Code::DeviceInUse,
@@ -405,7 +530,7 @@ fn start(
     std::thread::sleep(Duration::from_millis(60));
     let buffer_frames = granted.load(Ordering::Relaxed) as u32;
     Ok((
-        stream,
+        (stream, input),
         OpenedOutput {
             device: name,
             sample_rate: req.sample_rate,
@@ -415,5 +540,6 @@ fn start(
             buffer_frames,
             buffer_ms: f64::from(buffer_frames) * 1000.0 / rate,
         },
+        input_said,
     ))
 }

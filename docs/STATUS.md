@@ -7,6 +7,10 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **Committed and pushed, not released (2026-12-04, D-057): hearing an input through a track.** An
+  audio track's "In 1" button chooses the input, its headphones button hears it live in both ears
+  through the track's effects, fader and pan (`track.source`, `track.listen`, `input.status`).
+  Test sheet: `docs/test-reports/2026-12-04-hear-the-guitar.md`. Recording the input is next.
 - **Released: 0.0.10** on GitHub (`v0.0.10`, pre-release, 2026-12-04, commit `7a013e3`; window test 138 of 138, download hash matched): 0.0.9 plus D-056,
   instruments playing their clips mixed ahead on several cores, a seamless hand-over when a
   keyboard takes a track mid-song, and the setting Settings, Audio, "Live instruments: One core /
@@ -165,7 +169,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 | 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 released in 0.0.10: try it with Keyscape (and Omnisphere on the Lynx), steps 11 to 13 of the sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
 | 00a | **Test 0.0.10** (install it; it holds 0.0.9 and 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
-| 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
+| 0b | **Sound recording (guitar, microphone)** | Hearing it live: built (D-057), to test with his guitar on the UMC, ASIO. Recording it: next; the loopback cable test (output 1 to input 1) measures the delay to line takes up |
 | 1 | **0.0.5 on his share** | He said 2026-11-28 "network test is done", without the result: did both saves on `A:\` work? |
 | 2 | **Home desktop: 2026-11-26 changes, ASIO on the UMC202HD, then instruments with Keyscape, free instruments and the Axiom** | Close Reaper. `docs/test-reports/2026-11-26-second-session-changes.md`, `2026-11-25-home-desktop-umc202hd.md`, then `2026-11-27-instruments-and-keyboard.md`; then Settings, Diagnostics, Create report file, and send it |
 | 2a | **Choices** (Q15, Q16, Q21, Q22, Q24; the drag design and the recording design of D-045 and D-047 are Proposed) | Ctrl+drag everywhere or empty space only; convert audio while playing (4x less memory); a 5 ms fade on every cut (Q21); more fade shapes (Q22); a 64-bit mix (Q24) |
@@ -335,6 +339,24 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-04, later: D-057, hearing the guitar through a track (Claude Opus 5.5)
+
+His words: the UMC's Direct Monitor and Windows' "Listen to this device" put input 1 in the left
+ear only; "I heard a DAW is how you can hear it through both. So can you implement that now?"
+- `crucible-audio-io` `input.rs`: the inputs into a lock-free queue (`Capture`); ASIO inputs
+  opened on the output's driver just before it (same driver call, input first), otherwise the
+  shared-mode input matched to the output by name. `convert::read_interleaved`.
+- Engine: `listen.rs` (`track.listen`, `track.source`, `input.status`); `Track.sound_in` (saved,
+  ignored by older builds, no format change); the live mixer gets a strip per listening track;
+  the stage reads the queue per block (no cushion with ASIO, 1.5 input buffers otherwise; short
+  and trimmed counted). The device opens with its inputs only while a track listens; a track that
+  starts listening mid-song restarts playback from the same place with them.
+- Window: "In 1" and headphones buttons on audio tracks, the same in the right-click menu.
+- **Verified by machine:** all unit tests (6 new), clippy and tsc clean, window test 142 of 142
+  (3 new). On the dev laptop the headset's microphone opened beside its speaker, by name.
+- **Not verified:** an ASIO input on real hardware; anything by ear.
+- Committed and pushed, not released: his answer was "Commit and push only" (asked: release as 0.0.11?).
 
 ### 2026-12-04, last: released 0.0.10 (Claude Opus 5.5)
 
