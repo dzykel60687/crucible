@@ -7,8 +7,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Released: 0.0.11** on GitHub (`v0.0.11`, pre-release, 2026-12-04; see the session log for the
-  commit and checks): **D-057, hearing an input through a track.** An
+- **Released: 0.0.11** on GitHub (`v0.0.11`, pre-release, 2026-12-04, commit `f2d7629`; window test
+  142 of 142, download hash matched): **D-057, hearing an input through a track.** An
   audio track's "In 1" button chooses the input, its headphones button hears it live in both ears
   through the track's effects, fader and pan (`track.source`, `track.listen`, `input.status`).
   Test sheet: `docs/test-reports/2026-12-04-hear-the-guitar.md`. Recording the input is next.
@@ -168,6 +168,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 | # | Blocker | His action |
 |---|---|---|
 | 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 released in 0.0.10: try it with Keyscape (and Omnisphere on the Lynx), steps 11 to 13 of the sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
+| 00g | **Test 0.0.11: the guitar through a track** (Direct Monitor off, ASIO) | `docs/test-reports/2026-12-04-hear-the-guitar.md` |
 | 00a | **Test 0.0.10** (install it; it holds 0.0.9 and 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | Hearing it live: built (D-057), to test with his guitar on the UMC, ASIO. Recording it: next; the loopback cable test (output 1 to input 1) measures the delay to line takes up |
@@ -346,7 +347,9 @@ Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DS
 
 His word: "Release 0.11", read as 0.0.11. Version 0.0.11 in the four files; no dependency
 changed. The D-057 test sheet names 0.0.11.
-- **Released:** built from this commit; the checks and the download hash follow in the next docs commit.
+- **Released:** commit `f2d7629`, tag `v0.0.11`, `Crucible_0.0.11_x64_en-US.msi` (8.3 MB) built from
+  it; the build's log names the commit; window test 142 of 142 on that build, first run; the
+  anonymous download's SHA-256 equals the local file's (`7fb2a78b...2bc551f`).
 
 ### 2026-12-04, later: D-057, hearing the guitar through a track (Claude Opus 5.5)
 
