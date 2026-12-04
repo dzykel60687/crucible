@@ -1,12 +1,12 @@
 # Test steps: hearing the guitar through a track (D-057)
 
-About five minutes, on the home desktop. Needs the build after 0.0.10.
+About five minutes, on the home desktop. Needs 0.0.11.
 
 ## Setup
 
 | Item | Value |
 |---|---|
-| Build | The one after 0.0.10 (D-057), installed over 0.0.10 |
+| Build | 0.0.11, `Crucible_0.0.11_x64_en-US.msi` (GitHub, pre-release), installed over any older one |
 | Machine | Home desktop, UMC202HD, headphones |
 | Driver | Settings, Audio: ASIO (the UMC's driver) for the shortest delay |
 | Before starting | Guitar in input 1 with the UMC's INST switch on; **Direct Monitor off** on the UMC |

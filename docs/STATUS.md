@@ -7,7 +7,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Committed and pushed, not released (2026-12-04, D-057): hearing an input through a track.** An
+- **Released: 0.0.11** on GitHub (`v0.0.11`, pre-release, 2026-12-04; see the session log for the
+  commit and checks): **D-057, hearing an input through a track.** An
   audio track's "In 1" button chooses the input, its headphones button hears it live in both ears
   through the track's effects, fader and pan (`track.source`, `track.listen`, `input.status`).
   Test sheet: `docs/test-reports/2026-12-04-hear-the-guitar.md`. Recording the input is next.
@@ -299,6 +300,7 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 **Standing, from 2026-12-03:** his word "If and when I ever say 'commit', I also mean push." So
 whenever he says commit, commit and push to origin (privacy scan first). This does not cover tags or
 releases: those still need his word (a version number or "release"). One-off, 2026-12-04: release
+D-057 as `v0.0.11` ("Release 0.11"). One-off, 2026-12-04: release
 D-056 as `v0.0.10` ("Release D-056 as 0.0.10, im going to test it now on main PC with UMC and
 Axiom"). One-off, 2026-11-30: commit, push and release `v0.0.8`
 ("Push the linked files changes as 0.0.8"). One-off, 2026-11-29: commit, push and release `v0.0.7`
@@ -339,6 +341,12 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-04, last: released 0.0.11 (Claude Opus 5.5)
+
+His word: "Release 0.11", read as 0.0.11. Version 0.0.11 in the four files; no dependency
+changed. The D-057 test sheet names 0.0.11.
+- **Released:** built from this commit; the checks and the download hash follow in the next docs commit.
 
 ### 2026-12-04, later: D-057, hearing the guitar through a track (Claude Opus 5.5)
 
