@@ -7,7 +7,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Released: 0.0.10** on GitHub (`v0.0.10`, pre-release, 2026-12-04): 0.0.9 plus D-056,
+- **Released: 0.0.10** on GitHub (`v0.0.10`, pre-release, 2026-12-04, commit `7a013e3`; window test 138 of 138, download hash matched): 0.0.9 plus D-056,
   instruments playing their clips mixed ahead on several cores, a seamless hand-over when a
   keyboard takes a track mid-song, and the setting Settings, Audio, "Live instruments: One core /
   Several cores" (off by default). He is testing it on the home desktop (UMC202HD, Axiom 61).
@@ -341,7 +341,10 @@ Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DS
 His word: "Release D-056 as 0.0.10, im going to test it now on main PC with UMC and Axiom".
 - Version 0.0.10 in the four files; no dependency changed, so no new notices. The 0.0.9 test
   sheet now names 0.0.10 (steps 1 to 10 hold for both, 11 to 13 are D-056).
-- **Released:** built from this commit; the checks and the download hash follow in the next docs commit.
+- **Released:** commit `7a013e3`, tag `v0.0.10`, `Crucible_0.0.10_x64_en-US.msi` (8.2 MB) built from
+  it; the build's log names the commit; window test 138 of 138 on that build, first run (the
+  test helpers were built beforehand, which fits the guess about the first-run flake); the
+  anonymous download's SHA-256 equals the local file's (`f1e70de1...a2ff14d`).
 
 ### 2026-12-03, last: D-056 built (Claude Opus 5.5)
 
