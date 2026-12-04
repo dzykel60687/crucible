@@ -157,7 +157,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 
 | # | Blocker | His action |
 |---|---|---|
-| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D13: instruments on several cores, (a) or (b)?** (D-055). D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
+| 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 built (after 0.0.9, pushed, not released): try it with Keyscape and Omnisphere, steps 11 to 13 of the 0.0.9 sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
 | 00a | **Test 0.0.9** (install it; it holds 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | He said go ("Should by default come from the UMC or Lynx"). First step: a capture test on the UMC202HD with a cable from output 1 to input 1 |
@@ -328,6 +328,29 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-03, last: D-056 built (Claude Opus 5.5)
+
+His word: "Build D-056 now with the setting option. Commit and push", after "this should be a
+setting in the program. With B as the default" (and he asked, rightly, how something not yet
+played can be computed early: only notes already in clips are; keys never wait).
+- Instruments playing their clips go to the feeder and its crew; the tracks the keyboards play
+  stay with the callback. A track lit mid-song is handed over at the exact frame the feeder let
+  go, held notes and all; a track unlit mid-song stays with the callback until Stop. Stop: the
+  feeder lets go of its notes, the callback has every instrument again. An export pauses the
+  feeder's instruments too. `audio.output --spread on|off` and Settings, Audio, "Live
+  instruments" give the callback a crew of its own (off by default).
+- **Verified by machine:** 126 unit tests (4 new; the hand-over test is the whole song equal to
+  the export bit for bit, and each new test was seen to fail without the code it covers); a
+  flaky bound in the hand-over test was mine (a test pulls faster than real time, so the feeder
+  runs further ahead than 40 ms) and is now exact; clippy and tsc clean; window test 138 of 138 (2 new: the setting both ways). The first run after the build failed
+  the forced-dropouts check (0 dropouts) and passed on the rerun (22): the same first-run-after-
+  a-build flake noted under list A; likely the freshly built helper starting late, not proven.
+- Side effect, kept: an instrument mixed ahead counts its 2 s release towards where playback
+  stops, as audio tracks' effect tails already did; one played live does not.
+- **Not verified:** any real plugin played from the feeder's or a crew's thread instead of the
+  callback's. If Keyscape or Omnisphere objects, the fallback is the old behaviour: every
+  instrument in the callback (a one-line change in `Player::start`).
 
 ### 2026-12-03, last: review D4, D7, D10, D11, D12; released 0.0.9 (Claude Opus 5.5, finished by Claude Fable 5.2)
 

@@ -100,6 +100,11 @@ impl Crew {
         (!crew.hands.is_empty()).then_some(crew)
     }
 
+    /// How many threads besides the caller.
+    pub(crate) fn size(&self) -> usize {
+        self.hands.len()
+    }
+
     /// Do jobs `0..jobs` with `work`, shared out between the crew and this thread, and run
     /// `meanwhile` on this thread while the hands have started. Returns when everything is done.
     /// `false`: a job panicked on a hand (the panic is in the log); what it was working on is

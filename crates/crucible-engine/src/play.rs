@@ -29,7 +29,8 @@
 //!
 //! Portability: none of this is OS code. Devices come from `crucible-audio-io` (seam 1).
 
-use crate::audio::{self, Held, Mixer, Part, Reader, Sources, Src};
+use crate::audio::{self, Held, Mixer, Part, Reader, Sources, Split, Src};
+use crate::crew::{self, Crew};
 use crate::rack::{self, LIVE_BLOCK};
 use crate::command::{Args, Kind, Reply, Spec, opt, req};
 use crate::{Effect, Engine};
@@ -39,7 +40,7 @@ use crucible_project::{PPQ, Project};
 use serde_json::json;
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             opt("driver", Kind::Choice(DRIVERS), "auto picks ASIO if installed, else exclusive, else shared"),
             opt("device", Kind::Text, "part of the output's name, or 'default'"),
             opt("buffer", Kind::Int, "driver buffer in frames, or 0 for the driver's own choice"),
+            opt("spread", Kind::Bool, "mix instruments played live on several processor cores (off by default). For several people playing instruments at once, when the sound breaks up. Instruments playing their clips always use several cores"),
         ],
         help: "Show or set this machine's audio output. Remembered per machine, not in the project.",
         effect: Effect::System,
@@ -165,6 +167,10 @@ struct Shared {
     swapped_at: AtomicU64,
     /// Per-track peaks since last read: (track id, left, right). Feeder and caller only.
     tracks: Mutex<Vec<(u32, f32, f32)>>,
+    /// An export has the plugins: the feeder's instruments are silent meanwhile (D-056).
+    paused: AtomicBool,
+    /// The feeder is inside a block, plugins and all.
+    in_render: AtomicBool,
     /// Why the feeder stopped, if it did (a clip file became unreadable).
     error: Mutex<Option<DawError>>,
 }
@@ -184,6 +190,11 @@ pub(crate) struct Session {
     held: Held,
     /// The gains of the mixer the feeder has, or is about to take (review D10).
     levels: Vec<Arc<audio::Level>>,
+    /// Which instruments the callback mixes, the rest being the feeder's (D-056). `None`: the
+    /// feeder mixes no instruments (tests of the audio alone).
+    pub(crate) split: Option<Split>,
+    /// The threads that share out the feeder's tracks (D-055), for every mixer it is given.
+    crew: Option<Arc<Crew>>,
     rate: u32,
     /// Where the song ends: the frame after the last sound, tails included, or further out if
     /// the person moved the end there (D-043). 0 when there is nothing to play.
@@ -191,8 +202,20 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
     pub(crate) fn start(p: &Project, from: u64, sources: &Sources) -> Result<Session, DawError> {
-        let m = audio::mixer(p, BLOCK, Some(&Held::new()), sources)?;
+        Session::start_with(p, from, sources, None)
+    }
+
+    /// Start the feeder at frame `from`. With `ahead`, it mixes the instruments of the tracks the
+    /// split does not give the callback (D-056).
+    pub(crate) fn start_with(p: &Project, from: u64, sources: &Sources, ahead: Option<(&rack::Rack, Split)>) -> Result<Session, DawError> {
+        let (rack, split) = ahead.map_or((None, None), |(r, s)| (Some(r), Some(s)));
+        let mut m = audio::mixer_for(p, BLOCK, Some(&Held::new()), sources, Part::Tape, rack, split.as_ref())?;
+        // The tracks' instruments and effects on several cores (D-055). The crew serves every
+        // mixer this session hands the feeder, and ends with the session.
+        let crew = Crew::new(crew::hands(), true).map(Arc::new);
+        m.crew = crew.clone();
         let (held, end, levels) = (m.held(p), audio::song_end(p, &m), m.levels());
         let sh = Arc::new(Shared {
             ring: Ring::new(1 << 17),
@@ -212,6 +235,8 @@ impl Session {
             swaps: AtomicU64::new(0),
             swapped_at: AtomicU64::new(from),
             tracks: Mutex::new(Vec::new()),
+            paused: AtomicBool::new(false),
+            in_render: AtomicBool::new(false),
             error: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();
@@ -220,7 +245,7 @@ impl Session {
             .name("crucible feeder".into())
             .spawn(move || feed(m, from, rx, &sh_t))
             .map_err(|e| DawError::new(Code::StreamStartFailed, format!("could not start the feeder thread: {e}")))?;
-        Ok(Session { sh, tx, feeder: Some(feeder), held, levels, rate: p.sample_rate, end })
+        Ok(Session { sh, tx, feeder: Some(feeder), held, levels, split, crew, rate: p.sample_rate, end })
     }
 
     /// The audio callback for the queue alone: interleaved stereo out of it. Real-time safe.
@@ -235,8 +260,9 @@ impl Session {
     }
 
     /// The project changed: build its mixer here, hand it to the feeder.
-    pub(crate) fn update(&mut self, p: &Project, sources: &Sources) -> Result<(), DawError> {
-        let m = audio::mixer(p, BLOCK, Some(&self.held), sources)?;
+    pub(crate) fn update(&mut self, p: &Project, sources: &Sources, rack: Option<&rack::Rack>) -> Result<(), DawError> {
+        let mut m = audio::mixer_for(p, BLOCK, Some(&self.held), sources, Part::Tape, rack, self.split.as_ref())?;
+        m.crew = self.crew.clone();
         (self.held, self.end, self.levels) = (m.held(p), audio::song_end(p, &m), m.levels());
         let _ = self.tx.send(Msg::Mixer(Box::new(m)));
         self.wake();
@@ -398,8 +424,9 @@ impl Stage {
 
     /// See `Rig::restage`. Returns what the new mixer holds, its meters, whether it has any
     /// track at all, and its gains.
-    fn restage(&self, held: &Held, p: &Project, sources: &Sources, rack: &rack::Rack) -> Result<Staged, DawError> {
-        let m = audio::mixer_for(p, LIVE_BLOCK, Some(held), sources, Part::Live, Some(rack))?;
+    fn restage(&self, held: &Held, p: &Project, sources: &Sources, rack: &rack::Rack, split: Option<&Split>, crew: Option<&Arc<Crew>>) -> Result<Staged, DawError> {
+        let mut m = audio::mixer_for(p, LIVE_BLOCK, Some(held), sources, Part::Live, Some(rack), split)?;
+        m.crew = crew.cloned();
         let facts = Staged { held: m.held(p), meters: m.meters(), live: !m.is_empty(), levels: m.levels() };
         let mut m = Box::new(m);
         // One the audio thread has not taken yet is replaced; what it brought moves on.
@@ -408,6 +435,15 @@ impl Stage {
         }
         drop(self.live.put(m));
         Ok(facts)
+    }
+
+    /// Wait until the callback has taken whatever was left for it: two of its rounds, or a
+    /// quarter of a second if the device is not running.
+    fn settle(&self) {
+        let (seen, t0) = (self.calls.load(Relaxed), Instant::now());
+        while self.calls.load(Relaxed) < seen + 2 && t0.elapsed() < Duration::from_millis(250) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The device's callback: what the queue holds (while playing), plus the instruments, mixed
@@ -492,6 +528,9 @@ pub(crate) struct Rig {
     meters: Vec<Arc<rack::Meter>>,
     /// The gains of the instruments' mixer the audio thread has, or will take (review D10).
     levels: Vec<Arc<audio::Level>>,
+    /// The threads that share out the instruments played live (D-056), when the person turned
+    /// that on: `audio.output --spread on`. The callback then waits for them.
+    crew: Option<Arc<Crew>>,
     /// Whether the instruments' mixer the audio thread has, or will take, has any track in it.
     live: bool,
 }
@@ -518,7 +557,11 @@ impl Rig {
         for n in &out.notes {
             diag::info(format!("playback: {n}"));
         }
-        Ok(Rig { out, stage, choice: choice.clone(), rate, held: Held::new(), meters: Vec::new(), levels: Vec::new(), live: false })
+        let crew = if choice.spread { Crew::new(crew::hands(), true).map(Arc::new) } else { None };
+        if let Some(c) = &crew {
+            diag::event("AUDIO", format!("instruments played live are mixed on {} threads (audio.output --spread on)", c.size() + 1));
+        }
+        Ok(Rig { out, stage, choice: choice.clone(), rate, held: Held::new(), meters: Vec::new(), levels: Vec::new(), crew, live: false })
     }
 
     fn close(self, why: &str) -> Result<(), DawError> {
@@ -531,8 +574,8 @@ impl Rig {
 
     /// Build the instruments' mixer from the project as it is now and leave it for the audio
     /// thread, which carries the running effects and the sounding notes over into it.
-    fn restage(&mut self, p: &Project, sources: &Sources, rack: &rack::Rack) -> Result<(), DawError> {
-        let s = self.stage.restage(&self.held, p, sources, rack)?;
+    fn restage(&mut self, p: &Project, sources: &Sources, rack: &rack::Rack, split: Option<&Split>) -> Result<(), DawError> {
+        let s = self.stage.restage(&self.held, p, sources, rack, split, self.crew.as_ref())?;
         (self.held, self.meters, self.live, self.levels) = (s.held, s.meters, s.live, s.levels);
         Ok(())
     }
@@ -580,10 +623,7 @@ impl Shared {
 /// The feeder thread. Owns the mixer and the open clip files.
 fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
     let _priority = io::AudioPriority::join();
-    // The tracks' effects on several cores (review D12). The crew passes from mixer to mixer
-    // as edits replace them (`Mixer::inherit`) and ends with the last one.
-    m.crew = crate::crew::Crew::new(crate::crew::hands(), true);
-    sh.note(|| format!("the mixing thread has {} more threads for the tracks' effects", m.crew.as_ref().map_or(0, |_| crate::crew::hands())));
+    sh.note(|| format!("the mixing thread has {} more threads for the tracks' instruments and effects", m.crew.as_ref().map_or(0, |c| c.size())));
     let mut pos = from;
     sh.note(|| format!("the mixing thread started at frame {from} with {} clips", m.voices.len()));
     let open = |m: &Mixer| -> (Vec<Option<Reader>>, Vec<(u64, Src)>) { (m.voices.iter().map(|_| None).collect(), m.voices.iter().map(|v| (v.end(), v.src().clone())).collect()) };
@@ -597,6 +637,12 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
             match rx.try_recv() {
                 Ok(Msg::Mixer(mut new)) => {
                     new.inherit(&mut m);
+                    // Instruments the callback takes over (D-056): this is where the feeder lets go.
+                    for h in &new.handovers {
+                        if h.compare_exchange(u64::MAX, pos, AcqRel, Relaxed).is_ok() {
+                            sh.note(|| format!("an instrument moved to the device's callback at frame {pos}"));
+                        }
+                    }
                     m = *new;
                     (readers, spans) = open(&m);
                     sh.swapped_at.store(pos, Relaxed);
@@ -610,7 +656,13 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
                     sh.waiting.store(true, Relaxed);
                     sh.skip_to.store(sh.ring.head.load(Relaxed), Release); // after seek_frame (review A6)
                 }
-                Ok(Msg::Quit) | Err(mpsc::TryRecvError::Disconnected) => return,
+                Ok(Msg::Quit) | Err(mpsc::TryRecvError::Disconnected) => {
+                    // The callback has the instruments again after this: nothing left held.
+                    if !sh.paused.load(Acquire) {
+                        m.let_go(pos);
+                    }
+                    return;
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
@@ -619,6 +671,9 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
             continue;
         }
         let t0 = Instant::now();
+        // Inside a block the feeder may be playing plugins; `pause_live` waits for it to be out.
+        sh.in_render.store(true, SeqCst);
+        m.live.paused = sh.paused.load(SeqCst);
         let result = audio::render(&mut m, pos, &mut l, &mut r, (&mut sl, &mut sr), |i, at, a, b| {
             if readers[i].is_none() {
                 readers[i] = Some(Reader::open(&spans[i].1)?);
@@ -626,6 +681,7 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
             }
             readers[i].as_mut().expect("opened above").read(at, a, b)
         });
+        sh.in_render.store(false, SeqCst);
         if let Err(e) = result {
             // Silence from here on; `transport.status` reports why.
             diag::error(e.code, format!("playback stopped feeding: {}", e.message));
@@ -670,6 +726,10 @@ pub(crate) struct OutputChoice {
     driver: Option<io::Driver>,
     device: Option<String>,
     buffer: Option<u32>,
+    /// Instruments played live are mixed on several cores (D-056). Off by default: the callback
+    /// then waits for other threads, the one exception to the real-time rule, taken at the
+    /// person's word.
+    spread: bool,
 }
 
 fn settings_file() -> Option<PathBuf> {
@@ -685,6 +745,7 @@ impl OutputChoice {
             driver: v["driver"].as_str().and_then(io::Driver::parse),
             device: v["device"].as_str().map(str::to_string),
             buffer: v["buffer"].as_u64().map(|b| b as u32),
+            spread: v["spread"].as_bool().unwrap_or(false),
         }
     }
 
@@ -698,15 +759,16 @@ impl OutputChoice {
     }
 
     fn json(&self) -> serde_json::Value {
-        json!({ "driver": self.driver.map(io::Driver::name), "device": self.device, "buffer": self.buffer })
+        json!({ "driver": self.driver.map(io::Driver::name), "device": self.device, "buffer": self.buffer, "spread": self.spread })
     }
 
     fn text(&self) -> String {
         format!(
-            "driver {}, device {}, buffer {}",
+            "driver {}, device {}, buffer {}, instruments played live on {}",
             self.driver.map_or("auto (ASIO if installed, else exclusive, else shared)", io::Driver::name),
             self.device.as_deref().unwrap_or("the system default"),
-            self.buffer.map_or("the driver's own choice".to_string(), |b| format!("{b} frames"))
+            self.buffer.map_or("the driver's own choice".to_string(), |b| format!("{b} frames")),
+            if self.spread { "several cores" } else { "one core" }
         )
     }
 
@@ -721,6 +783,9 @@ impl OutputChoice {
         }
         if let Some(b) = a.int("buffer") {
             c.buffer = (b > 0).then_some(b as u32);
+        }
+        if let Some(s) = a.flag("spread") {
+            c.spread = s;
         }
         c
     }
@@ -762,8 +827,18 @@ fn health_every() -> Duration {
 
 impl Player {
     /// Start the song on an open device. On failure the device comes back with the error.
-    fn start(p: &Project, from: u64, rig: Rig, sources: &Sources) -> Result<Player, Box<(DawError, Rig)>> {
-        let session = match Session::start(p, from, sources) {
+    fn start(p: &Project, from: u64, mut rig: Rig, sources: &Sources, rack: &rack::Rack) -> Result<Player, Box<(DawError, Rig)>> {
+        // D-056: the callback keeps the instruments the keyboards play; the feeder mixes the rest
+        // ahead. The callback gives those up before the feeder starts, so no plugin is ever
+        // played by both.
+        let split = Split { live: rack.live_tracks().to_vec(), handovers: Vec::new() };
+        if rack.any_loaded() {
+            if let Err(e) = rig.restage(p, sources, rack, Some(&split)) {
+                return Err(Box::new((e, rig)));
+            }
+            rig.stage.settle();
+        }
+        let session = match Session::start_with(p, from, sources, Some((rack, split))) {
             Ok(s) => s,
             Err(e) => return Err(Box::new((e, rig))),
         };
@@ -951,6 +1026,8 @@ fn park(e: &mut Engine, rig: Rig, why: &str) -> Result<(), DawError> {
     if e.rack.any_loaded() {
         diag::event("AUDIO", format!("the output stays open for the instruments | {}", rig.device_text()));
         e.standby = Some(rig);
+        // Stopped: the callback mixes every instrument again (D-056).
+        live_update(e);
         Ok(())
     } else {
         rig.close(why)
@@ -995,16 +1072,33 @@ pub(crate) fn live_update(e: &mut Engine) {
             }
         }
     }
-    let rig = match (&mut e.player, &mut e.standby) {
-        (Some(pl), _) => &mut pl.rig,
-        (None, Some(r)) => r,
+    // A track the keyboards were given while the song plays (D-056): its instrument moves from
+    // the feeder to the callback, and stays there until Stop.
+    if let Some(pl) = &mut e.player
+        && let Some(split) = &mut pl.session.split
+    {
+        let joined: Vec<u32> = e.rack.live_tracks().iter().copied().filter(|t| !split.live.contains(t)).collect();
+        if !joined.is_empty() {
+            for t in &joined {
+                split.live.push(*t);
+                split.handovers.push((*t, Arc::new(AtomicU64::new(u64::MAX))));
+            }
+            diag::event("AUDIO", format!("the keyboards now play track(s) {joined:?}: their instruments move from the mixing thread to the device's callback"));
+            if let Err(err) = pl.session.update(&e.project, &e.sources, Some(&e.rack)) {
+                diag::warn(err.code, format!("the instruments keep their old places: {}", err.message));
+            }
+        }
+    }
+    let (rig, split) = match (&mut e.player, &mut e.standby) {
+        (Some(pl), _) => (&mut pl.rig, pl.session.split.as_ref()),
+        (None, Some(r)) => (r, None),
         _ => return,
     };
     rig.tidy();
     if rig.rate != e.project.sample_rate || (!want && !rig.live) {
         return;
     }
-    if let Err(err) = rig.restage(&e.project, &e.sources, &e.rack) {
+    if let Err(err) = rig.restage(&e.project, &e.sources, &e.rack, split) {
         diag::warn(err.code, format!("the instruments keep their old settings: {}", err.message));
     }
 }
@@ -1012,6 +1106,15 @@ pub(crate) fn live_update(e: &mut Engine) {
 /// An export takes the instruments (`on`), or gives them back. Waits until the audio thread has
 /// let go of them: two of its rounds, or a moment if the device is not running.
 pub(crate) fn pause_live(e: &Engine, on: bool) {
+    // The feeder's instruments (D-056): silent from its next block; wait for the one under way.
+    if let Some(pl) = &e.player {
+        let sh = &pl.session.sh;
+        sh.paused.store(on, SeqCst);
+        let t0 = Instant::now();
+        while on && sh.in_render.load(SeqCst) && t0.elapsed() < Duration::from_millis(250) {
+            std::hint::spin_loop();
+        }
+    }
     let Some(stage) = e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()).map(|r| r.stage.clone()) else { return };
     stage.paused.store(on, Relaxed);
     if on {
@@ -1104,7 +1207,7 @@ fn after_command_playing(e: &mut Engine, file: bool, changed: bool) {
         Some("the project's sample rate changed".to_string())
     } else {
         let t0 = Instant::now();
-        let result = pl.session.update(&e.project, &e.sources);
+        let result = pl.session.update(&e.project, &e.sources, Some(&e.rack));
         if result.is_ok() {
             diag::event("AUDIO", format!("edit taken over near {:.2} s | new mixer built in {:.1} ms", pl.seconds(), t0.elapsed().as_secs_f64() * 1000.0));
         }
@@ -1175,7 +1278,7 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         Some(r) => r,
         None => Rig::open(&choice, rate, &e.rack.keys)?,
     };
-    let pl = match Player::start(&e.project, from.unwrap_or(0), rig, &e.sources) {
+    let pl = match Player::start(&e.project, from.unwrap_or(0), rig, &e.sources, &e.rack) {
         Ok(pl) => pl,
         Err(failed) => {
             let (err, rig) = *failed;
@@ -1440,7 +1543,7 @@ mod tests {
         let mut cb = s.callback();
         let mut got = pull(&s, &mut cb, 6_000);
         run(&mut e, "track.gain One -6; track.pan Two -40");
-        s.update(e.project(), &e.sources).unwrap();
+        s.update(e.project(), &e.sources, None).unwrap();
         let after = export(&mut e, &dir, "after.wav");
         let t0 = Instant::now();
         while s.sh.swaps.load(Relaxed) == 0 {
@@ -1515,7 +1618,7 @@ mod tests {
         let mut cb = s.callback();
         pull(&s, &mut cb, 31_000); // clip One (30,000 frames) has ended: only its reverb tail sounds on the left
         run(&mut e, "fx.set One 1 mix 60; track.mute Two");
-        s.update(e.project(), &e.sources).unwrap();
+        s.update(e.project(), &e.sources, None).unwrap();
         let t0 = Instant::now();
         while s.sh.swaps.load(Relaxed) == 0 {
             assert!(t0.elapsed() < Duration::from_secs(10));
@@ -1526,7 +1629,7 @@ mod tests {
         assert!(rms > 1e-4, "the reverb tail was cut by the change (rms {rms})");
         // An IR Reverb added while playing has no file yet: playback carries on.
         run(&mut e, "fx.add One irreverb");
-        s.update(e.project(), &e.sources).expect("a fileless IR Reverb must not stop playback");
+        s.update(e.project(), &e.sources, None).expect("a fileless IR Reverb must not stop playback");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1569,7 +1672,7 @@ mod tests {
         }
         /// What `live_update` does after a command, when a device is open.
         fn restage(&mut self, e: &Engine) {
-            self.held = self.stage.restage(&self.held, e.project(), &e.sources, &e.rack).unwrap().held;
+            self.held = self.stage.restage(&self.held, e.project(), &e.sources, &e.rack, None, None).unwrap().held;
         }
         /// `frames` of stereo sound with the song stopped, in pieces of uneven size.
         fn hear(&mut self, frames: usize) -> Vec<f32> {
@@ -1689,6 +1792,132 @@ mod tests {
         let (l, r) = sides(&d.hear(4_800));
         assert!(l > 0.1 && r == 0.0, "left {l}, right {r}");
         e.close();
+    }
+
+    /// What `live_update` does while the song plays: the callback's instruments, as the split says.
+    fn restage_split(d: &mut Desk, e: &Engine, split: Option<&Split>, crew: Option<&Arc<Crew>>) {
+        d.held = d.stage.restage(&d.held, e.project(), &e.sources, &e.rack, split, crew).unwrap().held;
+    }
+
+    /// D-056: an instrument the keyboards do not play is mixed ahead by the feeder, and the song
+    /// sounds exactly as exported. Given to the keyboards mid-song, in the middle of a held note,
+    /// the instrument moves to the device's callback at the frame where the feeder let go: no
+    /// gap, no note struck twice. The whole of it is still the export, sample for sample.
+    #[test]
+    fn an_instrument_moves_to_the_keyboards_mid_song_without_a_seam() {
+        let mut e = band();
+        let dir = std::env::temp_dir().join(format!("crucible-play-handover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&mut e, "clip.add Keys 0 4; note.add 1 60 0.25 3; note.add 1 64 0.5 0.5 --velocity 70; note.add 1 67 2.5 1 --velocity 90; track.gain Keys -3");
+        let want = export(&mut e, &dir, "want.wav");
+
+        let mut s = Session::start_with(e.project(), 0, &e.sources, Some((&e.rack, Split::default()))).unwrap();
+        let mut d = Desk::new(&e);
+        restage_split(&mut d, &e, s.split.as_ref(), None);
+        (d.cb)(&mut [0.0f32; 2]); // the callback takes its (empty) instruments' mixer
+        drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
+        let busy = |e: &Engine| crate::rack::test_instance(e, 1).counters().busy.load(Relaxed);
+        let mut got = pull(&s, &mut d.cb, 30_000);
+        assert_eq!(busy(&e), 0, "only the feeder played the plugin");
+        assert!(rms(&got[2 * 13_000..2 * 30_000]) > 0.05, "the first note sounds, mixed ahead");
+
+        // The keyboards take the track: what `live_update` does.
+        let at = Arc::new(AtomicU64::new(u64::MAX));
+        // Where the feeder had got to: the listener plus what waits in the queue.
+        let ahead_of_us = s.sh.played.load(Relaxed) + s.sh.ring.fill() as u64 / 2;
+        let split = s.split.as_mut().unwrap();
+        split.live.push(1);
+        split.handovers.push((1, at.clone()));
+        s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
+        restage_split(&mut d, &e, s.split.as_ref(), None);
+        got.extend(pull(&s, &mut d.cb, want.len() / 2 - got.len() / 2));
+        let h = at.load(Relaxed);
+        // The feeder lets go no earlier than where it had got to: what it mixed stays mixed. How
+        // much further it gets first depends on the machine (a test pulls faster than real time,
+        // so the feeder is not held to the 40 ms it keeps ahead of a real device). The seam is
+        // what matters, and the comparison below finds it at any frame.
+        assert!(h >= ahead_of_us && h != u64::MAX, "the feeder let go at {h}, it had got to {ahead_of_us}");
+        if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+            panic!("the hand-over at frame {h} changed the sound: first at frame {} ({} vs {})", i / 2, got[i], want[i]);
+        }
+        drop(d.stage.tape.put(Box::new(Tape { sh: None, next: None })));
+        drop(s);
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// D-056: Stop in the middle of a note, whether the feeder or the callback (after taking the
+    /// track over) was playing it: the note is let go, not left ringing once the callback has
+    /// every instrument again.
+    #[test]
+    fn stop_lets_go_of_notes_on_either_side_of_a_hand_over() {
+        for handover in [false, true] {
+            let mut e = band();
+            run(&mut e, "clip.add Keys 0 8; note.add 1 60 0 8");
+            let mut s = Session::start_with(e.project(), 0, &e.sources, Some((&e.rack, Split::default()))).unwrap();
+            let mut d = Desk::new(&e);
+            restage_split(&mut d, &e, s.split.as_ref(), None);
+            (d.cb)(&mut [0.0f32; 2]);
+            drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
+            pull(&s, &mut d.cb, 10_000);
+            if handover {
+                let split = s.split.as_mut().unwrap();
+                split.live.push(1);
+                split.handovers.push((1, Arc::new(AtomicU64::new(u64::MAX))));
+                s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
+                restage_split(&mut d, &e, s.split.as_ref(), None);
+                pull(&s, &mut d.cb, 20_000);
+            }
+            assert!(rms(&pull(&s, &mut d.cb, 2_000)) > 0.05, "the long note is sounding (hand-over: {handover})");
+            // Stop, as `Player::finish` and `park` do it.
+            drop(d.stage.tape.put(Box::new(Tape { sh: None, next: None })));
+            drop(s);
+            restage_split(&mut d, &e, None, None);
+            d.hear(64);
+            assert_eq!(rms(&d.hear(4_000)), 0.0, "a note rang on after Stop (hand-over: {handover})");
+            e.close();
+        }
+    }
+
+    /// D-056, the setting: instruments played live mixed on several threads sound exactly as on
+    /// one. Two engines, the same keys on three instrument tracks, one callback with a crew.
+    #[test]
+    fn live_instruments_on_several_cores_sound_the_same() {
+        let synth = rack::test_synth();
+        let hear = |crew: Option<Arc<Crew>>| {
+            let mut e = Engine::new();
+            run(&mut e, "project.new Band --discard");
+            for (k, name) in ["A", "B", "C"].iter().enumerate() {
+                run(&mut e, &format!("track.add {name} --kind instrument; instrument.set {name} \"{synth}\"; track.pan {name} {}", k as i32 * 50 - 50));
+            }
+            let mut d = Desk::new(&e);
+            restage_split(&mut d, &e, None, crew.as_ref());
+            run(&mut e, "instrument.note A 60; instrument.note B 64 --velocity 90; instrument.note C 67 --velocity 50");
+            let out = d.hear(6_000);
+            run(&mut e, "instrument.note A 60 --off; instrument.note B 64 --off; instrument.note C 67 --off");
+            d.hear(64);
+            assert_eq!(rms(&d.hear(2_000)), 0.0);
+            e.close();
+            out
+        };
+        let alone = hear(None);
+        assert!(rms(&alone) > 0.1, "three keys sound");
+        let crew = Crew::new(3, true).map(Arc::new);
+        assert!(crew.is_some());
+        let spread = hear(crew);
+        assert!(alone == spread, "three live instruments on four threads sound different from one");
+    }
+
+    /// D-056: the setting is part of this machine's output choice: `audio.output --spread`.
+    #[test]
+    fn the_live_cores_setting_is_part_of_the_output_choice() {
+        let spec = SPECS.iter().find(|s| s.name == "audio.output").unwrap();
+        let on = OutputChoice::default().with(&crate::command::parse(spec, &["--spread".into(), "on".into()]).unwrap());
+        assert!(on.spread && on.json()["spread"] == true && on.text().contains("several cores"));
+        assert!(!OutputChoice::default().spread, "off unless the person turns it on");
+        let off = on.with(&crate::command::parse(spec, &["--spread".into(), "off".into()]).unwrap());
+        assert!(!off.spread && off.text().contains("one core"));
     }
 
     /// Notes in a clip, played live through the device's callback, are the export, bit for bit:

@@ -44,6 +44,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 /// Peak resolution for waveforms: one value per this many frames (5.3 ms at 48 kHz).
 const FRAMES_PER_PEAK: usize = 256;
@@ -1128,17 +1129,26 @@ struct Strip {
     inst_end: u64,
     /// Where the audio thread leaves this track's level for the meters (live strips only).
     meter: Option<Arc<crate::rack::Meter>>,
-    /// Its effects may run on a mixing thread (review D12): it has some, and no instrument (a
-    /// plugin is only ever called from the thread that mixes).
+    /// Its instrument and effects may run on a mixing thread (D-055, D-056): it has either.
     crewed: bool,
 }
 
 impl Strip {
-    /// The part of a block that is the track's own business, once its clips or its instrument
-    /// have filled its buffer: its effects. Touches nothing outside the strip, so strips can do
+    /// The part of a block that is the track's own business, once its clips have filled its
+    /// buffer: its instrument (which has no clips of audio) and its effects. Touches nothing
+    /// outside the strip but the instrument's plugin, which is the track's own, so strips can do
     /// this side by side on several threads.
-    fn process(&mut self, start: u64, n: usize) {
+    fn process(&mut self, start: u64, n: usize, live: &LiveIn) {
         let (tl, tr) = (&mut self.buf.0[..n], &mut self.buf.1[..n]);
+        if let Some(inst) = &mut self.inst {
+            if live.paused {
+                // An export has the plugins: this mixer leaves them alone meanwhile.
+                tl.fill(0.0);
+                tr.fill(0.0);
+            } else {
+                inst.fill(start, live.rolling, &live.keys, tl, tr);
+            }
+        }
         // Only numbers reach the effects (review 2026-12-03, A1): a NaN or infinity from a float
         // file would stick in an effect's state for good and silence the whole mix. Plugins are
         // cleaned (and counted) where their sound comes out. Finite samples are untouched.
@@ -1178,11 +1188,25 @@ pub(crate) enum Part {
     All,
 }
 
+/// Which instruments the device's callback mixes while the song plays (D-056); every other one is
+/// mixed ahead by the feeder, like the audio. `live`: the tracks the keyboards played when Play
+/// was pressed, and any they were given since; a track only ever joins it until Stop, so its
+/// plugin changes threads at most once per run, and only in that direction. `handovers`: for each
+/// track that joined during the run, the frame from which the callback has it (`u64::MAX` until
+/// the feeder has let go of it, at the first block it mixes without it).
+#[derive(Default, Clone)]
+pub(crate) struct Split {
+    pub live: Vec<u32>,
+    pub handovers: Vec<(u32, Arc<AtomicU64>)>,
+}
+
 /// What the audio thread hands a live mixer before each block.
 #[derive(Default)]
 pub(crate) struct LiveIn {
     /// The song is running: clips' notes play. Otherwise only the keyboards do.
     pub rolling: bool,
+    /// An export has the plugins (`play::pause_live`): instruments are silent and left alone.
+    pub paused: bool,
     /// Keys played since the last block. Never grows past the room it was made with.
     pub keys: Vec<crate::rack::Key>,
 }
@@ -1197,11 +1221,16 @@ pub(crate) struct Mixer {
     sum: (Vec<f64>, Vec<f64>),
     /// Frames a changed gain takes to arrive.
     ramp: u32,
-    /// The threads that share out the tracks' effects (review D12), where the owner gave it
-    /// some: playback's feeder and an export do; the device's callback never.
-    pub crew: Option<crate::crew::Crew>,
-    /// Which strips' effects the crew may take.
+    /// The threads that share out the tracks' instruments and effects (D-055, D-056), where the
+    /// owner gave it some: playback's feeder and an export always; the device's callback only
+    /// when the person turned that on (`audio.output --spread`). Owned with whoever made it, so
+    /// a mixer that is replaced never ends the threads on the audio thread.
+    pub crew: Option<Arc<crate::crew::Crew>>,
+    /// Which strips the crew may take.
     shared: Vec<u16>,
+    /// Feeder only: instruments this mixer no longer has because the callback takes them over
+    /// (`Split::handovers`). The feeder writes the frame where it took this mixer.
+    pub handovers: Vec<Arc<AtomicU64>>,
     pub live: LiveIn,
     /// Mixers the audio thread is done with are strung together here until another thread
     /// frees them (`play.rs`): the audio thread itself never frees memory.
@@ -1216,15 +1245,20 @@ pub(crate) struct Mixer {
 /// `held` is for playback: the effects the running mixer holds, by id, with the settings and
 /// tempo they were built from. An effect found there unchanged is not built again; a stand-in
 /// takes its place until `Mixer::inherit` swaps the running one in, sound and all.
+#[cfg(test)]
 pub(crate) fn mixer(p: &Project, block: usize, held: Option<&Held>, sources: &Sources) -> Result<Mixer, DawError> {
-    mixer_for(p, block, held, sources, Part::Tape, None)
+    mixer_for(p, block, held, sources, Part::Tape, None, None)
 }
 
 /// The mixer for one part of the project. Instruments come from `rack`.
 ///
-/// A live mixer holds a strip for every loaded instrument, also a muted one: the plugin must
-/// hear every note-off even while silenced, or it would resume with notes stuck on.
-pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources: &Sources, part: Part, rack: Option<&crate::rack::Rack>) -> Result<Mixer, DawError> {
+/// A mixer that has instruments holds a strip for every one it is given, also a muted one: the
+/// plugin must hear every note-off even while silenced, or it would resume with notes stuck on.
+///
+/// `split` (D-056): while the song plays, which instruments are the callback's (`Part::Live`)
+/// and which the feeder's (`Part::Tape`). `None`: the callback has them all (the song is
+/// stopped), and the feeder none.
+pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources: &Sources, part: Part, rack: Option<&crate::rack::Rack>, split: Option<&Split>) -> Result<Mixer, DawError> {
     let any_solo = p.tracks.iter().any(|t| t.solo);
     let fpt = p.frames_per_tick();
     let rate = f64::from(p.sample_rate);
@@ -1232,8 +1266,19 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
     let (mut voices, mut strips) = (Vec::new(), Vec::new());
     for t in p.tracks.iter() {
         let audible = !t.mute && (!any_solo || t.solo);
-        let inst = if part != Part::Tape && (audible || part == Part::Live) { rack.and_then(|r| r.source(p, t, part == Part::All)) } else { None };
-        if (part == Part::Live && inst.is_none()) || (part != Part::Live && !audible) {
+        let in_callback = split.is_none_or(|s| s.live.contains(&t.id));
+        let wanted = match part {
+            Part::All => audible,
+            Part::Live => in_callback,
+            Part::Tape => !in_callback,
+        };
+        let mut inst = if wanted { rack.and_then(|r| r.source(p, t, part == Part::All)) } else { None };
+        if part == Part::Live
+            && let (Some(i), Some((_, at))) = (&mut inst, split.and_then(|s| s.handovers.iter().find(|h| h.0 == t.id)))
+        {
+            i.take_over_at(at.clone());
+        }
+        if (part == Part::Live && inst.is_none()) || (part != Part::Live && !audible && inst.is_none()) {
             continue;
         }
         let first = voices.len();
@@ -1306,18 +1351,23 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
         let out = strip_out(p, t, any_solo);
         let inst_end = inst.as_ref().map_or(0, |i| i.end(p.sample_rate));
         let meter = (part == Part::Live).then(|| Arc::new(crate::rack::Meter { track: t.id, peak: Default::default() }));
-        let crewed = !effects.is_empty() && inst.is_none();
+        let crewed = !effects.is_empty() || inst.is_some();
         strips.push(Strip { track: t.id, voices: first..voices.len(), effects, ids, peak: (0.0, 0.0), level: Level::new(t.id, out), aim: out, now: out, ramp: 0, buf: (vec![0.0; block], vec![0.0; block]), tail, inst, inst_end, meter, crewed });
     }
     let ramp = ramp_frames(p.sample_rate);
     let shared = strips.iter().enumerate().filter(|(_, s)| s.crewed).map(|(i, _)| i as u16).collect();
-    Ok(Mixer { voices, strips, block, sum: (vec![0.0; block], vec![0.0; block]), ramp, crew: None, shared, live: LiveIn { rolling: part == Part::All, keys: Vec::with_capacity(256) }, next: None })
+    // The feeder lets go of a track the callback takes over at the first block it mixes without it.
+    let handovers = match (part, split) {
+        (Part::Tape, Some(s)) => s.handovers.iter().map(|h| h.1.clone()).collect(),
+        _ => Vec::new(),
+    };
+    Ok(Mixer { voices, strips, block, sum: (vec![0.0; block], vec![0.0; block]), ramp, crew: None, shared, handovers, live: LiveIn { rolling: part != Part::Live, paused: false, keys: Vec::with_capacity(256) }, next: None })
 }
 
 impl Mixer {
     /// A mixer with nothing in it: what the audio thread holds before the first real one.
     pub(crate) fn empty() -> Mixer {
-        Mixer { voices: Vec::new(), strips: Vec::new(), block: 0, sum: (Vec::new(), Vec::new()), ramp: 0, crew: None, shared: Vec::new(), live: LiveIn::default(), next: None }
+        Mixer { voices: Vec::new(), strips: Vec::new(), block: 0, sum: (Vec::new(), Vec::new()), ramp: 0, crew: None, shared: Vec::new(), handovers: Vec::new(), live: LiveIn::default(), next: None }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1362,9 +1412,6 @@ impl Mixer {
     /// the old one's sound. Pointer swaps only.
     pub(crate) fn inherit(&mut self, old: &mut Mixer) {
         let ramp = self.ramp.max(1);
-        if self.crew.is_none() {
-            self.crew = old.crew.take(); // the mixing threads carry on with the new mixer
-        }
         for s in &mut self.strips {
             // The gain carries on from where the old mixer had it, and glides to the new one.
             if let Some(o) = old.strips.iter().find(|o| o.track == s.track)
@@ -1387,6 +1434,17 @@ impl Mixer {
                 && let Some(was) = old.strips.iter().find_map(|o| o.inst.as_deref().filter(|i| i.track() == new.track()))
             {
                 new.adopt(was);
+            }
+        }
+    }
+
+    /// The feeder, as playback ends (D-056): the instruments it mixed let go of every note their
+    /// clips hold, so nothing is left sounding when the callback has them again after Stop.
+    pub(crate) fn let_go(&mut self, at: u64) {
+        for s in &mut self.strips {
+            if let Some(inst) = &mut s.inst {
+                let k = s.buf.0.len().min(64);
+                inst.fill(at, false, &[], &mut s.buf.0[..k], &mut s.buf.1[..k]);
             }
         }
     }
@@ -1435,15 +1493,11 @@ pub(crate) fn render(
     let (ml, mr) = (&mut sum.0[..n], &mut sum.1[..n]);
     ml.fill(0.0);
     mr.fill(0.0);
-    // 1. What each track plays goes into its buffer, on this thread: it owns the open files, and
-    //    a plugin is only ever called from the thread that mixes.
+    // 1. Each track's clips of audio go into its buffer, on this thread: it owns the open files.
     for s in strips.iter_mut() {
         let (tl, tr) = (&mut s.buf.0[..n], &mut s.buf.1[..n]);
         tl.fill(0.0);
         tr.fill(0.0);
-        if let Some(inst) = &mut s.inst {
-            inst.fill(start, live.rolling, &live.keys, tl, tr);
-        }
         for i in s.voices.clone() {
             let v = &voices[i];
             let (a, b) = (v.at.max(start), (v.at + v.len).min(end));
@@ -1469,27 +1523,28 @@ pub(crate) fn render(
             }
         }
     }
-    // 2. Each track's effects. With a crew and more than one track for it, side by side on
-    //    several threads (review D12); the rest, and everything when there is no crew, here.
+    // 2. Each track's instrument and effects. With a crew and more than one track for it, side by
+    //    side on several threads (D-055, D-056); the rest, and everything without a crew, here.
+    let live = &*live;
     match crew.as_ref().filter(|_| shared.len() >= 2) {
         Some(crew) => {
             let (all, count) = (Strips(strips.as_mut_ptr()), strips.len());
             // SAFETY: `shared` lists each crewed strip once, so no two jobs reach the same strip;
             // `meanwhile` reaches only the strips that are not crewed; and `strips` itself is
             // not used again until `run` has returned, which it does only when every job is done.
-            let ok = crew.run(shared.len(), &|k| unsafe { all.at(usize::from(shared[k])) }.process(start, n), || {
+            let ok = crew.run(shared.len(), &|k| unsafe { all.at(usize::from(shared[k])) }.process(start, n, live), || {
                 for i in 0..count {
                     let s = unsafe { all.at(i) };
                     if !s.crewed {
-                        s.process(start, n);
+                        s.process(start, n, live);
                     }
                 }
             });
             if !ok {
-                return Err(DawError::new(Code::Panic, "an effect failed on a mixing thread; the log has the place"));
+                return Err(DawError::new(Code::Panic, "an instrument or effect failed on a mixing thread; the log has the place"));
             }
         }
-        None => strips.iter_mut().for_each(|s| s.process(start, n)),
+        None => strips.iter_mut().for_each(|s| s.process(start, n, live)),
     }
     // 3. Gain and pan, then the master, track by track in the project's order: the sum does not
     //    depend on which thread finished first.
@@ -1726,9 +1781,9 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         None => p.sample_rate,
     };
     let fpt = p.frames_per_tick();
-    let mut m = mixer_for(p, BLOCK, None, &e.sources, Part::All, Some(&e.rack))?;
-    // The tracks' effects on several cores (review D12): the same samples, sooner.
-    m.crew = crate::crew::Crew::new(crate::crew::hands(), false);
+    let mut m = mixer_for(p, BLOCK, None, &e.sources, Part::All, Some(&e.rack), None)?;
+    // The tracks' instruments and effects on several cores (D-055, D-056): the same samples, sooner.
+    m.crew = crate::crew::Crew::new(crate::crew::hands(), false).map(Arc::new);
     let start = (super::clips::ticks(a.number("start").unwrap_or(0.0))?.max(0) as f64 * fpt).round() as u64;
     let mut end = match a.number("end") {
         Some(b) => (super::clips::ticks(b)? as f64 * fpt).round() as u64,

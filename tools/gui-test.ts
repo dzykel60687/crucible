@@ -316,6 +316,18 @@ for (let i = 0; i < pages.length; i++) {
 await click('.settings nav button', 0)
 const outputs = await js(`document.querySelectorAll('.settings .pane .list')[0]?.children.length ?? 0`)
 check('Settings lists the audio outputs that are connected', outputs >= 1, `${outputs} listed`)
+// D-056: instruments played live on one core or several, a setting of this machine.
+{
+  const spreadOn = () => js(`document.querySelector('.settings [data-spread] button[data-v="on"]')?.classList.contains('on') ?? null`)
+  const before = await spreadOn()
+  await click('.settings [data-spread] button', 1)
+  await sleep(300)
+  const chosen = (await exec('audio.output'))[0]?.data?.choice?.spread
+  check('Settings, Audio: "Several cores" for live instruments is a setting of this machine', before === false && chosen === true && (await spreadOn()) === true, `before ${before}, engine ${chosen}, shown ${await spreadOn()}`)
+  await click('.settings [data-spread] button', 0)
+  await sleep(300)
+  check('...and "One core" puts it back', (await exec('audio.output'))[0]?.data?.choice?.spread === false && (await spreadOn()) === false)
+}
 await click('.dialog [data-close]')
 check('the X closes Settings', !(await layerOpen()))
 for (const [what, open, sel] of [['the project menu', () => click('#proj'), '.menu'], ['Export', () => key('E', 'KeyE', 69, 2 | 8), '.dialog'], ['the mark box (F9)', () => key('F9', 'F9', 120), '.dialog']]) {

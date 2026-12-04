@@ -463,7 +463,7 @@ of rediscovering them one bug report at a time.
 
 - **Problem:** one audio thread runs every track on one core.
 - **Evidence:** Omnisphere uses one core per instance and "Distributing instruments across multiple cores is managed by the host" ([Omnisphere guide](https://support.spectrasonics.net/manual/Omnisphere2/25/en/topic/performanc-optimzation-new-draft-images)). Ardour runs its graph on worker threads ([graph.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/graph.cc)).
-- **Crucible:** `02-architecture.md` has one audio thread. Fine for two or three instruments (unverified). Cheap insurance: render each track from its own buffers only, so a worker pool can run tracks in parallel later; workers then need MMCSS and denormal flags (A9, P11). Measure in M3. **2026-12-03 (D-055):** the effects of audio tracks are mixed on several cores in playback and export (2.9 times the speed of one thread on a 32-track test). Instruments are still on the callback's one thread; the two ways further are in D-055 and review D13.
+- **Crucible:** `02-architecture.md` has one audio thread. Fine for two or three instruments (unverified). Cheap insurance: render each track from its own buffers only, so a worker pool can run tracks in parallel later; workers then need MMCSS and denormal flags (A9, P11). Measure in M3. **2026-12-03 (D-055):** the effects of audio tracks are mixed on several cores in playback and export (2.9 times the speed of one thread on a 32-track test). Since D-056 the same day, instruments playing their clips are mixed ahead on those cores too, and the ones played live can be spread with a setting.
 - **Severity:** Med.
 
 ### R7. Meter accuracy
@@ -601,7 +601,7 @@ covers it yet beyond this entry.
 |---|---|---|---|
 | 1 | A plugin crash takes the whole DAW and the work (very) | P15, P7 | In-process (D-016); every command is journalled, so work survives; plugin-window edits do not yet (P7). REAPER and Bitwig can isolate plugins |
 | 2 | Load meter low, audio crackles (very) | R12 | Covered: dropout count in the window |
-| 3 | One heavy or live track stuck on one core (very) | R6 | Audio tracks' effects on several cores since 2026-12-03 (D-055). **Gap**: instruments still share the callback's one thread (review D13). REAPER renders ahead on all cores |
+| 3 | One heavy or live track stuck on one core (very) | R6 | Since 2026-12-03 (D-055, D-056): audio tracks and instruments playing their clips mixed ahead on several cores, as REAPER does; instruments played live on one core, or several with a setting. Not yet tried with a real plugin |
 | 4 | Hybrid CPUs, Pro Audio thread limit (common) | R10, A9 | Pro Audio priority built; two threads |
 | 5 | Delay compensation broken on sidechains, returns, monitoring, export (very) | P5 | **Gap**: none yet; planned after recording (STATUS next step 1a). No sends or sidechains exist yet |
 | 6 | Scans slow, hang or blacklist (very) | P1, P2 | Separate scanner process, 60 s timeout (D-019); no cache or blocklist yet |

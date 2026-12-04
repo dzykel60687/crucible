@@ -33,7 +33,7 @@ use crucible_project::{Content, Instrument, Project, STATE_DIR, Track, TrackKind
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -235,6 +235,14 @@ pub(crate) struct InstSource {
     midi: Vec<host::Midi>,
     /// An export waits for the plugin; live playing never does.
     wait: bool,
+    /// Taken over from the feeder mid-song (D-056): the frame from which this one plays the
+    /// plugin, `u64::MAX` until the feeder has let go of it. Before it: silence, the plugin left
+    /// alone. `None`: no hand-over, play at once.
+    from: Option<Arc<AtomicU64>>,
+    /// The hand-over has happened: this one plays the plugin now.
+    taken: bool,
+    /// While waiting: the frame expected next, to tell a jump (a seek) from the song running on.
+    waited: u64,
 }
 
 const MIDI_ROOM: usize = 2048;
@@ -253,6 +261,55 @@ impl InstSource {
     /// Make this block of the instrument's sound. `start` is the timeline frame of its first
     /// sample while the song runs (`rolling`); `keys` is what was played since the last block.
     pub(crate) fn fill(&mut self, start: u64, rolling: bool, keys: &[Key], l: &mut [f32], r: &mut [f32]) {
+        if self.from.is_some() && !self.taken {
+            let n = l.len() as u64;
+            let let_go = self.from.as_ref().map_or(0, |a| a.load(Acquire));
+            // A jump after the feeder let go: nobody else plays this stretch, so start here.
+            let jumped = let_go != u64::MAX && rolling && self.waited != u64::MAX && start != self.waited;
+            let h = if jumped { start } else { let_go };
+            if h == u64::MAX || !rolling || start + n <= h {
+                // Still the feeder's, or its sound up to `h` is already in the queue.
+                self.waited = if rolling { start + n } else { u64::MAX };
+                l.fill(0.0);
+                r.fill(0.0);
+                return;
+            }
+            self.take_over(let_go, h);
+            let o = (h.max(start) - start) as usize;
+            l[..o].fill(0.0);
+            r[..o].fill(0.0);
+            return self.play(h.max(start), rolling, keys, &mut l[o..], &mut r[o..]);
+        }
+        self.play(start, rolling, keys, l, r);
+    }
+
+    /// Begin playing the plugin at frame `h`. The feeder let go of it at `let_go`; the notes the
+    /// clips hold there were struck by the feeder and are still sounding. Without a jump
+    /// (`h == let_go`) they are noted as held, so their releases come from here and a Stop lets
+    /// them go. After a jump they are let go at once, as any jump does.
+    fn take_over(&mut self, let_go: u64, h: u64) {
+        self.taken = true;
+        let held = self.events.partition_point(|e| e.frame < let_go);
+        self.clip_on = 0;
+        for e in &self.events[..held] {
+            let bit = 1u128 << e.pitch;
+            if e.velocity > 0 {
+                self.clip_on |= bit;
+            } else {
+                self.clip_on &= !bit;
+            }
+        }
+        self.drop_clip = h != let_go;
+        self.cursor = self.events.partition_point(|e| e.frame < h);
+        (self.next, self.rolling) = (h, true);
+    }
+
+    /// A mixer for the callback that takes this track over from the feeder mid-song (D-056).
+    pub(crate) fn take_over_at(&mut self, at: Arc<AtomicU64>) {
+        self.from = Some(at);
+    }
+
+    fn play(&mut self, start: u64, rolling: bool, keys: &[Key], l: &mut [f32], r: &mut [f32]) {
         let n = l.len() as u64;
         self.midi.clear();
         let jumped = rolling && (!self.rolling || start != self.next);
@@ -308,6 +365,7 @@ impl InstSource {
     /// longer listens to. No allocation.
     pub(crate) fn adopt(&mut self, old: &InstSource) {
         (self.clip_on, self.key_on, self.rolling, self.next) = (old.clip_on, old.key_on, old.rolling, old.next);
+        (self.taken, self.waited) = (old.taken || old.from.is_none(), old.waited);
         if self.events_id == old.events_id {
             self.cursor = old.cursor;
         } else {
@@ -526,6 +584,12 @@ impl Rack {
         self.slots.values().any(|s| matches!(&s.what, What::Loaded(i) if i.counters().touched.load(Relaxed)))
     }
 
+    /// The tracks the keyboards play (D-056: the callback mixes their instruments while the song
+    /// plays; the feeder mixes the rest ahead).
+    pub(crate) fn live_tracks(&self) -> &[u32] {
+        &self.live
+    }
+
     /// Which keys reach track `t` now.
     fn route(&self, t: &Track) -> Route {
         Route { live: self.live.contains(&t.id), source: t.input.as_deref().map(|name| self.midi.index_of(name)), channel: t.input_channel }
@@ -544,7 +608,7 @@ impl Rack {
         let (events, events_id) = events(p, t.id);
         let heard = self.route(t);
         let route = Route { live: !export && heard.live, ..heard };
-        Some(Box::new(InstSource { proc: inst.processor(), track: t.id, route, events, events_id, cursor: 0, next: u64::MAX, rolling: false, clip_on: 0, key_on: 0, drop_clip: false, drop_keys: false, midi: Vec::with_capacity(MIDI_ROOM), wait: export }))
+        Some(Box::new(InstSource { proc: inst.processor(), track: t.id, route, events, events_id, cursor: 0, next: u64::MAX, rolling: false, clip_on: 0, key_on: 0, drop_clip: false, drop_keys: false, midi: Vec::with_capacity(MIDI_ROOM), wait: export, from: None, taken: false, waited: u64::MAX }))
     }
 
     /// Tell every loaded plugin that an export begins or has ended.

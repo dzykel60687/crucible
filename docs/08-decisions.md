@@ -1283,7 +1283,7 @@ One thread mixed every track (`12-known-daw-problems.md` R6).
 - Measured on the dev laptop (12 logical processors), 32 tracks each with Reverb and Echo: one
   thread exports 1.4 times faster than the song plays, the crew 4.1 times (2.9 times the speed).
   `cargo test --release -p crucible-engine budgets -- --ignored --nocapture`.
-- **Left as it was, on purpose:** the device's callback has no crew, so instruments played live,
+- **Left as it was, on purpose (until D-056 the same day):** the device's callback has no crew, so instruments played live,
   and their effects, are still mixed on its one thread; and in an export an instrument's plugin
   and effects stay on the exporting thread. Two ways further, both his call (review D13):
   (a) the callback hands tracks to the crew and waits for them, as Ardour's process graph does (R6): an exception to the real-time rule's "never waits on another thread";
@@ -1291,6 +1291,49 @@ One thread mixed every track (`12-known-daw-problems.md` R6).
   REAPER's anticipative processing does: the rule stays, but a plugin then changes threads when
   its track's keyboard button is switched, which needs Keyscape and Omnisphere to agree.
 - A panic in an effect on a crew thread ends the block with E9002 instead of hanging the mix.
+
+## D-056. Instruments on several cores: computed early by default, live ones spread as a setting. *Decided by Dzyan 2026-12-03 ("this should be a setting in the program. With B as the default"); the details are Claude's.*
+
+Review D13, from D-055. Two parts, which work together, not instead of each other:
+
+- **Always, per track (option b):** an instrument track playing back its clips, not being played
+  from a keyboard, is mixed ahead by the feeder and its crew, like audio tracks (REAPER's
+  anticipative processing). Its notes are written in clips, so nothing is lost by computing them
+  early; a key pressed on a live track is never delayed by it. Changes to such a track (a fader)
+  reach the ears about 40 ms later, as on audio tracks today.
+- **A setting, off by default (option a):** the tracks being played live (keyboard button lit; later,
+  armed inputs with monitoring) are spread over cores by the device's callback, which then waits
+  for its helpers: an exception to the real-time rule, taken only when the person turns it on.
+  For several people playing virtual instruments at once, when one core is not enough.
+- His understanding, confirmed: one instrument recorded over pre-recorded parts needs only the
+  default; a live session with several players on virtual instruments may need the setting.
+  Recording microphones or guitars costs little processor time unless each input goes through
+  heavy live effects.
+- **Built 2026-12-03** (his word: "Build D-056 now with the setting option. Commit and push"):
+  - At Play the split is taken: the tracks the keyboards play stay with the callback, every
+    other instrument goes to the feeder (`audio::Split`, `mixer_for`). The callback gives those
+    up and is waited for (two of its rounds) before the feeder starts, so no plugin is ever
+    played by both. The feeder's crew shares out instruments and effects alike.
+  - A track given to the keyboards mid-song moves to the callback at the frame where the feeder
+    let go of it (the first block it mixed without it, written into a shared cell): the callback
+    is silent on that track until the listener reaches that frame, then plays on from there,
+    taking the notes the clips hold there as already struck. Keys pressed on that track in that
+    moment (at most the queue's length, about 40 ms on a real device) are not heard. The other
+    way, a track taken off the keyboards stays with the callback until Stop: moving a plugin
+    back would leave a gap. After a jump (a seek) the callback starts at the new place.
+  - At Stop the feeder lets go of every note its instruments hold, then the callback has every
+    instrument again. An export pauses the feeder's instruments as it does the callback's.
+  - The setting: `audio.output --spread on|off`, Settings, Audio, "Live instruments: One core /
+    Several cores", per machine, off by default. On, the callback has a crew of its own and waits
+    for it. Takes effect when playback next starts (the device is reopened).
+  - Tests: `an_instrument_moves_to_the_keyboards_mid_song_without_a_seam` (the whole song, with a
+    hand-over in the middle of a held note, equals the export bit for bit; fails if the callback
+    takes over at once), `stop_lets_go_of_notes_on_either_side_of_a_hand_over` (fails without
+    the feeder's let-go, and without the held notes at the hand-over),
+    `live_instruments_on_several_cores_sound_the_same`, `the_live_cores_setting_is_part_of_the_output_choice`;
+    the window test checks the setting both ways.
+  - Not verified: any real plugin on a thread other than the callback's. Keyscape and Omnisphere
+    are the test (`docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md` grows a step).
 
 ---
 

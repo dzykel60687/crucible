@@ -16,7 +16,7 @@ export interface Device {
 export interface DeviceList {
   outputs: Device[]; inputs: Device[]; asio: string[]; probed: boolean; changes: string[]; generation: number
   midi: string[]; midi_error: string | null
-  choice: { driver: string | null; device: string | null; buffer: number | null }
+  choice: { driver: string | null; device: string | null; buffer: number | null; spread?: boolean }
   project_rate: number; playing: boolean
 }
 
@@ -149,6 +149,8 @@ export function audioHtml(): string {
     <div class="row"><span></span><div class="sub">${DRIVERS.find(([v]) => v === driver)![2]}</div></div>
     <div class="row"><span>Buffer</span><div class="seg" data-buf>${BUFFERS.map((b) => `<button data-v="${b}" class="${(d.choice.buffer ?? 0) === b ? 'on' : ''}">${b || "Driver's choice"}</button>`).join('')}</div></div>
     <div class="row"><span></span><div class="sub">${d.choice.buffer ? `${d.choice.buffer} samples at ${rate / 1000} kHz = ${(d.choice.buffer / rate * 1000).toFixed(1)} ms. Smaller is quicker to respond and harder on the computer.` : 'The driver picks its smallest safe size. The top bar shows what it chose while playing.'}</div></div>
+    <div class="row"><span>Live instruments</span><div class="seg" data-spread>${[[false, 'One core'], [true, 'Several cores']].map(([v, label]) => `<button data-v="${v ? 'on' : 'off'}" class="${!!d.choice.spread === v ? 'on' : ''}">${label}</button>`).join('')}</div></div>
+    <div class="row"><span></span><div class="sub">Instruments playing their clips always use several cores. The ones played from a keyboard right now are mixed on one core unless this says otherwise; turn it on when several people play instruments at once and the sound breaks up. Takes effect the next time playback starts.</div></div>
     ${verdict ? `<div class="row"><span>Sample rate</span><div class="sub" style="margin:0">${verdict}</div></div>` : ''}
     ${d.playing ? '<div class="row"><span></span><div class="sub">Playback keeps its current device until you stop and start it again.</div></div>' : ''}
     <h3>Outputs connected now</h3><div class="list">${d.outputs.map(row).join('') || '<div><span class="grow">None. Plug one in: it appears here by itself.</span></div>'}</div>
@@ -167,4 +169,5 @@ export function wireAudio(pane: HTMLElement, again: () => void) {
   if (out) out.onchange = () => set(`--device ${q(out.value)}`)
   pane.querySelectorAll<HTMLButtonElement>('[data-drv] button').forEach((b) => (b.onclick = () => set(`--driver ${b.dataset.v}`)))
   pane.querySelectorAll<HTMLButtonElement>('[data-buf] button').forEach((b) => (b.onclick = () => set(`--buffer ${b.dataset.v}`)))
+  pane.querySelectorAll<HTMLButtonElement>('[data-spread] button').forEach((b) => (b.onclick = () => set(`--spread ${b.dataset.v}`)))
 }
