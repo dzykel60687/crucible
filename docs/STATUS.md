@@ -7,8 +7,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Released: 0.0.12** on GitHub (`v0.0.12`, pre-release, 2026-12-05; see the session log for the
-  commit and checks), from his first test of 0.0.11: no headphones button
+- **Released: 0.0.12** on GitHub (`v0.0.12`, pre-release, 2026-12-05, commit `77ea3b7`; window test
+  144 of 144, download hash matched), from his first test of 0.0.11: no headphones button
   (an audio track with an input chosen is heard; "+ Input" adds one hearing input 1); the input
   menu says mono/stereo plainly; Settings, Audio: "Other programs: Quiet while Crucible plays /
   Keep playing" instead of four driver names (D-058); an unplugged device stops playback and is
@@ -369,8 +369,10 @@ the dead device and Play reused it; `input.status` wrote 35,000 log lines.
   build missed the forced dropouts again, the known first-run flake; it happens only on the first
   run after building the window).
 - **Not verified:** unplugging a real device; an ASIO input; by ear.
-- Released as 0.0.12: his answer "Yes, release 0.0.12" to the question. Built from this commit;
-  the checks and the download hash follow in the next docs commit.
+- **Released:** his answer "Yes, release 0.0.12". Commit `77ea3b7`, tag `v0.0.12`,
+  `Crucible_0.0.12_x64_en-US.msi` (8.3 MB) built from it; the build's log names the commit; window
+  test 144 of 144 on that build, first run; the anonymous download's SHA-256 equals the local
+  file's (`7c29e244...2277261`).
 
 ### 2026-12-04, last: released 0.0.11 (Claude Opus 5.5)
 
