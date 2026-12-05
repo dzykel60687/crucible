@@ -293,6 +293,17 @@ type InputSaid = Option<Result<InputInfo, DawError>>;
 /// What the stream's thread keeps: the output, and the ASIO inputs that share its driver.
 type Streams = (cpal::Stream, Option<InputStream>);
 
+/// A stream's error in words a person can act on, the raw text kept (the diagnostics rule).
+/// Windows says AUDCLNT_E_DEVICE_INVALIDATED (0x88890004, -2004287484 as cpal prints it) when the
+/// device is unplugged, switched off or reset by its driver.
+fn gone_words(raw: &str) -> String {
+    if raw.contains("-2004287484") || raw.to_ascii_lowercase().contains("88890004") {
+        format!("the audio device went away: unplugged, switched off or reset by its driver. Playback stopped; plug it back in and press Play ({raw})")
+    } else {
+        raw.to_string()
+    }
+}
+
 const SHARED_NOTE: &str = "Shared mode: Windows mixes this with other programs' sound and converts it to the device's own format, so it is not bit-exact and adds delay.";
 
 // ---------------------------------------------------------------- cpal streams (ASIO, shared)
@@ -513,7 +524,7 @@ fn start(
                     stats_err.xruns.fetch_add(1, Ordering::Relaxed);
                 } else {
                     // The stream is ending: no longer real-time.
-                    *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(DawError::new(Code::StreamStopped, e.to_string()));
+                    *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(DawError::new(Code::StreamStopped, gone_words(&e.to_string())));
                 }
             },
             None,
@@ -542,4 +553,15 @@ fn start(
         },
         input_said,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_unplugged_device_is_said_in_words_with_the_raw_error_kept() {
+        let raw = "Failed to get current padding: OS Error -2004287484 (FormatMessageW() returned error 317) (os error -2004287484)";
+        let said = super::gone_words(raw);
+        assert!(said.starts_with("the audio device went away: unplugged") && said.contains(raw), "{said}");
+        assert_eq!(super::gone_words("something else"), "something else");
+    }
 }

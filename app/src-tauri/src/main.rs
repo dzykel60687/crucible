@@ -148,7 +148,7 @@ fn exec(line: String, since: Option<u64>, shared: tauri::State<'_, Shared>, wind
                         report(&shared, out)
                     }
                     // The window asks for these many times a second: not worth the watchdog's lock.
-                    "transport.status" | "log.ui" | "instrument.status" => shared.engine().execute(&tokens),
+                    "transport.status" | "log.ui" | "instrument.status" | "input.status" => shared.engine().execute(&tokens),
                     _ => {
                         let mut engine = shared.engine();
                         let _busy = Busy::with(&text);

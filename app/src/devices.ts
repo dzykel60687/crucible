@@ -91,11 +91,13 @@ export function chosenAsio(d: DeviceList | null = devices): string | null {
   return closestName(d.choice.device, d.asio) ?? (d.asio.length === 1 && d.choice.driver === 'asio' ? d.asio[0] : null)
 }
 
-const DRIVERS: [string, string, string][] = [
-  ['auto', 'Automatic', "ASIO if the chosen output has an ASIO driver, else Exclusive, else Shared."],
-  ['asio', 'ASIO', "The interface's own driver: the lowest latency, and it sets the interface to the project's rate. Whether other programs can play at the same time is up to that driver."],
-  ['exclusive', 'Exclusive', 'Crucible takes the device while it plays: bit-exact and low latency. Other programs on this device are silent until you press Stop.'],
-  ['shared', 'Shared', 'Other programs keep playing. Windows mixes the sound and converts it if the rates differ: not bit-exact, a little more latency.'],
+/** Two choices instead of four driver names (his word, 2026-12-05: "Too many confusing options").
+ *  Quiet: the interface's ASIO driver when it has one, else exclusive mode, the lowest delay and
+ *  bit-exact (D-018). Shared: other programs keep playing, Windows mixes and converts. The four
+ *  drivers stay in the console (`audio.output --driver`) for diagnosing. */
+const SHARING: [string, string, string][] = [
+  ['auto', 'Quiet while Crucible plays', "The lowest delay and bit-exact: the interface's ASIO driver if it has one, else Windows' exclusive mode. Other programs on this device are silent until you press Stop."],
+  ['shared', 'Keep playing', "Other programs keep playing. Windows mixes and converts the sound: more delay, not bit-exact, and inputs only at the rate Windows set for them."],
 ]
 const BUFFERS = [0, 64, 128, 256, 512, 1024]
 
@@ -135,18 +137,17 @@ export function audioHtml(): string {
   if (!d) return '<h3>Audio</h3><div class="sub">Asking Windows for its audio devices…</div>'
   const out = chosenOutput(d)
   const driver = d.choice.driver ?? 'auto'
+  const sharing = driver === 'shared' ? 'shared' : 'auto'
   const rate = d.project_rate
   const verdict = rateVerdict(d, out, driver)
-  // With ASIO the list is the ASIO drivers: those are the names ASIO knows.
-  const asioList = driver === 'asio' && d.asio.length > 0
-  const options = asioList
-    ? d.asio.map((a) => `<option value="${esc(a)}" ${chosenAsio(d) === a ? 'selected' : ''}>${esc(a)}</option>`).join('')
-    : `<option value="default" ${d.choice.device ? '' : 'selected'}>System default${d.outputs.find((o) => o.default) ? ` (${esc(d.outputs.find((o) => o.default)!.name)})` : ''}</option>` +
+  // Always the devices as Windows names them; the ASIO driver that belongs to one is found by name.
+  const asio = sharing === 'auto' ? chosenAsio(d) : null
+  const options = `<option value="default" ${d.choice.device ? '' : 'selected'}>System default${d.outputs.find((o) => o.default) ? ` (${esc(d.outputs.find((o) => o.default)!.name)})` : ''}</option>` +
       d.outputs.map((o) => `<option value="${esc(o.name)}" ${d.choice.device && out === o ? 'selected' : ''}>${esc(o.name)}</option>`).join('')
   return `<h3>Output</h3>
-    <label class="row"><span>${asioList ? 'ASIO driver' : 'Device'}</span><select class="input" data-out>${options}</select></label>
-    <div class="row"><span>Driver</span><div class="seg" data-drv>${DRIVERS.map(([v, label]) => `<button data-v="${v}" class="${v === driver ? 'on' : ''}" ${v === 'asio' && d.probed && !d.asio.length ? 'disabled title="No ASIO driver is installed"' : ''}>${label}</button>`).join('')}</div></div>
-    <div class="row"><span></span><div class="sub">${DRIVERS.find(([v]) => v === driver)![2]}</div></div>
+    <label class="row"><span>Device</span><select class="input" data-out>${options}</select></label>
+    <div class="row"><span>Other programs</span><div class="seg" data-drv>${SHARING.map(([v, label]) => `<button data-v="${v}" class="${v === sharing ? 'on' : ''}">${label}</button>`).join('')}</div></div>
+    <div class="row"><span></span><div class="sub">${SHARING.find(([v]) => v === sharing)![2]}${asio ? ` Uses ${esc(asio)} (ASIO).` : ''}</div></div>
     <div class="row"><span>Buffer</span><div class="seg" data-buf>${BUFFERS.map((b) => `<button data-v="${b}" class="${(d.choice.buffer ?? 0) === b ? 'on' : ''}">${b || "Driver's choice"}</button>`).join('')}</div></div>
     <div class="row"><span></span><div class="sub">${d.choice.buffer ? `${d.choice.buffer} samples at ${rate / 1000} kHz = ${(d.choice.buffer / rate * 1000).toFixed(1)} ms. Smaller is quicker to respond and harder on the computer.` : 'The driver picks its smallest safe size. The top bar shows what it chose while playing.'}</div></div>
     <div class="row"><span>Live instruments</span><div class="seg" data-spread>${[[false, 'One core'], [true, 'Several cores']].map(([v, label]) => `<button data-v="${v ? 'on' : 'off'}" class="${!!d.choice.spread === v ? 'on' : ''}">${label}</button>`).join('')}</div></div>
@@ -155,7 +156,7 @@ export function audioHtml(): string {
     ${d.playing ? '<div class="row"><span></span><div class="sub">Playback keeps its current device until you stop and start it again.</div></div>' : ''}
     <h3>Outputs connected now</h3><div class="list">${d.outputs.map(row).join('') || '<div><span class="grow">None. Plug one in: it appears here by itself.</span></div>'}</div>
     <h3>Inputs connected now</h3><div class="list">${d.inputs.map(row).join('') || '<div><span class="grow">None.</span></div>'}</div>
-    <div class="sub">Recording is not built yet. Inputs are listed so you can see that they are detected.</div>
+    <div class="sub">An audio track hears one of its device's inputs when you choose it on the track (the "No input" button), or add one with + Input. Recording it is not built yet.</div>
     <h3>MIDI inputs connected now</h3><div class="list">${d.midi_error ? `<div><span class="grow">${warn('Could not be listed')}<br><small>${esc(d.midi_error)}</small></span></div>` : d.midi.map((m) => `<div><span class="grow">${esc(m)}</span></div>`).join('') || '<div><span class="grow">None. Plug a keyboard in: it appears here by itself.</span></div>'}</div>
     <div class="sub">Every keyboard here plays the instrument track whose keyboard button is lit. A track can be told to listen to one keyboard or one channel: right-click the track, then "Keyboard and channel". Keyboards are opened only while an instrument is loaded, so other programs can use them the rest of the time.</div>
     <h3>ASIO drivers</h3><div class="sub">${d.probed ? (d.asio.length ? esc(d.asio.join(', ')) : 'None installed on this computer.') : 'Checking…'}</div>

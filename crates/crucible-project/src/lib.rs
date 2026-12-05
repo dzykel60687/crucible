@@ -225,9 +225,9 @@ pub struct Track {
     /// The MIDI channel the track listens to: 0 is all, else 1 to 16.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub input_channel: u8,
-    /// Which of the audio interface's inputs an audio track hears and will record (D-057), numbered
-    /// from 1: one (a guitar or a microphone, heard in the middle) or two (left and right). Empty is
-    /// input 1. Older builds ignore it.
+    /// Which of the audio interface's inputs an audio track hears live and will record (D-057),
+    /// numbered from 1: one (a guitar or a microphone, heard in the middle) or two (left and right).
+    /// Empty: none, the track plays its clips only. Older builds ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sound_in: Vec<u16>,
 }
@@ -237,21 +237,22 @@ fn is_zero(v: &u8) -> bool {
 }
 
 impl Track {
-    /// The inputs an audio track hears, numbered from 1, as (left, right): the same one twice for a
-    /// single input, which is heard in the middle (D-057).
-    pub fn sound_inputs(&self) -> (u16, u16) {
+    /// The inputs an audio track hears (D-057), numbered from 1, as (left, right): the same one twice
+    /// for a single input, which is heard in the middle. `None`: no input.
+    pub fn sound_inputs(&self) -> Option<(u16, u16)> {
         match self.sound_in.as_slice() {
-            [] => (1, 1),
-            [one] => (*one, *one),
-            [l, r, ..] => (*l, *r),
+            [] => None,
+            [one] => Some((*one, *one)),
+            [l, r, ..] => Some((*l, *r)),
         }
     }
 
-    /// Those inputs in words: "input 1", "inputs 1-2".
+    /// Those inputs in words: "no input", "input 1", "inputs 1-2".
     pub fn sound_in_text(&self) -> String {
         match self.sound_inputs() {
-            (l, r) if l == r => format!("input {l}"),
-            (l, r) => format!("inputs {l}-{r}"),
+            None => "no input".to_string(),
+            Some((l, r)) if l == r => format!("input {l}"),
+            Some((l, r)) => format!("inputs {l}-{r}"),
         }
     }
 }

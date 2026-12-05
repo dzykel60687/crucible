@@ -1383,6 +1383,40 @@ hearing the input. Recording it is the next step and uses the same input path.
   cushion), `what_comes_in_goes_out_with_the_same_bits`, the queue's two, the window test's three.
 - Not verified: an ASIO input on real hardware (the dev laptop has no ASIO interface; its headset
   microphone opened in shared mode beside the headset's speaker, matched by name); by ear.
+- **Changed 2026-12-05 after his first test** (0.0.11 on the home desktop: the guitar was heard
+  well, but only once the project was at 96 kHz; the UMC unplugged while playing left Play stuck):
+  - **No switch to press.** His words: "I shouldn't have to click a headphone button or anything
+    to hear it either. DAW should just detect input if you select it in dropdown. It should also be
+    an option besides Audio, Instrument, as Input." `track.listen` and the headphones button are
+    gone: an audio track with an input chosen is heard (`track.source <track> 1|2|1-2|none`, empty
+    is none). "+ Input" (`track.add --input 1`) adds an audio track that hears input 1 at once; it
+    is still an audio track, so a recording will land on it. The input button reads "No input",
+    "In 1" or "In 1-2" and its menu says what each means ("mono: both ears", "stereo: 1 left, 2
+    right"): he had read Input 1 in both ears as "stereo" and the pair 1-2, guitar on the left
+    only, as "mono".
+  - **96 kHz only:** his saved output choice was the Shared driver (with the UMC's ASIO driver as
+    the device name), and Windows runs the UMC's input at 96 kHz in shared mode. Crucible does not
+    convert silently, so at 48 kHz it refused the input. The refusal now says how to fix it (ASIO,
+    or the input's rate in Windows' Recording settings), and D-058 makes the driver choice plain.
+  - **Unplugged:** a device that stops by itself (Windows' AUDCLNT_E_DEVICE_INVALIDATED, said in
+    words with the raw error kept) now stops playback, keeps a take, and is let go, never reused:
+    before, playback stayed on the dead device and Play reused it, bouncing between 0:00.0 and
+    0:00.1. When Windows next reports a device change, the instruments and inputs open it again
+    by themselves (`play::heal`, from the status commands the window asks for). Not tested by
+    unplugging on a machine here.
+  - `input.status` was written to the log ten times a second (35,000 lines in his session); it is
+    now quiet like `instrument.status`.
+
+## D-058. The driver in the window: two plain choices. *Asked for by Dzyan 2026-12-05 ("why is there 'Automatic, ASIO, Exclusive, Shared'? Too many confusing options"); the wording is Claude's.*
+
+Settings, Audio shows the device (as Windows names it) and one choice, "Other programs": **Quiet
+while Crucible plays** (the default: the device's ASIO driver if it has one, found by name, else
+Windows' exclusive mode; the lowest delay and bit-exact, D-018) or **Keep playing** (Windows'
+shared mode: other programs keep their sound, Windows mixes and converts, more delay, inputs only
+at the rate Windows set). The line under it names the ASIO driver it will use. The four drivers
+stay in the console (`audio.output --driver asio|exclusive|shared|auto`) for diagnosing; a choice
+of ASIO or Exclusive made there shows as "Quiet". His machine had Shared saved, which is why his
+first test needed 96 kHz.
 
 ## Facts that decisions rest on, with dates
 

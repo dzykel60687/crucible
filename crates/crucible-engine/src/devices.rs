@@ -57,6 +57,12 @@ fn midi_diff(d: &mut Devices, now: &[String]) -> Vec<String> {
     out
 }
 
+/// How many device changes Windows has reported since Crucible started: a plug, an unplug, a
+/// changed setting.
+pub(crate) fn generation(e: &mut Engine) -> u64 {
+    devices(e).watch.changes()
+}
+
 fn devices(e: &mut Engine) -> &mut Devices {
     e.devices.get_or_insert_with(|| Devices { watch: io::DeviceWatch::start(), last: None, asio: Vec::new(), midi: None, midi_changes: 0 })
 }

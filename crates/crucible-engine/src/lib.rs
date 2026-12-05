@@ -132,6 +132,9 @@ pub struct Engine {
     output: Option<play::OutputChoice>,
     /// Why playback last stopped by itself, until `transport.status` has reported it.
     stop_note: Option<String>,
+    /// The audio device went away (unplugged, switched off) when Windows' device changes stood at this
+    /// count: it is opened again once that count moves (`play::heal`).
+    dead_at: Option<u64>,
     /// The audio devices as last listed, and the watch for changes. Started on first use.
     devices: Option<devices::Devices>,
     /// Sound held in memory (compressed files decoded, other rates converted), by file.
@@ -183,6 +186,7 @@ impl Engine {
             player: None,
             output: None,
             stop_note: None,
+            dead_at: None,
             take: None,
             devices: None,
             sources: audio::Sources::default(),
@@ -647,7 +651,11 @@ static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "track.add",
-        args: &[opt("name", Kind::Text, "track name (default: kind and number)"), opt("kind", Kind::Choice(KINDS), "audio (default) or instrument")],
+        args: &[
+            opt("name", Kind::Text, "track name (default: kind and number)"),
+            opt("kind", Kind::Choice(KINDS), "audio (default) or instrument"),
+            opt("input", Kind::Text, "an audio track that hears the interface's input live: 1, 2, ... or a pair such as 1-2 (D-057)"),
+        ],
         help: "Add a track at the end.",
         effect: Effect::Edit,
         run: track_add,
@@ -1086,15 +1094,22 @@ fn track_add(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         return Err(DawError::new(Code::ValueOutOfRange, format!("a project holds at most {MAX_TRACKS} tracks")));
     }
     let kind = if a.text("kind") == Some("instrument") { TrackKind::Instrument } else { TrackKind::Audio };
+    // An input track (D-057) is an audio track that hears one of the interface's inputs.
+    let input = match a.text("input") {
+        None => Vec::new(),
+        Some(_) if kind != TrackKind::Audio => return Err(DawError::new(Code::BadArgument, "an input is heard on an audio track, not an instrument track")),
+        Some(s) => listen::parse_inputs(s).ok_or_else(|| DawError::new(Code::BadArgument, format!("'{s}' is not an input: give one number (1, 2, ...) or a pair (1-2)")))?,
+    };
     let name = match a.text("name") {
         Some(n) => clean_name(n)?,
         None => {
-            let n = e.project.tracks.iter().filter(|t| t.kind == kind).count() + 1;
-            format!("{} {n}", if kind == TrackKind::Audio { "Audio" } else { "Instrument" })
+            let n = if input.is_empty() { e.project.tracks.iter().filter(|t| t.kind == kind).count() } else { e.project.tracks.iter().filter(|t| !t.sound_in.is_empty()).count() } + 1;
+            format!("{} {n}", if !input.is_empty() { "Input" } else if kind == TrackKind::Audio { "Audio" } else { "Instrument" })
         }
     };
     let id = e.project.add_track(name, kind);
     let i = e.project.tracks.len() - 1;
+    e.project.tracks[i].sound_in = input;
     Ok(track_reply(e, i, format!("Added {} track '{}' at position {} (id #{id})", kind.as_str(), e.project.tracks[i].name, i + 1)))
 }
 

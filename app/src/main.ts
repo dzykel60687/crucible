@@ -6,7 +6,7 @@ import { beats, ids, inTauri, PPQ, q, transportName, type Clip, type Track } fro
 import { icon } from './icons'
 import { fxLabel, loadKinds, openEffectEditor, openEffectPicker } from './effects'
 import { inst, instButton, instClick, instItems, keyButton, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
-import { ins, inputItems, inputLabel, listenButton, toggleListen, watchInputs } from './inputs'
+import { inputItems, inputLabel, inputsOf, inputTitle, watchInputs } from './inputs'
 import { cycleLayout, loadLayout } from './layout'
 import { deleteSelectedNote, drawMeters, renderPanel, renderTabs, selectTab, setCommandNames } from './panels'
 import { bpb, changed, clip, created, dbToPos, dragNumber, esc, faderDrag, fileName, flush, fmtClock, fmtDb, inlineEdit, isMissing, onChange, owe, pointerHeld, redraw, run, sayMissing, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
@@ -168,7 +168,7 @@ function renderHeaders() {
     <div class="track ${t.id === ui.selTrack ? 'sel' : ''}" data-id="${t.id}" style="--c:${trackColor(t.id)}">
       <div class="color"></div>
       <div class="body">
-        <div class="row1"><span class="kind" title="${t.kind === 'audio' ? 'Audio track' : 'Instrument track'}">${t.kind === 'audio' ? icon.wave : icon.keys}</span><span class="tname">${esc(t.name)}</span>${t.kind === 'instrument' ? instHtml(t) : inputHtml(t)}</div>
+        <div class="row1"><span class="kind" title="${t.kind === 'instrument' ? 'Instrument track' : inputsOf(t) ? 'Audio track hearing an input' : 'Audio track'}">${t.kind === 'instrument' ? icon.keys : inputsOf(t) ? icon.mic : icon.wave}</span><span class="tname">${esc(t.name)}</span>${t.kind === 'instrument' ? instHtml(t) : inputHtml(t)}</div>
         <div class="row2">
           <button class="tbtn m ${t.mute ? 'on' : ''}" title="Mute (M)">M</button>
           <button class="tbtn s ${t.solo ? 'on' : ''}" title="Solo (S)">S</button>
@@ -177,7 +177,7 @@ function renderHeaders() {
           <button class="tbtn fx ${t.effects.length ? 'on' : ''}" title="${t.effects.length ? `Effects: ${t.effects.map(fxLabel).join(', ')}` : 'Add an effect'}">FX</button>
         </div>
       </div>
-    </div>`).join('') + `<div class="add-track"><button class="btn" data-add="audio">${icon.plus} Audio</button><button class="btn" data-add="instrument">${icon.plus} Instrument</button></div>`
+    </div>`).join('') + `<div class="add-track"><button class="btn" data-add="audio">${icon.plus} Audio</button><button class="btn" data-add="input" title="An audio track that hears input 1 of the interface live: a guitar or a microphone">${icon.plus} Input</button><button class="btn" data-add="instrument">${icon.plus} Instrument</button></div>`
 
   rows.querySelectorAll<HTMLElement>('.track').forEach((row) => {
     const id = +row.dataset.id!
@@ -191,10 +191,9 @@ function renderHeaders() {
     const ib = row.querySelector<HTMLElement>('.tinst:not(.in)'), kb = row.querySelector<HTMLElement>('.tbtn.k')
     if (ib) ib.onclick = (e) => { e.stopPropagation(); instClick(t) }
     if (kb) kb.onclick = (e) => { e.stopPropagation(); toggleLive(t, e.ctrlKey || e.shiftKey) }
-    // An audio track: which input it hears, and whether it is heard now (D-057).
-    const inb = row.querySelector<HTMLElement>('.tinst.in'), lb = row.querySelector<HTMLElement>('.tbtn.l')
+    // An audio track: the input it hears live, or none (D-057).
+    const inb = row.querySelector<HTMLElement>('.tinst.in')
     if (inb) inb.onclick = (e) => { e.stopPropagation(); const r = inb.getBoundingClientRect(); menu({ x: r.left, y: r.bottom + 4 }, inputItems(t)) }
-    if (lb) lb.onclick = (e) => { e.stopPropagation(); void toggleListen(t) }
     // Effects from the track itself (asked for 2026-11-26); pan is on the mixer strip.
     $('.fx', row).onclick = (e) => { e.stopPropagation(); const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); fxMenu(id, { x: r.left, y: r.bottom + 4 }) }
     const g = $('.gain', row), hf = $('.hfader', row)
@@ -204,14 +203,12 @@ function renderHeaders() {
     dragNumber(g, () => t.gain_db, { min: -60, max: 24, perPx: 0.1, step: 0.1, reset: 0, preview: (v) => (g.textContent = `${fmtDb(v)} dB`), commit: (v) => run(`track.gain #${id} ${+v.toFixed(1)}`), live: (v) => `track.gain #${id} ${+v.toFixed(1)}`,
       click: () => inlineEdit(g, fmtDb(t.gain_db), (v) => run(`track.gain #${id} ${q(v.replace(/\s*db$/i, ''))}`)) })
   })
-  rows.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((b) => (b.onclick = () => addTrack(b.dataset.add as 'audio' | 'instrument')))
+  rows.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((b) => (b.onclick = () => addTrack(b.dataset.add as 'audio' | 'input' | 'instrument')))
 }
 
-/** An audio track's input and listen buttons (D-057). */
+/** An audio track's input button (D-057): lit while the track hears an input live. */
 function inputHtml(t: Track): string {
-  const l = listenButton(t)
-  return `<button class="tinst in" title="Which of the interface's inputs this track hears">${esc(inputLabel(t))}</button>`
-    + `<button class="tbtn l ${l.on ? 'on' : ''}" title="${esc(l.title)}">${icon.listen}</button>`
+  return `<button class="tinst in ${inputsOf(t) ? 'on' : ''}" title="${esc(inputTitle(t))}">${esc(inputLabel(t))}</button>`
 }
 
 /** The instrument and keyboard buttons of an instrument track's header. */
@@ -231,7 +228,7 @@ function trackMenu(t: Track, at: { x: number; y: number }) {
     { label: 'Effects…', action: () => fxMenu(t.id, at) },
     // The instrument's own lines, in this one menu (Dzyan, 2026-11-28: one click, one meaning).
     ...(t.kind === 'instrument' ? ['sep', ...instItems(t)] as Item[] : []),
-    ...(t.kind === 'audio' ? ['sep', { label: ins.listening.has(t.id) ? 'Stop hearing the input' : 'Hear the input', small: inputLabel(t), action: () => void toggleListen(t) }, ...inputItems(t)] as Item[] : []),
+    ...(t.kind === 'audio' ? ['sep', ...inputItems(t)] as Item[] : []),
     'sep',
     { label: 'Remove track', kbd: 'Ctrl+Del', danger: true, action: () => run(`track.remove #${t.id}`) },
   ])
@@ -242,11 +239,12 @@ function rename(t: { id: number; name: string }) {
   if (nameEl) inlineEdit(nameEl, t.name, (v) => run(`track.rename #${t.id} ${q(v)}`))
 }
 
-async function addTrack(kind: 'audio' | 'instrument') {
-  const base = kind === 'audio' ? 'Audio' : 'Instrument'
+async function addTrack(kind: 'audio' | 'input' | 'instrument') {
+  const base = kind === 'audio' ? 'Audio' : kind === 'input' ? 'Input' : 'Instrument'
   let k = state.project.tracks.length + 1
   while (state.project.tracks.some((t) => t.name === `${base} ${k}`)) k++
-  const r = await run(`track.add ${q(`${base} ${k}`)} --kind ${kind}`)
+  // An input track (D-057) is an audio track that hears input 1 from the start.
+  const r = await run(`track.add ${q(`${base} ${k}`)} --kind ${kind === 'instrument' ? 'instrument' : 'audio'}${kind === 'input' ? ' --input 1' : ''}`)
   if (r[0]?.ok) {
     const t = state.project.tracks.at(-1)
     if (t) { ui.selTrack = t.id; ensureVisible(t.id); changed() }

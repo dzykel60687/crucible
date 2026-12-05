@@ -903,7 +903,7 @@ impl Player {
         // ahead. The callback gives those up before the feeder starts, so no plugin is ever
         // played by both.
         let split = Split { live: rack.live_tracks().to_vec(), handovers: Vec::new() };
-        if rack.any_loaded() || !rack.listen.is_empty() {
+        if rack.any_loaded() || hears_inputs(p) {
             if let Err(e) = rig.restage(p, sources, rack, Some(&split)) {
                 return Err(Box::new((e, rig)));
             }
@@ -1092,14 +1092,25 @@ fn db(x: f32) -> Option<f64> {
     (x > 0.0).then(|| 20.0 * f64::from(x).log10())
 }
 
-/// Whether some audio track hears its input live (D-057, `track.listen`).
+/// The audio tracks that hear an input live (D-057: one is chosen on the track, `track.source`).
+pub(crate) fn input_tracks(p: &Project) -> impl Iterator<Item = &crucible_project::Track> {
+    p.tracks.iter().filter(|t| t.kind == crucible_project::TrackKind::Audio && !t.sound_in.is_empty())
+}
+
+/// Whether some audio track hears an input live.
+pub(crate) fn hears_inputs(p: &Project) -> bool {
+    input_tracks(p).next().is_some()
+}
+
+/// The same, for the engine as it is now.
 pub(crate) fn listening(e: &Engine) -> bool {
-    e.project.tracks.iter().any(|t| t.kind == crucible_project::TrackKind::Audio && e.rack.listen.contains(&t.id))
+    hears_inputs(&e.project)
 }
 
 /// Keep the device for the instruments and the inputs, or let it go when nothing needs it.
 fn park(e: &mut Engine, rig: Rig, why: &str) -> Result<(), DawError> {
-    if e.rack.any_loaded() || listening(e) {
+    // A device that went away is never kept: `heal` opens a fresh one when it is back.
+    if rig.out.failure().is_none() && (e.rack.any_loaded() || listening(e)) {
         diag::event("AUDIO", format!("the output stays open for the instruments or the inputs | {}", rig.device_text()));
         e.standby = Some(rig);
         // Stopped: the callback mixes every instrument again (D-056).
@@ -1123,8 +1134,8 @@ pub(crate) fn live_update(e: &mut Engine) {
     }
     if e.player.is_none() {
         let (rate, choice) = (e.project.sample_rate, e.output().clone());
-        if let Some(r) = e.standby.take_if(|r| !want || r.rate != rate || r.choice != choice || r.inputs() != inputs)
-            && let why = if !want { "nothing needs it: no instrument is loaded and no track listens to its input" } else if r.inputs() != inputs { "the inputs are opened or closed" } else { "the output or the rate changed" }
+        if let Some(r) = e.standby.take_if(|r| !want || r.rate != rate || r.choice != choice || r.inputs() != inputs || r.out.failure().is_some())
+            && let why = if !want { "nothing needs it: no instrument is loaded and no track has an input" } else if r.inputs() != inputs { "the inputs are opened or closed" } else { "the output or the rate changed" }
             && let Err(err) = r.close(why)
         {
             diag::warn(err.code, format!("releasing the audio device: {}", err.message));
@@ -1186,13 +1197,66 @@ pub(crate) fn live_update(e: &mut Engine) {
     }
 }
 
+/// The device stopped by itself: unplugged, switched off, reset by its driver (his test, 2026-12-05:
+/// the UMC pulled out while playing; until then playback stayed on the dead device, and Play
+/// reused it). Playback stops, a take keeps what was played, and the device is let go, never
+/// reused. Returns why, when the song was playing.
+fn drop_dead(e: &mut Engine) -> Option<String> {
+    let mut said = None;
+    if let Some(err) = e.player.as_ref().and_then(|pl| pl.rig.out.failure())
+        && let Some(pl) = e.player.take()
+    {
+        let frame = pl.session.position();
+        let lost = crate::record::close(e, &pl.rig.stage.tap);
+        let rig = pl.finish("the audio device stopped");
+        let _ = rig.close("the audio device stopped");
+        if let Some((kept, _)) = crate::record::finish(e, frame, lost) {
+            diag::info(format!("the take was kept when the device stopped: {kept}"));
+        }
+        said = Some(err.message.clone());
+    }
+    if let Some(err) = e.standby.as_ref().and_then(|r| r.out.failure())
+        && let Some(r) = e.standby.take()
+    {
+        diag::warn(err.code, format!("the audio device the instruments or inputs had stopped: {}", err.message));
+        let _ = r.close("the audio device stopped");
+        e.rack.silent = Some(err.to_string());
+        e.dead_at = Some(crate::devices::generation(e));
+    }
+    if said.is_some() {
+        e.dead_at = Some(crate::devices::generation(e));
+    }
+    said
+}
+
+/// For the status commands the window asks many times a second: a device that went away is let go
+/// (`drop_dead`), and once Windows reports a device change (it is plugged back in), the
+/// instruments and inputs get it again. Returns why the song stopped, if it just did.
+pub(crate) fn heal(e: &mut Engine) -> Option<String> {
+    let said = drop_dead(e);
+    if e.player.is_none()
+        && e.standby.is_none()
+        && let Some(at) = e.dead_at
+        && crate::devices::generation(e) != at
+    {
+        e.dead_at = None;
+        live_update(e);
+        if e.standby.is_none() && (e.rack.any_loaded() || listening(e)) {
+            e.dead_at = Some(crate::devices::generation(e));
+        } else if e.standby.is_some() {
+            diag::event("AUDIO", "the audio device is back: the instruments and inputs have it again");
+        }
+    }
+    said
+}
+
 /// The song plays on a device opened without its inputs and a track now listens (D-057): stop and
 /// start again from the same place, on the device opened with them. ASIO cannot add inputs to a
 /// running driver; this costs a gap of a fraction of a second, once.
 fn reopen_with_inputs(e: &mut Engine) {
     let Some(pl) = e.player.take() else { return };
     let at = pl.session.position();
-    let rig = pl.finish("a track listens to its input");
+    let rig = pl.finish("a track now hears an input");
     let (choice, rate) = (rig.choice.clone(), rig.rate);
     if let Err(err) = rig.close("opened again with its inputs") {
         diag::warn(err.code, format!("releasing the audio device: {}", err.message));
@@ -1248,7 +1312,7 @@ pub(crate) fn live_levels(e: &Engine) -> LiveLevels {
     match (&e.player, &e.standby) {
         (Some(pl), _) => LiveLevels { tracks: Vec::new(), master: None, output: json!({ "open": true, "playing": true, "device": pl.device_text() }) },
         (None, Some(r)) => LiveLevels {
-            tracks: r.meters.iter().filter(|m| !e.rack.listen.contains(&m.track)).map(|m| (m.track, m.peak[0].swap(0, Relaxed), m.peak[1].swap(0, Relaxed))).collect(),
+            tracks: r.meters.iter().filter(|m| !input_tracks(&e.project).any(|t| t.id == m.track)).map(|m| (m.track, m.peak[0].swap(0, Relaxed), m.peak[1].swap(0, Relaxed))).collect(),
             master: Some([r.stage.peak[0].swap(0, Relaxed), r.stage.peak[1].swap(0, Relaxed)]),
             output: json!({ "open": true, "playing": false, "device": r.device_text(), "driver": r.out.driver().name(), "buffer_ms": r.out.info().buffer_ms, "dropouts": r.out.driver_xruns() }),
         },
@@ -1275,7 +1339,7 @@ pub(crate) fn input_levels(e: &Engine) -> InputLevels {
     let c = r.stage.capture.as_deref();
     let stopped = e.player.is_none();
     InputLevels {
-        tracks: if stopped { r.meters.iter().filter(|m| e.rack.listen.contains(&m.track)).map(|m| (m.track, m.peak[0].swap(0, Relaxed), m.peak[1].swap(0, Relaxed))).collect() } else { Vec::new() },
+        tracks: if stopped { r.meters.iter().filter(|m| input_tracks(&e.project).any(|t| t.id == m.track)).map(|m| (m.track, m.peak[0].swap(0, Relaxed), m.peak[1].swap(0, Relaxed))).collect() } else { Vec::new() },
         master: (stopped && !e.rack.any_loaded()).then(|| [r.stage.peak[0].swap(0, Relaxed), r.stage.peak[1].swap(0, Relaxed)]),
         device: r.out.input.as_ref().map(|i| format!("{} [{}, {} channel(s), {}, buffer {} frames]", i.device, i.driver, i.channels, i.format, c.map_or(0, |c| c.period()))),
         trouble: input_trouble(e),
@@ -1429,6 +1493,7 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     e.stop_note = None;
     // The device the instruments already have open is used as it is; anything else is opened.
+    drop_dead(e);
     let (choice, rate) = (e.output().with(a), e.project.sample_rate);
     let inputs = listening(e);
     if let Some(r) = e.standby.take_if(|r| r.choice != choice || r.rate != rate || r.inputs() != inputs) {
@@ -1530,6 +1595,11 @@ fn transport_seek(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 
 fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let fpb = frames_per_beat(&e.project);
+    if let Some(why) = heal(e) {
+        let why = format!("the audio device stopped: {why}");
+        e.stop_note = None;
+        return Ok(Reply::new(format!("Stopped: {why}"), json!({ "playing": false, "stopped_because": why })).logged());
+    }
     // The end of the song: stop there (D-043). Before 2026-11-26 playback ran on in silence
     // until Stop. A project with nothing in it has no end and plays until stopped.
     // A take runs past the end: a recording into empty space has no end to stop at.
@@ -2320,7 +2390,7 @@ mod tests {
     #[test]
     fn a_guitar_on_input_1_is_heard_in_both_ears_at_once() {
         let mut e = Engine::new();
-        run(&mut e, "project.new Band --discard; track.add Guitar --kind audio; track.listen Guitar");
+        run(&mut e, "project.new Band --discard; track.add Guitar --kind audio --input 1");
         let cap = io::Capture::new();
         cap.open_as(2, true);
         let mut d = Desk::with_input(&e, cap.clone());
@@ -2354,7 +2424,7 @@ mod tests {
         d.restage(&e);
         assert_eq!(rms(&(0..4).map(|_| call(&mut d)).last().unwrap()), 0.0, "muted");
 
-        run(&mut e, "track.mute Guitar off; track.listen Guitar off");
+        run(&mut e, "track.mute Guitar off; track.source Guitar none");
         d.restage(&e);
         let out = call(&mut d);
         assert_eq!(rms(&out), 0.0, "not listening: nothing is heard");
@@ -2370,7 +2440,7 @@ mod tests {
     #[test]
     fn a_shared_mode_input_keeps_one_steady_delay() {
         let mut e = Engine::new();
-        run(&mut e, "project.new Band --discard; track.add Mic --kind audio; track.listen Mic");
+        run(&mut e, "project.new Band --discard; track.add Mic --kind audio; track.source Mic 1");
         let cap = io::Capture::new();
         cap.open_as(1, false);
         let mut d = Desk::with_input(&e, cap.clone());
@@ -2425,6 +2495,27 @@ mod tests {
         assert!(d.stage.in_trimmed.load(Relaxed) >= 1, "the pile-up was trimmed");
         let last = *back.last().unwrap();
         assert!(back.iter().rev().take(20).all(|x| *x == last), "steady again");
+        e.close();
+    }
+
+    /// D-057, as he asked on 2026-12-05: an input track is an audio track that hears input 1 from
+    /// the start, with no switch to press; "none" stops it; an instrument track takes no input; the
+    /// choice is saved with the project and comes back with undo.
+    #[test]
+    fn an_input_track_hears_its_input_from_the_start() {
+        let mut e = Engine::new();
+        run(&mut e, "project.new Band --discard; track.add --kind audio --input 1; track.add Keys --kind instrument");
+        let t = &e.project().tracks[0];
+        assert_eq!((t.name.as_str(), t.sound_in.as_slice()), ("Input 1", &[1u16][..]));
+        assert!(listening(&e), "heard at once");
+        let bad = |e: &mut Engine, line: &str| e.execute(&crate::command::split_statements(line).unwrap()[0]).unwrap_err();
+        assert_eq!(bad(&mut e, "track.add --kind instrument --input 1").code, Code::BadArgument);
+        assert_eq!(bad(&mut e, "track.source Keys 1").code, Code::BadArgument);
+        assert_eq!(bad(&mut e, "track.source #1 0-9-9").code, Code::BadArgument);
+        run(&mut e, "track.source #1 none");
+        assert!(e.project().tracks[0].sound_in.is_empty() && !listening(&e), "none: not heard");
+        run(&mut e, "undo");
+        assert_eq!(e.project().tracks[0].sound_in, [1], "undo brings the input back");
         e.close();
     }
 }

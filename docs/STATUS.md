@@ -7,6 +7,13 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **Released: 0.0.12** on GitHub (`v0.0.12`, pre-release, 2026-12-05; see the session log for the
+  commit and checks), from his first test of 0.0.11: no headphones button
+  (an audio track with an input chosen is heard; "+ Input" adds one hearing input 1); the input
+  menu says mono/stereo plainly; Settings, Audio: "Other programs: Quiet while Crucible plays /
+  Keep playing" instead of four driver names (D-058); an unplugged device stops playback and is
+  reopened when it is back; `input.status` no longer floods the log. Test sheet:
+  `docs/test-reports/2026-12-05-input-tracks-and-unplug.md`.
 - **Released: 0.0.11** on GitHub (`v0.0.11`, pre-release, 2026-12-04, commit `f2d7629`; window test
   142 of 142, download hash matched): **D-057, hearing an input through a track.** An
   audio track's "In 1" button chooses the input, its headphones button hears it live in both ears
@@ -168,7 +175,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 | # | Blocker | His action |
 |---|---|---|
 | 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 released in 0.0.10: try it with Keyscape (and Omnisphere on the Lynx), steps 11 to 13 of the sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
-| 00g | **Test 0.0.11: the guitar through a track** (Direct Monitor off, ASIO) | `docs/test-reports/2026-12-04-hear-the-guitar.md` |
+| 00g | **Input tracks, the plain driver choice, unplugging** (0.0.12; his 0.0.11 test is done: heard well, but 96 kHz only because Shared was saved) | `docs/test-reports/2026-12-05-input-tracks-and-unplug.md` |
 | 00a | **Test 0.0.10** (install it; it holds 0.0.9 and 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
 | 0b | **Sound recording (guitar, microphone)** | Hearing it live: built (D-057), to test with his guitar on the UMC, ASIO. Recording it: next; the loopback cable test (output 1 to input 1) measures the delay to line takes up |
@@ -300,7 +307,8 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 
 **Standing, from 2026-12-03:** his word "If and when I ever say 'commit', I also mean push." So
 whenever he says commit, commit and push to origin (privacy scan first). This does not cover tags or
-releases: those still need his word (a version number or "release"). One-off, 2026-12-04: release
+releases: those still need his word (a version number or "release"). One-off, 2026-12-05: release
+`v0.0.12` ("Yes, release 0.0.12", answering the question). One-off, 2026-12-04: release
 D-057 as `v0.0.11` ("Release 0.11"). One-off, 2026-12-04: release
 D-056 as `v0.0.10` ("Release D-056 as 0.0.10, im going to test it now on main PC with UMC and
 Axiom"). One-off, 2026-11-30: commit, push and release `v0.0.8`
@@ -342,6 +350,27 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-05, last: his first test of the guitar input, and the changes it asked for (Claude Opus 5.5)
+
+His report (0.0.11, home desktop): the guitar was heard and sounded good, but only with the
+project at 96 kHz; Input 1 is both ears, Inputs 1-2 the left only; pulling the UMC out while
+playing gave E2009 and a Play stuck between 0:00.0 and 0:00.1; "I shouldn't have to click a
+headphone button"; an "Input" choice beside Audio and Instrument; "Too many confusing options"
+for the driver. From his log: his saved choice was the Shared driver with "UMC ASIO Driver" as the
+device, and Windows runs the UMC's input at 96 kHz in shared mode; after the unplug, Stop parked
+the dead device and Play reused it; `input.status` wrote 35,000 log lines.
+- Done: D-057 changed (no `track.listen`; `track.source ... none`; `track.add --input`; "+ Input";
+  the input menu's words), D-058 (two choices in Settings, Audio), `play::drop_dead` and `heal`
+  (a device that stopped is let go and reopened on the next device change; a take is kept), the
+  unplug and shared-rate messages in words, `input.status` quiet.
+- **Verified by machine:** all unit tests (2 new: an input track from the start, the unplug
+  words); clippy and tsc clean; window test 144 of 144 on the rerun (the first run after the
+  build missed the forced dropouts again, the known first-run flake; it happens only on the first
+  run after building the window).
+- **Not verified:** unplugging a real device; an ASIO input; by ear.
+- Released as 0.0.12: his answer "Yes, release 0.0.12" to the question. Built from this commit;
+  the checks and the download hash follow in the next docs commit.
 
 ### 2026-12-04, last: released 0.0.11 (Claude Opus 5.5)
 

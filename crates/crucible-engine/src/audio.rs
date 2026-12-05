@@ -1295,10 +1295,7 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
             i.take_over_at(at.clone());
         }
         // An audio track whose input is heard live (D-057): the callback's, like a keyboard's instrument.
-        let input = (part == Part::Live && t.kind == crucible_project::TrackKind::Audio && rack.is_some_and(|r| r.listen.contains(&t.id))).then(|| {
-            let (l, r) = t.sound_inputs();
-            (usize::from(l.max(1)) - 1, usize::from(r.max(1)) - 1)
-        });
+        let input = (part == Part::Live && t.kind == crucible_project::TrackKind::Audio).then(|| t.sound_inputs()).flatten().map(|(l, r)| (usize::from(l.max(1)) - 1, usize::from(r.max(1)) - 1));
         if (part == Part::Live && inst.is_none() && input.is_none()) || (part != Part::Live && !audible && inst.is_none()) {
             continue;
         }

@@ -214,7 +214,16 @@ pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: O
         let offers: Vec<String> = ranges.iter().map(|r| format!("{}-{} Hz {}", r.min_sample_rate(), r.max_sample_rate(), r.sample_format())).collect();
         return Err(DawError::new(
             Code::FormatNotSupported,
-            format!("the input of {name} ({what}) does not offer {rate} Hz. It offers: {}", if offers.is_empty() { "nothing".to_string() } else { offers.join(", ") }),
+            format!(
+                "the input of {name} ({what}) does not offer {rate} Hz, the project's rate. It offers: {}.{}",
+                if offers.is_empty() { "nothing".to_string() } else { offers.join(", ") },
+                // Shared mode takes the rate Windows set for the device; Crucible never converts silently.
+                if what == "shared" {
+                    format!(" Windows runs this input at another rate. Use the interface's ASIO driver (Settings, Audio: other programs go quiet while Crucible plays), or set this input to {rate} Hz in Windows: Sound settings, More sound settings, Recording, {name}, Properties, Advanced")
+                } else {
+                    String::new()
+                }
+            ),
         ));
     };
     let ch = usize::from(range.channels()).min(MAX_CHANNELS);

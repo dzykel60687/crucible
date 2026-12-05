@@ -328,6 +328,17 @@ check('Settings lists the audio outputs that are connected', outputs >= 1, `${ou
   await sleep(300)
   check('...and "One core" puts it back', (await exec('audio.output'))[0]?.data?.choice?.spread === false && (await spreadOn()) === false)
 }
+// D-057 follow-up: two plain choices for the driver, not four names (his word, 2026-12-05).
+{
+  const labels = await js(`[...document.querySelectorAll('.settings [data-drv] button')].map((b) => b.textContent)`)
+  await click('.settings [data-drv] button', 1)
+  await sleep(300)
+  const shared = (await exec('audio.output'))[0]?.data?.choice?.driver
+  await click('.settings [data-drv] button', 0)
+  await sleep(300)
+  const back = (await exec('audio.output'))[0]?.data?.choice?.driver
+  check('Settings, Audio: other programs "Quiet while Crucible plays" or "Keep playing", nothing else', JSON.stringify(labels) === '["Quiet while Crucible plays","Keep playing"]' && shared === 'shared' && back === null, `${JSON.stringify(labels)}: ${shared} then ${back}`)
+}
 await click('.dialog [data-close]')
 check('the X closes Settings', !(await layerOpen()))
 for (const [what, open, sel] of [['the project menu', () => click('#proj'), '.menu'], ['Export', () => key('E', 'KeyE', 69, 2 | 8), '.dialog'], ['the mark box (F9)', () => key('F9', 'F9', 120), '.dialog']]) {
@@ -947,28 +958,30 @@ check('no errors in the window\'s own code', pageErrors.length === 0, pageErrors
   check('Browse shows the system\'s own folder picker (closed again by the test)', /closed/.test(said) && answer?.[0]?.ok === true && answer[0].data?.folder == null, said.trim().slice(0, 160) || 'the picker never answered')
 }
 
-// 18b. D-057: an audio track hears its input live. The listen button lights and the engine says
-// the track listens; the input button's menu chooses input 2; the button again turns it off.
+// 18b. D-057: an input track hears its input live, with no switch to press (his word,
+// 2026-12-05). "+ Input" adds an audio track that hears input 1; its input button's menu chooses
+// another input or none.
 // Whether this machine's inputs open is not the point here (the dev laptop has no interface).
 {
-  await typeInConsole('track.add Guitar --kind audio')
-  const last = async (sel) => (await js(`document.querySelectorAll(${JSON.stringify(sel)}).length`)) - 1
   const row = `[...document.querySelectorAll('#header-rows .track')].at(-1)`
-  const listens = async () => ((await exec('input.status'))[0]?.data?.listening ?? []).map((l) => l.name)
-  check('an audio track has an input button (In 1) and a listen button', await js(`${row}.querySelector('.tinst.in')?.textContent === 'In 1' && !!${row}.querySelector('.tbtn.l')`), await js(`${row}.querySelector('.row1').textContent`))
-  await click('#header-rows .tbtn.l', await last('#header-rows .tbtn.l'))
-  await sleep(800)
-  const on = await listens()
-  check('the listen button lights, and the engine hears the track\'s input', on.includes('Guitar') && await js(`!!${row}.querySelector('.tbtn.l.on')`), `engine: ${JSON.stringify(on)}`)
-  await click('#header-rows .tinst.in', await last('#header-rows .tinst.in'))
-  const items = await js(`[...document.querySelectorAll('#layer .menu button')].map((b) => b.textContent)`)
-  await click('#layer .menu button', items.findIndex((t) => t.startsWith('Input 2')))
-  await sleep(400)
+  const hears = async () => ((await exec('input.status'))[0]?.data?.listening ?? []).map((l) => `${l.name}:${l.hears}`)
+  const squashed = await js(`[...document.querySelectorAll('.add-track .btn')].filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent)`)
+  check('the add buttons are Audio, Input and Instrument, none squashed', (await js(`[...document.querySelectorAll('.add-track .btn')].map((b) => b.textContent.trim()).join('|')`)) === 'Audio|Input|Instrument' && squashed.length === 0, JSON.stringify(squashed))
+  await click('.add-track [data-add="input"]')
+  await sleep(900)
   const t = (await project()).tracks.at(-1)
-  check('the input button\'s menu chooses input 2, saved with the track', JSON.stringify(t.sound_in) === '[2]' && await js(`${row}.querySelector('.tinst.in')?.textContent === 'In 2'`), `${items.join(' | ')} -> ${JSON.stringify(t.sound_in)}`)
-  await click('#header-rows .tbtn.l', await last('#header-rows .tbtn.l'))
+  check('+ Input adds an audio track that hears input 1 at once, with no other click', t.kind === 'audio' && JSON.stringify(t.sound_in) === '[1]' && (await hears()).includes(`${t.name}:input 1`) && await js(`${row}.querySelector('.tinst.in.on')?.textContent === 'In 1'`), `${t.name} ${JSON.stringify(t.sound_in)} engine: ${JSON.stringify(await hears())}`)
+  check('...and it has no headphones button to press', await js(`!${row}.querySelector('.tbtn.l')`))
+  await click('#header-rows .tinst.in', (await js(`document.querySelectorAll('#header-rows .tinst.in').length`)) - 1)
+  const items = await js(`[...document.querySelectorAll('#layer .menu button')].map((b) => b.textContent)`)
+  await click('#layer .menu button', items.findIndex((x) => x.startsWith('Inputs 1-2')))
+  await sleep(400)
+  const t2 = (await project()).tracks.at(-1)
+  check('the input button\'s menu offers no input, each input and pairs, and chooses inputs 1-2', items[0].startsWith('No input') && items.some((x) => x.startsWith('Input 2')) && JSON.stringify(t2.sound_in) === '[1,2]' && await js(`${row}.querySelector('.tinst.in')?.textContent === 'In 1-2'`), `${items.join(' | ')} -> ${JSON.stringify(t2.sound_in)}`)
+  await click('#header-rows .tinst.in', (await js(`document.querySelectorAll('#header-rows .tinst.in').length`)) - 1)
+  await click('#layer .menu button', 0)
   await sleep(500)
-  check('...and the listen button turns it off again', (await listens()).length === 0 && await js(`!${row}.querySelector('.tbtn.l.on')`), JSON.stringify(await listens()))
+  check('..."No input" stops hearing it', (await hears()).length === 0 && await js(`!${row}.querySelector('.tinst.in.on') && ${row}.querySelector('.tinst.in')?.textContent === 'No input'`), JSON.stringify(await hears()))
 }
 
 // 19. Closing the window with unsaved changes asks first; "Don't save" then closes it (D-042).

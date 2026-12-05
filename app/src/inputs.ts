@@ -1,59 +1,63 @@
-// Hearing the interface's inputs through an audio track (D-057): the track's input button (which
-// input it hears) and its listen button (hear it now). Everything here is a command
-// (`track.source`, `track.listen`, `input.status`); the window decides nothing itself.
+// Hearing the interface's inputs through an audio track (D-057): the track's input button. A
+// track with an input chosen is heard live; there is no separate switch (his word, 2026-12-05:
+// "I shouldn't have to click a headphone button ... DAW should just detect input if you select
+// it"). Everything here is a command (`track.source`, `track.add --input`, `input.status`).
 import { type Item } from './dialogs'
 import { exec, type Track } from './engine'
-import { changed, run, toast } from './store'
+import { changed, run, state, toast } from './store'
 import { showLevel, tp } from './transport'
 
 /** What the engine last said. View state only. */
 export const ins = {
-  /** The audio tracks that hear their input now: a state of this session, like the keyboard button. */
-  listening: new Set<number>(),
   /** The inputs, when open: "<device> [driver, channels, format, buffer]". */
   device: null as string | null,
   /** Why the inputs cannot be heard, or null. */
   trouble: null as string | null,
-  /** Each input's level since the last look, in dBFS (null: silent). */
-  levels: [] as (number | null)[],
+  /** How many inputs the device has, once it is open (2 until then: most interfaces). */
+  channels: 2,
 }
 
 const lin = (db: number | null | undefined) => (db == null ? 0 : Math.pow(10, db / 20))
 let told = ''
 
-/** The inputs a track hears, numbered from 1, as [left, right]: the same one twice for one input. */
-export function inputsOf(t: Track): [number, number] {
+/** The inputs a track hears, numbered from 1, as [left, right] (the same one twice for one
+ *  input), or null for none. */
+export function inputsOf(t: Track): [number, number] | null {
   const s = t.sound_in ?? []
-  return s.length === 0 ? [1, 1] : s.length === 1 ? [s[0], s[0]] : [s[0], s[1]]
+  return s.length === 0 ? null : s.length === 1 ? [s[0], s[0]] : [s[0], s[1]]
 }
 
-/** "In 1", "In 1-2". */
+/** "No input", "In 1", "In 1-2". */
 export function inputLabel(t: Track): string {
-  const [l, r] = inputsOf(t)
-  return l === r ? `In ${l}` : `In ${l}-${r}`
+  const i = inputsOf(t)
+  return !i ? 'No input' : i[0] === i[1] ? `In ${i[0]}` : `In ${i[0]}-${i[1]}`
 }
 
-/** Ask the engine about the inputs ten times a second while a track listens: the levels move the
- *  meters while the song is stopped, and a change anyone can see redraws the track list. */
+const hasInput = () => state.project.tracks.some((t) => t.kind === 'audio' && (t.sound_in?.length ?? 0) > 0)
+
+/** Ask the engine about the inputs ten times a second while a track has one: the levels move the
+ *  meters while the song is stopped, and trouble is said once. */
 export function watchInputs() {
   let busy = false
   setInterval(async () => {
-    if (busy || document.hidden || !ins.listening.size) return
+    if (busy || document.hidden || !hasInput()) {
+      if (!hasInput() && told) { told = ''; ins.trouble = null; ins.device = null }
+      return
+    }
     busy = true
     try {
       const d = (await exec('input.status')).replies[0]?.data
       if (!d) return
-      ins.listening = new Set((d.listening as { track: number }[]).map((l) => l.track))
       ins.device = d.device
-      ins.trouble = d.trouble
-      ins.levels = d.levels
+      ins.trouble = d.open ? null : d.trouble
+      if (d.channels) ins.channels = d.channels
       if (!tp.playing) {
         for (const l of d.listening as { track: number; peak: [number | null, number | null] | null }[]) if (l.peak) showLevel(l.track, lin(l.peak[0]), lin(l.peak[1]))
         if (d.master) showLevel(0, lin(d.master[0]), lin(d.master[1]))
       }
-      const seen = JSON.stringify([[...ins.listening], d.device, d.trouble])
+      const seen = JSON.stringify([d.device, ins.trouble])
       if (seen !== told) {
-        if (d.trouble && !told.includes(d.trouble)) toast('error', 'The input cannot be heard', d.trouble)
+        if (ins.trouble) toast('error', 'The input cannot be heard', ins.trouble)
         told = seen
         changed()
       }
@@ -65,28 +69,22 @@ export function watchInputs() {
   }, 100)
 }
 
-/** The listen button on an audio track: whether its input is heard now. */
-export function listenButton(t: Track): { on: boolean; title: string } {
-  const on = ins.listening.has(t.id)
-  const [l, r] = inputsOf(t)
-  const from = l === r ? `input ${l}` : `inputs ${l} and ${r}`
-  const dev = ins.device ? ` Inputs: ${ins.device}.` : ''
-  return { on, title: `${on ? `Hearing ${from} through this track, in both ears` : `Hear ${from} through this track`}. Turn off the interface's Direct Monitor while this is on, or you hear the input twice.${dev}` }
+/** The input button's tooltip. */
+export function inputTitle(t: Track): string {
+  const i = inputsOf(t)
+  if (!i) return 'Choose an input of the interface to hear it live through this track (a guitar, a microphone)'
+  const what = i[0] === i[1] ? `Input ${i[0]}, in both ears` : `Inputs ${i[0]} (left) and ${i[1]} (right)`
+  const dev = ins.device ? ` From ${ins.device}.` : ''
+  return `${what}, heard live through this track's effects, fader and pan. Turn the interface's Direct Monitor off, or you hear it twice.${dev}`
 }
 
-/** The listen button: hear the track's input, or stop hearing it. */
-export async function toggleListen(t: Track) {
-  const on = !ins.listening.has(t.id)
-  const r = await run(`track.listen #${t.id} ${on ? 'on' : 'off'}`)
-  const d = r[0]?.data
-  if (d?.listen) { ins.listening = new Set(d.listen as number[]); changed() }
-  if (on && r[0]?.ok && r[0].text?.includes('Not heard yet')) toast('error', 'The input cannot be heard yet', r[0].text.split('Not heard yet: ')[1] ?? '')
-}
-
-/** The input lines in an audio track's right-click menu, and the input button's menu. */
+/** The input lines of an audio track: its input button's menu and its right-click menu. One input
+ *  is a guitar or a microphone, heard in both ears; a pair is a stereo source, left and right. */
 export function inputItems(t: Track): Item[] {
-  const [l, r] = inputsOf(t)
-  const one = (n: number): Item => ({ label: `Input ${n}`, small: n === 1 ? 'guitar or microphone' : '', action: () => run(`track.source #${t.id} ${n}`), disabled: l === r && l === n })
-  const pair = (a: number): Item => ({ label: `Inputs ${a}-${a + 1}`, small: 'stereo', action: () => run(`track.source #${t.id} ${a}-${a + 1}`), disabled: l === a && r === a + 1 })
-  return [one(1), one(2), pair(1)]
+  const i = inputsOf(t)
+  const n = Math.max(2, Math.min(ins.channels, 16))
+  const items: Item[] = [{ label: 'No input', small: 'plays its clips only', action: () => run(`track.source #${t.id} none`), disabled: !i }]
+  for (let k = 1; k <= n; k++) items.push({ label: `Input ${k}`, small: 'mono: both ears', action: () => run(`track.source #${t.id} ${k}`), disabled: !!i && i[0] === k && i[1] === k })
+  for (let k = 1; k < n; k += 2) items.push({ label: `Inputs ${k}-${k + 1}`, small: `stereo: ${k} left, ${k + 1} right`, action: () => run(`track.source #${t.id} ${k}-${k + 1}`), disabled: !!i && i[0] === k && i[1] === k + 1 })
+  return items
 }
