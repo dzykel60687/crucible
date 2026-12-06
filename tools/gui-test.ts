@@ -981,7 +981,70 @@ check('no errors in the window\'s own code', pageErrors.length === 0, pageErrors
   await click('#header-rows .tinst.in', (await js(`document.querySelectorAll('#header-rows .tinst.in').length`)) - 1)
   await click('#layer .menu button', 0)
   await sleep(500)
-  check('..."No input" stops hearing it', (await hears()).length === 0 && await js(`!${row}.querySelector('.tinst.in.on') && ${row}.querySelector('.tinst.in')?.textContent === 'No input'`), JSON.stringify(await hears()))
+  check('..."No input" stops hearing it, and the track offers Browse instead', (await hears()).length === 0 && await js(`!${row}.querySelector('.tinst.in') && ${row}.querySelector('.tinst.browse')?.textContent === 'Browse'`), JSON.stringify(await hears()))
+}
+
+// 18c. His word, 2026-12-05: "+ Audio" goes straight to the file browser; an audio track has
+// "Browse", and each file browsed onto it goes after the last one. The test answers the picker
+// with its 44.1 kHz file, so the convert question comes first, as it would for him.
+if (cdFile) {
+  const convert = async () => {
+    for (let i = 0; i < 20 && !(await js(`/Convert/.test(document.querySelector('#layer .dialog h2')?.textContent ?? '')`)); i++) await sleep(150)
+    const answers = await js(`[...document.querySelectorAll('#layer footer button')].map((b) => b.textContent)`)
+    if (answers.some((b) => b.startsWith('Convert'))) await click('#layer footer button', answers.findIndex((b) => b.startsWith('Convert')))
+    await sleep(1500)
+  }
+  await reset()
+  await click('.add-track [data-add="audio"]')
+  await sleep(600)
+  const opened = (await seen()).commands.some((c) => c.startsWith('ui.pick_files'))
+  await convert()
+  const t = (await project()).tracks.at(-1)
+  const on = async () => (await project()).clips.filter((c) => c.track === t.id).sort((a, b) => a.start - b.start)
+  const first = await on()
+  check('+ Audio opens the file browser at once, and the file lands on the new track at the start', opened && first.length === 1 && first[0].start === 0, `browser ${opened}, ${first.length} clip(s) on ${t.name}`)
+  await click('#header-rows .tinst.browse', (await js(`document.querySelectorAll('#header-rows .tinst.browse').length`)) - 1)
+  await convert()
+  const two = await on()
+  check('Browse on the track puts the next file right after the last one', two.length === 2 && two[1].start === two[0].start + two[0].length, JSON.stringify(two.map((c) => [c.start, c.length])))
+}
+
+// 18d. His word, 2026-12-05: the top bar, the track list and the bottom panel can be resized with
+// the mouse and hidden. Each frame has a grip on its inner edge.
+{
+  const box = (id) => js(`(() => { const r = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height } })()`)
+  const dbl = async (x, y) => { await clickAt(x, y, 60, 1); await clickAt(x, y, 60, 2); await sleep(300) }
+  const s0 = await box('headers')
+  await drag(s0.x + s0.w - 3, s0.y + 200, s0.x + s0.w + 57, s0.y + 200)
+  const s1 = await box('headers')
+  check('the track list is made wider by dragging its edge', Math.abs(s1.w - s0.w - 60) <= 3, `${s0.w} -> ${s1.w}`)
+  const t0 = await box('topbar')
+  await drag(t0.x + 400, t0.y + t0.h - 1, t0.x + 400, t0.y + t0.h + 19)
+  const t1 = await box('topbar')
+  const big = await js(`document.getElementById('t-play').getBoundingClientRect().height`)
+  check('the top bar is made taller by dragging its edge, its buttons with it', t1.h > t0.h + 15 && big > 33, `${t0.h} -> ${t1.h}, Play ${big} px`)
+  await dbl(t1.x + 400, t1.y + t1.h - 1)
+  const t2 = await box('topbar')
+  check('...double-clicking that edge hides the top bar, leaving a strip', t2.h <= 8 && !(await js(`document.getElementById('t-play').offsetParent`)), `${t2.h} px`)
+  await clickAt(t2.x + 400, t2.y + t2.h / 2)
+  await sleep(300)
+  check('...and a click on the strip brings it back', (await box('topbar')).h > 30)
+  const s2 = await box('headers')
+  await dbl(s2.x + s2.w - 3, s2.y + 200)
+  const s3 = await box('headers')
+  check('double-clicking the track list\'s edge hides it', s3.w <= 8, `${s3.w} px`)
+  await clickAt(s3.x + s3.w / 2, s3.y + 200)
+  await sleep(300)
+  check('...and a click on the strip brings it back', (await box('headers')).w > 150)
+  const p0 = await box('panel')
+  await drag(p0.x + 300, p0.y + 1, p0.x + 300, p0.y - 39)
+  const p1 = await box('panel')
+  check('the bottom panel is made taller by dragging its edge', p1.h > p0.h + 30, `${p0.h} -> ${p1.h}`)
+  await dbl(p1.x + 300, p1.y + 1)
+  check('...double-clicking that edge hides it, its tabs left', await js(`document.getElementById('panel').classList.contains('collapsed')`))
+  await key('b', 'KeyB', 66)
+  // Back as they were for the rest of the run.
+  await js(`localStorage.removeItem('crucible.frames'); ['--top-zoom', '--header-w', '--panel-h'].forEach((p) => document.documentElement.style.removeProperty(p))`)
 }
 
 // 19. Closing the window with unsaved changes asks first; "Don't save" then closes it (D-042).

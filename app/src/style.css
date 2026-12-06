@@ -45,6 +45,8 @@
   --r-s: 6px;
   --gap: 8px;
   --topbar-h: 56px;
+  /* The top bar's row: its layout's height times the hand-set scale (frames.ts), or a strip when hidden. */
+  --top-row: calc(var(--topbar-h) * var(--top-zoom, 1));
   --header-w: 264px;
   --row-h: 72px;
   --piano-row: 11px; /* smallest pitch row in the piano roll: big enough to hit with a mouse */
@@ -62,7 +64,7 @@ input, select { user-select: text; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 svg { display: block; }
 
-#app { display: grid; grid-template-rows: var(--topbar-h) minmax(0, 1fr) auto; height: 100vh; }
+#app { display: grid; grid-template-rows: var(--top-row) minmax(0, 1fr) auto; height: 100vh; }
 
 /* ------------------------------------------------------------------ buttons */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; min-width: 32px; padding: 0 10px; border: 1px solid transparent; border-radius: var(--r-s); background: transparent; color: var(--text-dim); cursor: pointer; transition: background-color var(--t), color var(--t), border-color var(--t); white-space: nowrap; }
@@ -88,7 +90,8 @@ svg { display: block; }
 .tag.live { background: #3fd18b22; color: var(--ok); }
 
 /* ------------------------------------------------------------------ top bar */
-#topbar { display: flex; align-items: center; gap: 14px; padding: 0 12px; background: var(--surface); border-bottom: 1px solid var(--line); min-width: 0; }
+#topbar { position: relative; display: flex; align-items: center; gap: 14px; padding: 0 12px; background: var(--surface); border-bottom: 1px solid var(--line); min-width: 0; }
+#topbar > :not(.grip) { zoom: var(--top-zoom, 1); }
 #topbar .group { display: flex; align-items: center; gap: 4px; }
 #topbar .sep { width: 1px; height: 28px; background: var(--line); }
 #topbar .spacer { flex: 1; }
@@ -161,8 +164,8 @@ svg { display: block; }
 .knob-num { height: 24px; min-width: 58px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; background: var(--surface-2); font: 500 11px/1 var(--mono); color: var(--text-dim); cursor: var(--cur-y); touch-action: none; }
 .knob-num:hover { color: var(--text); background: var(--surface-4); }
 .knob-num.pan { min-width: 44px; }
-.add-track { display: flex; gap: 6px; padding: 10px; }
-.add-track .btn { flex: 1; border: 1px dashed var(--line-strong); color: var(--text-faint); height: 34px; }
+.add-track { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px; }
+.add-track .btn { flex: 1 1 auto; min-width: fit-content; padding: 0 8px; gap: 4px; border: 1px dashed var(--line-strong); color: var(--text-faint); height: 34px; }
 .add-track .btn:hover { color: var(--text); border-color: var(--text-faint); }
 
 /* ------------------------------------------------------------------ bottom panel */
@@ -182,7 +185,19 @@ svg { display: block; }
 .panel-view { position: absolute; inset: 0; }
 .panel-view.enter { animation: rise var(--t) var(--ease); }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-.resize-h { position: absolute; top: -3px; left: 0; right: 0; height: 6px; cursor: ns-resize; z-index: 5; }
+/* ------------------------------------------------------------------ frame grips (frames.ts) */
+.grip { position: absolute; z-index: 6; transition: background-color var(--t); }
+.grip:hover { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.grip-top { left: 0; right: 0; bottom: -3px; height: 6px; cursor: ns-resize; }
+.grip-side { top: 0; bottom: 0; right: 0; width: 6px; cursor: ew-resize; }
+.grip-panel { left: 0; right: 0; top: -3px; height: 6px; cursor: ns-resize; }
+#panel.collapsed .grip-panel { display: none; }
+:root.hide-top { --top-row: 7px; }
+:root.hide-top #topbar { padding: 0; }
+:root.hide-top #topbar > :not(.grip), :root.hide-side #headers > :not(.grip) { display: none; }
+:root.hide-side #arrange { grid-template-columns: 7px minmax(0, 1fr); }
+:root.hide-top .grip-top, :root.hide-side .grip-side { inset: 0; width: auto; height: auto; cursor: pointer; background: var(--surface-3); }
+:root.hide-top .grip-top:hover, :root.hide-side .grip-side:hover { background: var(--accent); }
 
 /* mixer */
 .mixer { display: flex; height: 100%; overflow-x: auto; overflow-y: hidden; padding: 10px; gap: 6px; }
@@ -377,11 +392,11 @@ svg { display: block; }
 :root[data-layout="touch"] .menu button { height: 42px; }
 
 :root[data-layout="side"] { --side-w: 480px; }
-:root[data-layout="side"] #app { grid-template-columns: minmax(0, 1fr) var(--side-w); grid-template-rows: var(--topbar-h) minmax(0, 1fr); grid-template-areas: "top top" "arrange panel"; }
+:root[data-layout="side"] #app { grid-template-columns: minmax(0, 1fr) var(--side-w); grid-template-rows: var(--top-row) minmax(0, 1fr); grid-template-areas: "top top" "arrange panel"; }
 :root[data-layout="side"] #panel { grid-template-rows: var(--tabs-h) minmax(0, 1fr); border-top: 0; border-left: 1px solid var(--line); min-height: 0; min-width: 0; }
 :root[data-layout="side"] #panel-body { height: auto; min-height: 0; }
 :root[data-layout="side"] #panel-tabs .hint { display: none; }
-:root[data-layout="side"] .resize-h { top: 0; bottom: 0; left: -3px; right: auto; width: 6px; height: auto; cursor: ew-resize; }
+:root[data-layout="side"] .grip-panel { top: 0; bottom: 0; left: -3px; right: auto; width: 6px; height: auto; cursor: ew-resize; }
 :root[data-layout="side"] .editor .split { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
 :root[data-layout="side"] .props { border-left: 0; border-top: 1px solid var(--line); max-height: 40%; }
 :root[data-layout="side"] #app:has(#panel.collapsed) { grid-template-columns: minmax(0, 1fr) 44px; }

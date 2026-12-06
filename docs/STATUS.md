@@ -7,6 +7,9 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **Released: 0.0.13** on GitHub (`v0.0.13`, pre-release, 2026-12-05; see the session log), D-059: the top bar, track list and bottom panel
+  resize with the mouse and hide (double-click their edge; a click on the strip brings them
+  back); "Browse" on audio tracks (each file after the last), "+ Audio" opens the browser at once.
 - **Released: 0.0.12** on GitHub (`v0.0.12`, pre-release, 2026-12-05, commit `77ea3b7`; window test
   144 of 144, download hash matched), from his first test of 0.0.11: no headphones button
   (an audio track with an input chosen is heard; "+ Input" adds one hearing input 1); the input
@@ -308,6 +311,7 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 **Standing, from 2026-12-03:** his word "If and when I ever say 'commit', I also mean push." So
 whenever he says commit, commit and push to origin (privacy scan first). This does not cover tags or
 releases: those still need his word (a version number or "release"). One-off, 2026-12-05: release
+`v0.0.13` ("Yes, release 0.0.13"). One-off, 2026-12-05: release
 `v0.0.12` ("Yes, release 0.0.12", answering the question). One-off, 2026-12-04: release
 D-057 as `v0.0.11` ("Release 0.11"). One-off, 2026-12-04: release
 D-056 as `v0.0.10` ("Release D-056 as 0.0.10, im going to test it now on main PC with UMC and
@@ -351,7 +355,20 @@ Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DS
 
 ## Session log
 
-### 2026-12-05, last: his first test of the guitar input, and the changes it asked for (Claude Opus 5.5)
+### 2026-12-05, later: D-059, frames and Browse (Claude Opus 5.5)
+
+His word, with a screenshot of 0.0.12: resize and hide the top bar, the track list and the bottom
+panel; "Browse" instead of "No input"; "+ Audio" opens the browser first; each browse goes after
+the previous file. Read "in front of" as "after, in time"; said so.
+- `app/src/frames.ts` (grips, remembered sizes), `.add-track` wraps, Browse and `importFiles(...,
+  after)`. Window only: no engine change.
+- **Verified by machine:** window test 154 of 154, first run (10 new: grips, hiding, Browse twice
+  end to end); tsc clean; screenshots of the normal, wide-list and hidden states looked right.
+- **Not verified:** by him.
+- **Released** as 0.0.13: his answer "Yes, release 0.0.13". Built from this commit; the checks
+  and the download hash follow in the next docs commit.
+
+### 2026-12-05, earlier: his first test of the guitar input, and the changes it asked for (Claude Opus 5.5)
 
 His report (0.0.11, home desktop): the guitar was heard and sounded good, but only with the
 project at 96 kHz; Input 1 is both ears, Inputs 1-2 the left only; pulling the UMC out while

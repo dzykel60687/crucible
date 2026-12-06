@@ -3,6 +3,7 @@
 // Saved per machine, since the right layout depends on the screen (laptop, touch, big monitor).
 import { refreshPalette } from './timeline'
 import { changed, ui } from './store'
+import { resetFrames } from './frames'
 
 export interface Layout { id: string; name: string; note: string; sketch: string }
 
@@ -27,7 +28,8 @@ export function currentLayout(): string {
 export function applyLayout(id: string) {
   if (!LAYOUTS.some((l) => l.id === id)) id = 'studio'
   document.documentElement.dataset.layout = id
-  document.documentElement.style.removeProperty('--panel-h') // a hand-resized panel belongs to the old layout
+  // Hand-made sizes and hidden frames belong to the old layout (frames.ts).
+  resetFrames()
   document.documentElement.style.removeProperty('--side-w')
   try { localStorage.setItem(KEY, id) } catch { /* private mode: not remembered, still applied */ }
   if (id === 'mixing') { ui.tab = 'mixer'; ui.panelOpen = true }

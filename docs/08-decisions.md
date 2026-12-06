@@ -1418,6 +1418,25 @@ stay in the console (`audio.output --driver asio|exclusive|shared|auto`) for dia
 of ASIO or Exclusive made there shows as "Quiet". His machine had Shared saved, which is why his
 first test needed 96 kHz.
 
+## D-059. Frames you can resize and hide; "Browse" on audio tracks. *Asked for by Dzyan 2026-12-05 ("You should be able to resize top navbar, and left sidebar, and bottom with mouse, and also hide them. And Audio shouldn't have 'No input' it should just have 'Browse'. And also, when clicking +Audio, the first thing it should do is open up browse window. Subsequent browse selections on that track should always put the file in front of the previous."); the details are Claude's.*
+
+- **Frames** (`app/src/frames.ts`): the top bar, the track list and the bottom panel each have a
+  grip on their inner edge. Drag: resize (the top bar scales what is in it, 0.6x to 2x, so a
+  taller bar has bigger buttons; the track list 170 px to 60% of the window; the panel down to
+  120 px). Double-click: hide. A hidden top bar or track list leaves a 7 px strip; a click on it
+  brings the frame back. A hidden bottom panel keeps its tabs (they, or B, bring it back), as
+  before. Sizes are remembered per machine and reset when the layout changes. Layout only: no
+  engine work, nothing per frame.
+- **"Browse"** replaces "No input" on an audio track with no input: it opens the system's file
+  browser and puts the file after the track's last clip; several files go one after another. An
+  input is chosen from the track's right-click menu, or with "+ Input". "+ Audio" opens the file
+  browser at once (cancelled, the empty track stays). The timeline's "Add audio" on an empty
+  track does the same. "In front of the previous" was read as "after it, in time".
+- The add buttons wrap onto two rows when the track list is narrow, instead of squashing
+  "Instrument" (seen in his screenshot).
+- Tests: the window test drags each grip, hides and shows each frame, and checks "+ Audio" and
+  Browse place two files end to end (154 checks).
+
 ## Facts that decisions rest on, with dates
 
 Verified on 2026-11-19 unless noted. Sources in `10-references.md`.

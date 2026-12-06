@@ -7,6 +7,7 @@ import { icon } from './icons'
 import { fxLabel, loadKinds, openEffectEditor, openEffectPicker } from './effects'
 import { inst, instButton, instClick, instItems, keyButton, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
 import { inputItems, inputLabel, inputsOf, inputTitle, watchInputs } from './inputs'
+import { setUpFrames } from './frames'
 import { cycleLayout, loadLayout } from './layout'
 import { deleteSelectedNote, drawMeters, renderPanel, renderTabs, selectTab, setCommandNames } from './panels'
 import { bpb, changed, clip, created, dbToPos, dragNumber, esc, faderDrag, fileName, flush, fmtClock, fmtDb, inlineEdit, isMissing, onChange, owe, pointerHeld, redraw, run, sayMissing, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
@@ -188,12 +189,14 @@ function renderHeaders() {
     $('.m', row).onclick = (e) => { e.stopPropagation(); toggleMute(id) }
     $('.s', row).onclick = (e) => { e.stopPropagation(); toggleSolo(id) }
     // An instrument track: its plugin, and whether the keyboards play it (D-044).
-    const ib = row.querySelector<HTMLElement>('.tinst:not(.in)'), kb = row.querySelector<HTMLElement>('.tbtn.k')
+    const ib = row.querySelector<HTMLElement>('.tinst:not(.in):not(.browse)'), kb = row.querySelector<HTMLElement>('.tbtn.k')
     if (ib) ib.onclick = (e) => { e.stopPropagation(); instClick(t) }
     if (kb) kb.onclick = (e) => { e.stopPropagation(); toggleLive(t, e.ctrlKey || e.shiftKey) }
     // An audio track: the input it hears live, or none (D-057).
     const inb = row.querySelector<HTMLElement>('.tinst.in')
     if (inb) inb.onclick = (e) => { e.stopPropagation(); const r = inb.getBoundingClientRect(); menu({ x: r.left, y: r.bottom + 4 }, inputItems(t)) }
+    const bb = row.querySelector<HTMLElement>('.tinst.browse')
+    if (bb) bb.onclick = (e) => { e.stopPropagation(); void importPick(t.id, trackEnd(t.id), true) }
     // Effects from the track itself (asked for 2026-11-26); pan is on the mixer strip.
     $('.fx', row).onclick = (e) => { e.stopPropagation(); const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); fxMenu(id, { x: r.left, y: r.bottom + 4 }) }
     const g = $('.gain', row), hf = $('.hfader', row)
@@ -206,9 +209,11 @@ function renderHeaders() {
   rows.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((b) => (b.onclick = () => addTrack(b.dataset.add as 'audio' | 'input' | 'instrument')))
 }
 
-/** An audio track's input button (D-057): lit while the track hears an input live. */
+/** An audio track's button: "Browse" for a file (his word, 2026-12-05: "Audio shouldn't have 'No
+ *  input' it should just have 'Browse'"), or, on a track that hears an input (D-057), that input. */
 function inputHtml(t: Track): string {
-  return `<button class="tinst in ${inputsOf(t) ? 'on' : ''}" title="${esc(inputTitle(t))}">${esc(inputLabel(t))}</button>`
+  if (!inputsOf(t)) return `<button class="tinst browse" title="Add an audio file to this track, after its last clip. An input is chosen from the track's right-click menu">Browse</button>`
+  return `<button class="tinst in on" title="${esc(inputTitle(t))}">${esc(inputLabel(t))}</button>`
 }
 
 /** The instrument and keyboard buttons of an instrument track's header. */
@@ -250,6 +255,8 @@ async function addTrack(kind: 'audio' | 'input' | 'instrument') {
     if (t) { ui.selTrack = t.id; ensureVisible(t.id); changed() }
     // An instrument track is no use without an instrument: ask for it straight away.
     if (t && kind === 'instrument') void openInstrumentPicker(t)
+    // An audio track: straight to the file browser (his word, 2026-12-05).
+    if (t && kind === 'audio') void importPick(t.id, 0, true)
   }
 }
 
@@ -376,7 +383,10 @@ hooks.emptyMenu = (trackId, at, pos) => {
 /** Import files and place them at `at`: the first on `trackId` if that is an audio track, every
  *  other one on a new audio track named after its file. Files are used where they are, never
  *  copied (D-049), so a project that was never saved takes them too. */
-async function importFiles(paths: string[], trackId: number | null, at: number) {
+/** Import files. `after`: onto this track, each file after the track's last clip (Browse, his
+ *  word 2026-12-05: "Subsequent browse selections on that track should always put the file in front
+ *  of the previous"). Otherwise at `at`, and a file that would overlap gets a track of its own. */
+async function importFiles(paths: string[], trackId: number | null, at: number, after = false) {
   if (!paths.length) return
   let target = track(trackId)?.kind === 'audio' ? trackId : null
   const made: number[] = []
@@ -400,6 +410,7 @@ async function importFiles(paths: string[], trackId: number | null, at: number) 
     }
     if (!imp?.ok) break
     const converted = imp.data?.converted === true
+    if (after && target !== null) at = trackEnd(target)
     // Never stack a file on top of audio already there: use a new track instead.
     const p = state.project, lenBeats = imp.data.frames / ((imp.data.rate * 60) / p.tempo_bpm)
     if (target !== null && p.clips.some((c) => c.track === target && c.start / PPQ < at + lenBeats && (c.start + c.length) / PPQ > at)) target = null
@@ -409,7 +420,7 @@ async function importFiles(paths: string[], trackId: number | null, at: number) 
       target = added.data.id
     }
     made.push(...created(await run(`clip.place #${target} ${at} ${q(imp.data.source)}${converted ? ' --convert' : ''}`)))
-    target = null
+    if (!after) target = null
   }
   if (made.length) { selectClips(made); changed() }
 }
@@ -425,11 +436,15 @@ async function findMissing(source: string) {
 
 /** Import (Ctrl+I, the menus, the button on an empty audio track): straight to the system's file
  *  picker. Before 2026-11-26 it asked for a path to be typed. */
-async function importPick(trackId: number | null, at: number) {
+async function importPick(trackId: number | null, at: number, after = false) {
   const files = await pickFiles('Import audio')
-  if (files.length) await importFiles(files, trackId, at)
+  if (files.length) await importFiles(files, trackId, at, after)
 }
-hooks.addAudio = (trackId) => importPick(trackId, 0)
+/** Where a track's last clip ends, in beats: where Browse puts the next file. */
+function trackEnd(id: number): number {
+  return Math.max(0, ...state.project.clips.filter((c) => c.track === id).map((c) => (c.start + c.length) / PPQ))
+}
+hooks.addAudio = (trackId) => importPick(trackId, trackEnd(trackId), true)
 
 /** The FX button on a track: its effects, and adding one. Straight to the picker when it has none. */
 function fxMenu(trackId: number, at: { x: number; y: number }) {
@@ -453,24 +468,8 @@ if (inTauri) {
   }))
 }
 
-// ------------------------------------------------------------------ panel resize
-const panelEl = $('#panel')
-panelEl.insertAdjacentHTML('afterbegin', '<div class="resize-h" title="Drag to resize"></div>')
-$('.resize-h', panelEl).addEventListener('pointerdown', (e) => {
-  if (document.documentElement.dataset.layout === 'side') {
-    const w0 = panelEl.clientWidth, x0 = e.clientX
-    ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
-    const mv = (m: PointerEvent) => document.documentElement.style.setProperty('--side-w', `${Math.max(320, Math.min(innerWidth - 480, w0 + x0 - m.clientX))}px`)
-    const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); changed() }
-    addEventListener('pointermove', mv); addEventListener('pointerup', up)
-    return
-  }
-  const h0 = $('#panel-body').clientHeight, y0 = e.clientY
-  ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
-  const mv = (m: PointerEvent) => document.documentElement.style.setProperty('--panel-h', `${Math.max(160, Math.min(innerHeight - 260, h0 + y0 - m.clientY))}px`)
-  const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); changed() }
-  addEventListener('pointermove', mv); addEventListener('pointerup', up)
-})
+// ------------------------------------------------------------------ frames: resize and hide (frames.ts)
+setUpFrames()
 
 // ------------------------------------------------------------------ transport loop
 // The draw loop runs only while something moves: playing, or meters falling back after stop.
