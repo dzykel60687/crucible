@@ -7,7 +7,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Released: 0.0.13** on GitHub (`v0.0.13`, pre-release, 2026-12-05; see the session log), D-059: the top bar, track list and bottom panel
+- **Released: 0.0.13** on GitHub (`v0.0.13`, pre-release, 2026-12-05, commit `637d887`; window test
+  154 of 154, download hash matched), D-059: the top bar, track list and bottom panel
   resize with the mouse and hide (double-click their edge; a click on the strip brings them
   back); "Browse" on audio tracks (each file after the last), "+ Audio" opens the browser at once.
 - **Released: 0.0.12** on GitHub (`v0.0.12`, pre-release, 2026-12-05, commit `77ea3b7`; window test
@@ -365,8 +366,10 @@ the previous file. Read "in front of" as "after, in time"; said so.
 - **Verified by machine:** window test 154 of 154, first run (10 new: grips, hiding, Browse twice
   end to end); tsc clean; screenshots of the normal, wide-list and hidden states looked right.
 - **Not verified:** by him.
-- **Released** as 0.0.13: his answer "Yes, release 0.0.13". Built from this commit; the checks
-  and the download hash follow in the next docs commit.
+- **Released:** his answer "Yes, release 0.0.13". Commit `637d887`, tag `v0.0.13`,
+  `Crucible_0.0.13_x64_en-US.msi` (8.3 MB) built from it; the build's log names the commit; window
+  test 154 of 154 on that build, first run; the anonymous download's SHA-256 equals the local
+  file's (`becb9a68...a7bd77a`).
 
 ### 2026-12-05, earlier: his first test of the guitar input, and the changes it asked for (Claude Opus 5.5)
 
