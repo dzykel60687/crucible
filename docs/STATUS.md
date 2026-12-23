@@ -7,8 +7,9 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Committed and pushed, not released (2026-12-23): D-061** (smaller menus, Browse everywhere,
-  "try to break it", input and sound names), together with D-060. Release 0.0.14 only at his word.
+- **Released: 0.0.14** on GitHub (`v0.0.14`, pre-release, 2026-12-23; commit, window test and hash
+  in the session log): D-061 (smaller menus, Browse everywhere, "try to break it", input and sound
+  names), together with D-060. Released at his word "Release 0.0.14".
   - *Verified by machine:* after the review's fixes, diagnostics 8, dsp 18 and engine 133 unit tests
     (audio-io, plugin-host and project last ran before the review, all passing); engine random
     commands seeds 1 to 24 at rest and while playing; window test 200 of 201 (the one failure was the
@@ -19,7 +20,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
     test with the corrected check; more random-hand seeds; window checks for the W5010 notice and for
     Delete or Cut while the engine is busy.
   - *Needs him:* `docs/test-reports/2026-12-23-hard-to-break.md`, by ear and with the UMC.
-- **Committed with D-061 (2026-12-23), not released: D-060, a track is a track** (project format 11:
+- **Released in 0.0.14 (2026-12-23): D-060, a track is a track** (project format 11:
   0.0.13 cannot open its files): any track takes audio files, an input and an instrument; a wrench
   of options on every track (Browse for audio, inputs, instruments remembered from the plugin list);
   no "No input", no lane "Add audio"; errors found behind the scenes go to the console with a count
@@ -197,7 +198,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 | # | Blocker | His action |
 |---|---|---|
 | 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 released in 0.0.10: try it with Keyscape (and Omnisphere on the Lynx), steps 11 to 13 of the sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
-| 00h | **D-060, one kind of track, and D-061, hard to break** (committed 2026-12-23, not released) | Say release 0.0.14 when ready; then `docs/test-reports/2026-12-05-one-kind-of-track.md` and `2026-12-23-hard-to-break.md` |
+| 00h | **D-060, one kind of track, and D-061, hard to break** (released in 0.0.14) | Install 0.0.14; then `docs/test-reports/2026-12-05-one-kind-of-track.md` and `2026-12-23-hard-to-break.md` |
 | 00g | **Input tracks, the plain driver choice, unplugging** (0.0.12; his 0.0.11 test is done: heard well, but 96 kHz only because Shared was saved) | `docs/test-reports/2026-12-05-input-tracks-and-unplug.md` |
 | 00a | **Test 0.0.10** (install it; it holds 0.0.9 and 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
@@ -330,7 +331,8 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 
 **Standing, from 2026-12-03:** his word "If and when I ever say 'commit', I also mean push." So
 whenever he says commit, commit and push to origin (privacy scan first). This does not cover tags or
-releases: those still need his word (a version number or "release"). One-off, 2026-12-05: release
+releases: those still need his word (a version number or "release"). One-off, 2026-12-23: release
+`v0.0.14` ("Release 0.0.14"). One-off, 2026-12-05: release
 `v0.0.13` ("Yes, release 0.0.13"). One-off, 2026-12-05: release
 `v0.0.12` ("Yes, release 0.0.12", answering the question). One-off, 2026-12-04: release
 D-057 as `v0.0.11` ("Release 0.11"). One-off, 2026-12-04: release

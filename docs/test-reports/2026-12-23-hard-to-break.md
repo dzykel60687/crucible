@@ -1,13 +1,13 @@
 # Test steps: small menus, Browse everywhere, hard to break, names on the tracks (D-061)
 
-About ten minutes, on the home desktop. Needs the build after 0.0.13 (not released yet).
+About ten minutes, on the home desktop. Needs 0.0.14.
 Do `2026-12-05-one-kind-of-track.md` first: it covers the wrench and the inputs.
 
 ## Setup
 
 | Item | Value |
 |---|---|
-| Build | The next release after 0.0.13, installed over it |
+| Build | 0.0.14, installed over the one before |
 | Machine | Home desktop, UMC202HD, headphones, guitar in input 1, Axiom 61, Keyscape |
 | Project | A copy of one you do not mind losing, with a few clips and Keyscape on a track |
 

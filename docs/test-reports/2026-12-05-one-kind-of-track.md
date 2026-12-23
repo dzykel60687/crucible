@@ -1,12 +1,12 @@
 # Test steps: one kind of track, the wrench, errors in the console (D-060, D-058 change)
 
-About five minutes, on the home desktop. Needs the build after 0.0.13 (not released yet).
+About five minutes, on the home desktop. Needs 0.0.14.
 
 ## Setup
 
 | Item | Value |
 |---|---|
-| Build | The next release after 0.0.13, installed over it |
+| Build | 0.0.14, installed over the one before |
 | Machine | Home desktop, UMC202HD, headphones, guitar in input 1 (INST on), Axiom 61, **Direct Monitor off** |
 | Project | A new one at 48 kHz (the default) |
 
