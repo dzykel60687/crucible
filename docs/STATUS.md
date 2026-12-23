@@ -7,8 +7,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Released: 0.0.14** on GitHub (`v0.0.14`, pre-release, 2026-12-23; commit, window test and hash
-  in the session log): D-061 (smaller menus, Browse everywhere, "try to break it", input and sound
+- **Released: 0.0.14** on GitHub (`v0.0.14`, pre-release, 2026-12-23, commit `a5f4d83`; window test
+  201 of 201 on the release build, download hash matched): D-061 (smaller menus, Browse everywhere, "try to break it", input and sound
   names), together with D-060. Released at his word "Release 0.0.14".
   - *Verified by machine:* after the review's fixes, diagnostics 8, dsp 18 and engine 133 unit tests
     (audio-io, plugin-host and project last ran before the review, all passing); engine random
@@ -396,6 +396,12 @@ to break stuff ... create chaos"; the input's and the instrument's sound name on
 - Window: menus 24 px lines; Browse in Export (`ui.pick_save`); `drag.ts` for every drag; sound
   and input names on the track; problems of playback into the console, each named.
 - **Verified by machine:** as in "Where things stand" above.
+- Second random hand (seed 402, 2 minutes): nothing broke.
+- **Released** at his word "Release 0.0.14": commit `a5f4d83`, tag `v0.0.14`,
+  `Crucible_0.0.14_x64_en-US.msi` (8.6 MB), SHA-256
+  `fe3a9fe2c21cb338b32452d7be9f900fbf8d3ef591888b51a821c61f9f036717`; the build's log names the
+  commit; window test 201 of 201 on it (the corrected drop check included); the anonymous
+  download has the same hash.
 - **Not verified:** by him, by ear, with the UMC or Keyscape; clippy after the review.
 
 ### 2026-12-05, evening: D-060, one kind of track; errors into the console (Claude Opus 5.5)
