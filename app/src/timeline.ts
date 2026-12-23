@@ -11,9 +11,10 @@
 //   drag a top corner     fade in (left) or out (right), audio clips (D-045)
 //   drag clip edge        trim that edge (content stays put in time)
 //   drag on empty space   rubber-band select (Shift adds); a plain click there moves the playhead
-//   double-click empty    new 1-bar MIDI clip on an instrument track
+//   double-click empty    new 1-bar MIDI clip, on a track with an instrument
 //   double-click clip     open it in the piano roll or clip editor
 //   right-click           context menu
+//   Escape in a drag      take it back (drag.ts)
 //
 // Getting around (2026-11-26, D-043):
 //   wheel                 through the tracks when they do not all fit, through time when they do
@@ -22,10 +23,11 @@
 //   Ctrl + drag on empty space, or middle-button drag anywhere: drag the view itself
 //   the bar along the bottom: drag it through the song
 //   the tab on the ruler at the song's end: drag it right to give the song more room
+import { dragging, followPointer } from './drag'
 import { tp } from './transport'
 import { clipPeaks, levelAt } from './wave'
 import { beats, ids, PPQ, type Clip } from './engine'
-import { bpb, changed, clip, created, fileName, fmtClock, isMissing, lastSound, redraw, run, selectClips, songEnd, state, ui } from './store'
+import { bpb, changed, clip, created, fileName, fmtClock, foresee, grid, isMissing, lastSound, redraw, run, selectClips, songEnd, state, ui } from './store'
 
 // Track colours: cool and muted, so the accent and the red record/clip warnings stand out.
 export const COLORS = ['#5aa2ff', '#a78bfa', '#2dd4bf', '#e6b450', '#f47c96', '#7bd88f', '#94a3ff', '#c9a27e']
@@ -34,7 +36,6 @@ export const RULER_H = 30
 const EDGE = 7 // px from a clip edge that grabs the edge instead of the body
 const MIN_PPB = 3, MAX_PPB = 400
 const SB = 10 // height of the scroll bar along the bottom
-const PILL = { x: 14, w: 124, h: 26 } // the "Add audio" button on an audio track with nothing on it
 
 /** The tracks a take is being recorded on, for the red band (set by the instruments' view). */
 export const recordingTracks = { ids: [] as number[] }
@@ -44,7 +45,6 @@ export const hooks = {
   clipMenu: (_c: Clip, _at: { x: number; y: number }) => {},
   rangeMenu: (_at: { x: number; y: number }) => {},
   emptyMenu: (_trackId: number | null, _beat: number, _at: { x: number; y: number }) => {},
-  addAudio: (_trackId: number) => {},
 }
 
 const cv = document.getElementById('timeline') as HTMLCanvasElement
@@ -79,8 +79,9 @@ const rowTop = (i: number) => RULER_H + i * C.rowH - ui.scrollY
 const rowAt = (py: number) => Math.floor((py - RULER_H + ui.scrollY) / C.rowH)
 
 function contentHeight() { return state.project.tracks.length * C.rowH + 64 }
-/** How far the timeline reaches, in beats: a little past the song's end, and room to start in. */
-const spanBeats = () => Math.max(songEnd() * 1.08 + 8, 128)
+/** How far the timeline reaches, in beats: a little past the song's end, room to start in, and as
+ *  far as the playhead has gone (a take can run on past the end). */
+const spanBeats = () => Math.max(songEnd() * 1.08 + 8, 128, tp.pos + 8)
 const totalPx = () => Math.max(spanBeats() * ui.pxPerBeat, W)
 const maxScrollX = () => Math.max(0, totalPx() - W)
 /** The furthest zoom out: all of it on screen. */
@@ -97,33 +98,30 @@ function hbar() {
 const overBar = (py: number) => hbar().shown && py >= H - SB - 2
 /** The tab on the ruler at the song's end. */
 const overEnd = (px: number, py: number) => py < RULER_H && songEnd() > 0 && Math.abs(px - x(songEnd())) <= 6
-/** The audio track whose "Add audio" button is under this point, if any. */
-function pillAt(px: number, py: number): number | null {
-  const row = rowAt(py), t = state.project.tracks[row]
-  if (!t || t.kind !== 'audio' || py < RULER_H || px < PILL.x || px > PILL.x + PILL.w) return null
-  const y = rowTop(row) + (C.rowH - PILL.h) / 2
-  if (py < y || py > y + PILL.h || state.project.clips.some((c) => c.track === t.id)) return null
-  return t.id
-}
 
 /** Snap a beat position to the grid unless snapping is off or Alt is held. */
 export function snap(b: number, free = false): number {
-  if (free || ui.snap === 0) return Math.round(b * 64) / 64
-  return Math.round(b / ui.snap) * ui.snap
+  const g = grid()
+  if (free || !g) return Math.round(b * 64) / 64
+  return Math.round(b / g) * g
 }
+/** A place in beats as a command takes it: the exact tick, not a rounded number of beats. */
+const arg = (b: number) => beats(Math.round(b * PPQ))
+/** How far the pointer must go before a press is a drag, in pixels: a click is never quite still. */
+const SLACK = 4
+const near = (e: PointerEvent, d: { x0: number; y0: number }) => Math.hypot(e.offsetX - d.x0, e.offsetY - d.y0) < SLACK
 
 // ------------------------------------------------------------------ drag state
 type Drag =
-  | { kind: 'move'; ids: number[]; anchor: number; grab: number; x0: number; y0: number; row0: number; started: boolean; dBeats: number; dRows: number; copy: boolean; toggle: number | null; bad: boolean }
-  | { kind: 'trim'; id: number; side: 'start' | 'end'; edge: number }
+  | { kind: 'move'; ids: Set<number>; anchor: number; grab: number; x0: number; y0: number; row0: number; started: boolean; dBeats: number; dRows: number; copy: boolean; toggle: number | null; bad: boolean }
+  | { kind: 'trim'; id: number; side: 'start' | 'end'; edge: number; x0: number; y0: number; started: boolean }
   | { kind: 'marquee'; x0: number; y0: number; x1: number; y1: number; additive: boolean; base: Set<number> }
-  | { kind: 'scrub' }
+  | { kind: 'scrub'; from: number }
   | { kind: 'pan'; x0: number; y0: number; sx: number; sy: number }
   | { kind: 'hbar'; grab: number }
-  | { kind: 'end'; beat: number }
-  | { kind: 'pill'; track: number }
+  | { kind: 'end'; beat: number; x0: number; y0: number; started: boolean }
   | { kind: 'range'; id: number; a: number; row0: number; x0: number; y0: number; started: boolean; shift: boolean; ctrl: boolean }
-  | { kind: 'fade'; id: number; side: 'in' | 'out'; len: number }
+  | { kind: 'fade'; id: number; side: 'in' | 'out'; len: number; x0: number; y0: number; started: boolean }
 let drag: Drag | null = null
 
 // ------------------------------------------------------------------ fades (D-045)
@@ -197,7 +195,7 @@ export function draw() {
   for (const c of state.project.clips) {
     const i = tracks.findIndex((t) => t.id === c.track)
     if (i < 0) continue
-    const isMoving = moving?.ids.includes(c.id) ?? false
+    const isMoving = moving?.ids.has(c.id) ?? false
     if (isMoving) {
       drawClip(c, i, c.start / PPQ, c.length / PPQ, c.offset / PPQ, moving!.copy ? 1 : 0.28, false)
       const j = i + moving!.dRows
@@ -211,19 +209,6 @@ export function draw() {
     drawClip(c, i, s, len, off, 1, ui.selClips.has(c.id))
   }
 
-  // An audio track with nothing on it says how to fill it (asked for 2026-11-26).
-  const used = new Set(state.project.clips.map((c) => c.track))
-  tracks.forEach((t, i) => {
-    if (t.kind !== 'audio' || used.has(t.id)) return
-    const y = rowTop(i) + (C.rowH - PILL.h) / 2
-    if (y > H || y + PILL.h < RULER_H) return
-    rr(PILL.x + 0.5, y + 0.5, PILL.w, PILL.h, 6)
-    ctx.fillStyle = C.surface; ctx.fill()
-    ctx.strokeStyle = C.lineS; ctx.lineWidth = 1; ctx.stroke()
-    ctx.fillStyle = C.dim; ctx.font = `500 11.5px ${C.font}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'center'
-    ctx.fillText('+  Add audio…', PILL.x + PILL.w / 2, y + PILL.h / 2 + 0.5)
-    ctx.textAlign = 'left'
-  })
 
   // A take being recorded (D-047): a red band from where it began to the playhead, with the notes
   // played so far in it as they are played (asked for 2026-11-29).
@@ -438,10 +423,24 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
   ctx.globalAlpha = 1
 }
 
-/** Keep the playhead in view while playing, page by page (no constant scrolling). */
+/** Keep the playhead in view while playing, page by page (no constant scrolling). The person's own
+ *  scrolling wins: once they have moved the view away from the playhead it stays where they put it,
+ *  until the playhead comes into it again or `showPlayhead` asks. Until 2026-12-22 every look ahead
+ *  while the song played was snapped back at once, and so was the view under a drag. */
+let following = true, leftAt = 0
 export function follow() {
+  if (dragging()) return
   const px = x(tp.pos)
-  if (px > W * 0.92 || px < 0) ui.scrollX = Math.max(0, tp.pos * ui.pxPerBeat - W * 0.08)
+  if (px >= 0 && px <= W) following = true
+  else if (ui.scrollX !== leftAt) following = false
+  if (following && (px > W * 0.92 || px < 0)) { ui.scrollX = tp.pos * ui.pxPerBeat - W * 0.08; clampScroll() }
+  leftAt = ui.scrollX
+}
+/** Bring the playhead into view, and follow it from here: Play, and a jump to the start. */
+export function showPlayhead() {
+  following = true
+  leftAt = ui.scrollX
+  follow()
 }
 
 export function zoom(factor: number, anchorPx = W / 2) {
@@ -452,15 +451,15 @@ export function zoom(factor: number, anchorPx = W / 2) {
   redraw()
 }
 
-/** Whether moving these clips by `dRows` tracks keeps every one on a track of its kind. The engine
- *  refuses a bad drop anyway; this lets the drag show it before the button is released. */
-function dropFits(idList: number[], dRows: number): boolean {
-  const tracks = state.project.tracks
-  return idList.every((id) => {
-    const c = clip(id)
-    const t = c && tracks[tracks.findIndex((x) => x.id === c.track) + dRows]
-    return !!c && !!t && (t.kind === 'audio') === (c.content.kind === 'audio')
-  })
+/** Whether moving these clips by `dRows` tracks keeps every one on a track. Any track takes any
+ *  clip (D-060). The engine refuses a bad drop anyway; this shows it before the button is released. */
+function dropFits(list: Set<number>, dRows: number): boolean {
+  const n = state.project.tracks.length, row = new Map(state.project.tracks.map((t, i) => [t.id, i]))
+  for (const id of list) {
+    const to = (row.get(clip(id)?.track ?? -1) ?? -Infinity) + dRows
+    if (to < 0 || to >= n) return false
+  }
+  return true
 }
 
 // ------------------------------------------------------------------ hit testing
@@ -513,7 +512,17 @@ function barTo(px: number, grab: number) {
 cv.addEventListener('pointerdown', (e) => {
   ui.focus = 'timeline'
   if (e.button !== 0 && e.button !== 1) return
-  try { cv.setPointerCapture(e.pointerId) } catch { /* pointer already gone: the drag still works inside the canvas */ }
+  followPointer(e, { move, end: (kept, ev) => (kept ? finish(ev as PointerEvent) : takeBack()) })
+  begin(e)
+})
+
+/** What was selected, marked and in view before the press, for `takeBack`. */
+let before = { clips: new Set<number>(), clip: null as number | null, track: null as number | null, range: ui.range, x: 0, y: 0 }
+
+/** What this press takes hold of. */
+function begin(e: PointerEvent) {
+  before = { clips: new Set(ui.selClips), clip: ui.selClip, track: ui.selTrack, range: ui.range, x: ui.scrollX, y: ui.scrollY }
+  const from = { x0: e.offsetX, y0: e.offsetY, started: false }
   const pan = (): Drag => ({ kind: 'pan', x0: e.clientX, y0: e.clientY, sx: ui.scrollX, sy: ui.scrollY })
   if (e.button === 1) { e.preventDefault(); drag = pan(); cv.style.cursor = 'grabbing'; return }
   if (overBar(e.offsetY)) {
@@ -524,8 +533,8 @@ cv.addEventListener('pointerdown', (e) => {
     return
   }
   if (e.offsetY < RULER_H) {
-    if (overEnd(e.offsetX, e.offsetY)) { drag = { kind: 'end', beat: songEnd() }; redraw(); return }
-    drag = { kind: 'scrub' }
+    if (overEnd(e.offsetX, e.offsetY)) { drag = { kind: 'end', beat: songEnd(), ...from }; redraw(); return }
+    drag = { kind: 'scrub', from: tp.pos }
     tp.pos = Math.max(0, snap(beatAt(e.offsetX), e.altKey))
     redraw()
     return
@@ -536,18 +545,16 @@ cv.addEventListener('pointerdown', (e) => {
   ui.range = null // any press on the tracks lets go of the marked part; a drag in a clip makes a new one
   if (c && h.fade) {
     if (!ui.selClips.has(c.id)) selectClips([c.id])
-    drag = { kind: 'fade', id: c.id, side: h.fade, len: ((h.fade === 'in' ? c.fade_in : c.fade_out) ?? 0) / PPQ }
+    drag = { kind: 'fade', id: c.id, side: h.fade, len: ((h.fade === 'in' ? c.fade_in : c.fade_out) ?? 0) / PPQ, ...from }
     changed()
     return
   }
   if (c && !h.edge && !h.strip) {
-    drag = { kind: 'range', id: c.id, a: snap(beatAt(e.offsetX), e.altKey), row0: h.row, x0: e.offsetX, y0: e.offsetY, started: false, shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey }
+    drag = { kind: 'range', id: c.id, a: snap(beatAt(e.offsetX), e.altKey), row0: h.row, ...from, shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey }
     changed()
     return
   }
   if (!c) {
-    const pill = pillAt(e.offsetX, e.offsetY)
-    if (pill !== null) { drag = { kind: 'pill', track: pill }; changed(); return }
     // Ctrl + drag on empty space drags the view. (On a clip, Ctrl + drag copies the clip.)
     if (e.ctrlKey || e.metaKey) { drag = pan(); cv.style.cursor = 'grabbing'; return }
     const additive = e.shiftKey
@@ -559,7 +566,7 @@ cv.addEventListener('pointerdown', (e) => {
   }
   if (h.edge) {
     if (!ui.selClips.has(c.id)) selectClips([c.id])
-    drag = { kind: 'trim', id: c.id, side: h.edge, edge: (h.edge === 'start' ? c.start : c.start + c.length) / PPQ }
+    drag = { kind: 'trim', id: c.id, side: h.edge, edge: (h.edge === 'start' ? c.start : c.start + c.length) / PPQ, ...from }
     changed()
     return
   }
@@ -570,35 +577,38 @@ cv.addEventListener('pointerdown', (e) => {
   else if (e.shiftKey) selectClips([...ui.selClips, c.id])
   else if (!ui.selClips.has(c.id)) selectClips([c.id])
   else { ui.selClip = c.id; toggle = -c.id } // already selected: collapse to it on a plain click
-  drag = { kind: 'move', ids: [...ui.selClips], anchor: c.start / PPQ, grab: beatAt(e.offsetX), x0: e.offsetX, y0: e.offsetY, row0: h.row, started: false, dBeats: 0, dRows: 0, copy: false, toggle, bad: false }
+  drag = { kind: 'move', ids: new Set(ui.selClips), anchor: c.start / PPQ, grab: beatAt(e.offsetX), row0: h.row, ...from, dBeats: 0, dRows: 0, copy: false, toggle, bad: false }
   changed()
+}
+
+// With nothing held: what is under the pointer, by its shape and in words.
+cv.addEventListener('pointermove', (e) => {
+  if (dragging() || e.buttons) return
+  const atEnd = overEnd(e.offsetX, e.offsetY)
+  const h = e.offsetY < RULER_H ? null : hit(e.offsetX, e.offsetY)
+  cv.style.cursor = overBar(e.offsetY) ? 'default' : atEnd ? 'var(--cur-x)' : e.offsetY < RULER_H ? 'text' : h?.fade ? 'var(--cur-x)' : h?.edge ? 'var(--cur-x)' : h?.clip ? (h.strip ? 'grab' : 'text') : 'default'
+  const tip = atEnd ? 'The end of the song: playback stops here. Drag it right to give the song more room.'
+    : h?.fade ? `Drag to fade ${h.fade}`
+    : h?.clip && !h.edge ? (h.strip ? 'Drag to move the clip (Ctrl: copy). Double-click to open it.' : 'Drag to mark part of it, then right-click the marked part. Drag the name strip to move the clip.') : ''
+  if (cv.title !== tip) cv.title = tip
 })
 
-cv.addEventListener('pointermove', (e) => {
-  if (!drag) {
-    if (e.buttons) return
-    const atEnd = overEnd(e.offsetX, e.offsetY)
-    const h = e.offsetY < RULER_H ? null : hit(e.offsetX, e.offsetY)
-    cv.style.cursor = overBar(e.offsetY) ? 'default' : atEnd ? 'var(--cur-x)' : e.offsetY < RULER_H ? 'text' : h?.fade ? 'var(--cur-x)' : h?.edge ? 'var(--cur-x)' : h?.clip ? (h.strip ? 'grab' : 'text') : pillAt(e.offsetX, e.offsetY) !== null ? 'pointer' : 'default'
-    const tip = atEnd ? 'The end of the song: playback stops here. Drag it right to give the song more room.'
-      : h?.fade ? `Drag to fade ${h.fade}`
-      : h?.clip && !h.edge ? (h.strip ? 'Drag to move the clip (Ctrl: copy). Double-click to open it.' : 'Drag to mark part of it, then right-click the marked part. Drag the name strip to move the clip.') : ''
-    if (cv.title !== tip) cv.title = tip
-    return
-  }
-  if (drag.kind === 'pill') return
+function move(e: PointerEvent) {
+  if (!drag) return
   if (drag.kind === 'pan') {
     ui.scrollX = drag.sx - (e.clientX - drag.x0); ui.scrollY = drag.sy - (e.clientY - drag.y0)
     clampScroll(); redraw()
     return
   }
   if (drag.kind === 'hbar') { barTo(e.offsetX, drag.grab); redraw(); return }
+  // Until it has gone a few pixels it is still a click: that moved a clip's edge to the grid.
+  if ('started' in drag && !drag.started && near(e, drag)) return
   autoScroll(e.offsetX)
+  if (drag.kind === 'end' || drag.kind === 'trim' || drag.kind === 'fade') drag.started = true
   if (drag.kind === 'end') { drag.beat = Math.max(lastSound(), snap(beatAt(e.offsetX), e.altKey)); cv.style.cursor = 'var(--cur-x)'; redraw(); return }
   if (drag.kind === 'scrub') { tp.pos = Math.max(0, snap(beatAt(e.offsetX), e.altKey)); redraw(); return }
   if (drag.kind === 'marquee') { drag.x1 = e.offsetX + ui.scrollX; drag.y1 = e.offsetY + ui.scrollY; marqueeSelect(drag); redraw(); return }
   if (drag.kind === 'range') {
-    if (!drag.started && Math.hypot(e.offsetX - drag.x0, e.offsetY - drag.y0) < 4) return
     if (!drag.started) { drag.started = true; selectClips([]) }
     const b = Math.max(0, snap(beatAt(e.offsetX), e.altKey))
     const ts = state.project.tracks, r1 = Math.max(0, Math.min(ts.length - 1, rowAt(e.offsetY)))
@@ -627,7 +637,6 @@ cv.addEventListener('pointermove', (e) => {
     return
   }
   // move
-  if (!drag.started && Math.hypot(e.offsetX - drag.x0, e.offsetY - drag.y0) < 4) return
   drag.started = true
   const raw = beatAt(e.offsetX) - drag.grab
   drag.dBeats = Math.max(snap(drag.anchor + raw, e.altKey) - drag.anchor, -earliest(drag.ids))
@@ -636,23 +645,37 @@ cv.addEventListener('pointermove', (e) => {
   drag.bad = !dropFits(drag.ids, drag.dRows)
   cv.style.cursor = drag.bad ? 'not-allowed' : drag.copy ? 'copy' : 'grabbing'
   redraw()
-})
+}
 
-const finish = async (e: PointerEvent) => {
+/** Taken back with Escape. No clip was changed yet: what was selected, marked and in view before the
+ *  press is there again, and a song that plays goes on from where it was then. */
+function takeBack() {
+  const d = drag
+  drag = null
+  if (d?.kind === 'scrub') tp.pos = d.from
+  else if (d?.kind === 'pan' || d?.kind === 'hbar') [ui.scrollX, ui.scrollY] = [before.x, before.y]
+  else if (d) {
+    selectClips(before.clips);
+    [ui.selClip, ui.selTrack, ui.range] = [before.clip, before.track, before.range]
+  }
+  cv.style.cursor = 'default'
+  changed()
+}
+
+async function finish(e: PointerEvent) {
   const d = drag
   drag = null
   if (!d) return
   if (d.kind === 'scrub') return
   if (d.kind === 'pan' || d.kind === 'hbar') { cv.style.cursor = 'default'; changed(); return }
-  if (d.kind === 'pill') { if (pillAt(e.offsetX, e.offsetY) === d.track) hooks.addAudio(d.track); changed(); return }
   if (d.kind === 'end') {
     // Nearer than the last clip means "at the last sound": the engine puts it back there.
-    if (Math.abs(d.beat - songEnd()) > 1e-9) await run(`project.end ${+d.beat.toFixed(6)}`)
+    if (d.started && Math.abs(d.beat - songEnd()) > 1e-9) await run(`project.end ${arg(d.beat)}`)
     changed()
     return
   }
   if (d.kind === 'marquee') {
-    if (Math.hypot(d.x1 - d.x0, d.y1 - d.y0) < 4) {
+    if (Math.hypot(d.x1 - d.x0, d.y1 - d.y0) < SLACK) {
       // A plain click on empty space: put the playhead there.
       tp.pos = Math.max(0, snap(beatAt(d.x0 - ui.scrollX), e.altKey))
     }
@@ -677,14 +700,21 @@ const finish = async (e: PointerEvent) => {
   if (d.kind === 'fade') {
     const c = clip(d.id)
     const was = c ? ((d.side === 'in' ? c.fade_in : c.fade_out) ?? 0) / PPQ : d.len
-    if (c && Math.abs(was - d.len) > 1e-9) await run(`clip.fade #${c.id} --${d.side} ${+d.len.toFixed(6)}`)
+    if (c && d.started && Math.abs(was - d.len) > 1e-9) {
+      foresee([c.id], (c) => ({ ...c, [d.side === 'in' ? 'fade_in' : 'fade_out']: d.len * PPQ }))
+      await run(`clip.fade #${c.id} --${d.side} ${arg(d.len)}`)
+    }
     changed()
     return
   }
   if (d.kind === 'trim') {
     const c = clip(d.id)
     const old = c ? (d.side === 'start' ? c.start : c.start + c.length) / PPQ : d.edge
-    if (c && Math.abs(old - d.edge) > 1e-9) await run(`clip.trim #${c.id} --${d.side} ${+d.edge.toFixed(6)}`)
+    if (c && d.started && Math.abs(old - d.edge) > 1e-9) {
+      const by = Math.round((d.edge - old) * PPQ)
+      foresee([c.id], (c) => (d.side === 'start' ? { ...c, start: c.start + by, offset: c.offset + by, length: c.length - by } : { ...c, length: c.length + by }))
+      await run(`clip.trim #${c.id} --${d.side} ${arg(d.edge)}`)
+    }
     changed()
     return
   }
@@ -695,24 +725,31 @@ const finish = async (e: PointerEvent) => {
     return
   }
   if (e.ctrlKey || e.metaKey) d.copy = true // Ctrl pressed late still means copy
-  if (Math.abs(d.dBeats) < 1e-9 && d.dRows === 0 && !d.copy) { changed(); return }
-  const by = `--by ${+d.dBeats.toFixed(6)}`, rows = d.dRows ? ` --tracks ${d.dRows}` : ''
+  // Let go where the pointer said "not here", or where it began: nothing happens. (A copy exactly on
+  // top of its original is not seen, and plays twice as loud.)
+  if (d.bad || (Math.abs(d.dBeats) < 1e-9 && d.dRows === 0)) { changed(); return }
+  const by = `--by ${arg(d.dBeats)}`, rows = d.dRows ? ` --tracks ${d.dRows}` : ''
   if (d.copy) {
     const r = await run(`clip.copy ${ids(d.ids)} ${by}${rows}`)
     const made = created(r)
     if (made.length) selectClips(made)
-  } else await run(`clip.move ${ids(d.ids)} ${by}${rows}`)
+  } else {
+    const ts = state.project.tracks, row = new Map(ts.map((t, i) => [t.id, i]))
+    foresee(d.ids, (c) => ({ ...c, start: c.start + Math.round(d.dBeats * PPQ), track: ts[row.get(c.track)! + d.dRows]?.id ?? c.track }))
+    changed()
+    await run(`clip.move ${ids(d.ids)} ${by}${rows}`)
+  }
   changed()
 }
-cv.addEventListener('pointerup', finish)
-cv.addEventListener('pointercancel', () => { drag = null; changed() })
 
 cv.addEventListener('dblclick', async (e) => {
+  if (overBar(e.offsetY)) return
   const h = hit(e.offsetX, e.offsetY)
   if (h.clip) return hooks.openClip(h.clip)
   const t = state.project.tracks[h.row]
   if (!t) return
-  if (t.kind === 'instrument') {
+  // A double-click on an empty lane starts a MIDI clip on a track with an instrument (D-060).
+  if (t.instrument) {
     const per = bpb()
     const at = Math.floor(beatAt(e.offsetX) / per) * per
     const r = await run(`clip.add #${t.id} ${at} ${per}`)
@@ -723,6 +760,7 @@ cv.addEventListener('dblclick', async (e) => {
 
 cv.addEventListener('contextmenu', (e) => {
   e.preventDefault()
+  if (dragging() || overBar(e.offsetY)) return
   const h = hit(e.offsetX, e.offsetY)
   const m = ui.range, under = state.project.tracks[h.row]
   if (m && under && m.tracks.includes(under.id) && beatAt(e.offsetX) >= m.start && beatAt(e.offsetX) <= m.end) {
@@ -740,7 +778,7 @@ cv.addEventListener('contextmenu', (e) => {
   }
 })
 
-function earliest(list: number[]) {
+function earliest(list: Iterable<number>) {
   let m = Infinity
   for (const id of list) { const c = clip(id); if (c) m = Math.min(m, c.start / PPQ) }
   return Number.isFinite(m) ? m : 0
@@ -772,14 +810,15 @@ function autoScroll(px: number) {
   else if (px < 24 && ui.scrollX > 0) ui.scrollX = Math.max(0, ui.scrollX - 14)
 }
 
-/** Where pasted clips go: the playhead, on the selected track (or the first). */
-/** The track and snapped beat under a point in page coordinates, for file drops. */
+/** Where a file dropped at a point of the page goes: in the timeline, to that track and place; on
+ *  the track list, to that track at the playhead; anywhere else, to a new track there. */
 export function dropTarget(clientX: number, clientY: number): { track: number | null; at: number } {
-  const r = cv.getBoundingClientRect()
-  const row = rowAt(clientY - r.top)
-  return { track: state.project.tracks[row]?.id ?? null, at: Math.max(0, snap(beatAt(clientX - r.left))) }
+  const r = cv.getBoundingClientRect(), under = document.elementFromPoint(clientX, clientY)
+  const inside = under === cv, row = inside || under?.closest('#headers') ? rowAt(clientY - r.top) : -1
+  return { track: state.project.tracks[row]?.id ?? null, at: inside ? Math.max(0, snap(beatAt(clientX - r.left))) : pasteTarget().at }
 }
 
+/** Where pasted clips go: the playhead, on the selected track (or the first). */
 export function pasteTarget(): { track: number | null; at: number } {
   return { track: ui.selTrack ?? state.project.tracks[0]?.id ?? null, at: beats(Math.round(tp.pos * PPQ)) }
 }

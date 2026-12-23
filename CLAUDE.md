@@ -37,6 +37,7 @@ When two of these conflict, the lower number wins. Details: `docs/01-vision-and-
    **The window is tested by machine before he sees it** (D-038): after any change to it, run
    `node tools/gui-test.ts` and do not report the change as working until it passes. It
    clicks the real program the way a hand does. Every GUI bug he or you find gets a check there.
+   After a larger change also `node tools/gui-chaos.ts`, a random hand on the same window (D-061).
 4. **Scope rule.** Build only what the current milestone in `docs/06-roadmap.md` names.
    A new feature idea goes into `docs/09-open-questions.md`, not into the code.
 5. **Decision rule.** Decisions live in `docs/08-decisions.md`. Entries marked *Decided* are

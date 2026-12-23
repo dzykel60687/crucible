@@ -1,19 +1,20 @@
 // Crucible's window: top bar, track headers, timeline, bottom panel. Views draw from `state`
 // (the engine's truth) and change it only through `run(command)`.
-import { askConvert, closeLayer, confirmUnsaved, layerOpen, markPrompt, menu, newProject, openExport, openProject, openSettings, pickFiles, save, saveAs, textPrompt, type Item } from './dialogs'
+import { askConvert, atMost, closeLayer, confirmUnsaved, layerFree, layerOpen, markPrompt, menu, newProject, openExport, openFile, openProject, openSettings, parentOf, pickFiles, rateIn, save, saveAs, stopExport, textPrompt, type Item } from './dialogs'
 import { chosenOutput, watchDevices } from './devices'
+import { dragging } from './drag'
 import { beats, ids, inTauri, PPQ, q, transportName, type Clip, type Track } from './engine'
 import { icon } from './icons'
 import { fxLabel, loadKinds, openEffectEditor, openEffectPicker } from './effects'
-import { inst, instButton, instClick, instItems, keyButton, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
-import { inputItems, inputLabel, inputsOf, inputTitle, watchInputs } from './inputs'
+import { inst, instButton, instClick, instrumentItems, keyButton, loadInstruments, lookForInstruments, openInstrumentPicker, toggleLive, watchInstruments } from './instruments'
+import { inputItems, inputLabel, inputsOf, inputTitle, ins, watchInputs } from './inputs'
 import { setUpFrames } from './frames'
 import { cycleLayout, loadLayout } from './layout'
 import { deleteSelectedNote, drawMeters, renderPanel, renderTabs, selectTab, setCommandNames } from './panels'
-import { bpb, changed, clip, created, dbToPos, dragNumber, esc, faderDrag, fileName, flush, fmtClock, fmtDb, inlineEdit, isMissing, onChange, owe, pointerHeld, redraw, run, sayMissing, selectClips, state, toast, toggleMute, toggleSolo, track, ui, view } from './store'
-import { advance, device, resetPeak, settling, togglePlay as transportToggle, toggleRecord as transportRecord, tp } from './transport'
-import { clampScroll, draw, dropTarget, follow, hooks, pasteTarget, recordingTracks, rowH, trackColor, zoom } from './timeline'
-import { frameDrawn, startTrail } from './trail'
+import { bpb, changed, clip, created, dbToPos, dragNumber, edits, esc, faderDrag, fileName, flush, fmtClock, fmtDb, grid, imports, inlineEdit, isMissing, note, onChange, opening, owe, pointerHeld, projectNo, redraw, run, selectClips, state, toast, toggleMute, toggleSolo, track, typingInPlace, ui, view } from './store'
+import { advance, device, loop, pickUp, press, resetPeak, settling, tp } from './transport'
+import { clampScroll, draw, dropTarget, follow, hooks, pasteTarget, recordingTracks, rowH, showPlayhead, trackColor, zoom } from './timeline'
+import { frameDrawn, startTrail, trail } from './trail'
 
 // First, so that anything that goes wrong while the window builds itself is on record.
 startTrail()
@@ -31,7 +32,7 @@ top.innerHTML = `
   <div class="group transport">
     <button class="btn" id="t-start" title="Return to start (Home)">${icon.start}</button>
     <button class="btn play" id="t-play" title="Play / stop (Space)">${icon.play}</button>
-    <button class="btn rec" id="t-rec" title="Record what the keyboards play on the instrument tracks (R). Stop, or Record again, ends the take and puts it on the timeline.">${icon.rec}</button>
+    <button class="btn rec" id="t-rec" title="Record what the keyboards play on the tracks with an instrument (R). Stop, or Record again, ends the take and puts it on the timeline.">${icon.rec}</button>
   </div>
   <span class="sep"></span>
   <div class="field edit" id="f-tempo" title="Tempo: drag, or click to type"><span class="k">Tempo</span><span class="v"></span></div>
@@ -101,11 +102,11 @@ function projectMenu(at: { x: number; y: number }) {
     'sep',
     { label: 'Save', kbd: 'Ctrl+S', action: save, disabled: !state.dirty && !!state.folder },
     { label: 'Save as…', kbd: 'Ctrl+Shift+S', action: saveAs },
-    { label: 'Import audio…', kbd: 'Ctrl+I', action: () => { const t = pasteTarget(); importPick(t.track, t.at) } },
+    { label: 'Browse for audio…', kbd: 'Ctrl+I', action: browseSelected },
     { label: 'Export…', kbd: 'Ctrl+Shift+E', action: () => openExport() },
     'sep',
-    { label: 'Undo', small: state.undo ?? 'nothing', action: () => run('undo'), disabled: !state.undo },
-    { label: 'Redo', small: state.redo ?? 'nothing', action: () => run('redo'), disabled: !state.redo },
+    { label: 'Undo', small: state.undo ?? 'nothing', action: undo, disabled: !state.undo },
+    { label: 'Redo', small: state.redo ?? 'nothing', action: redo, disabled: !state.redo },
     { label: 'History', action: () => { run('history'); selectTab('console') } },
     'sep',
     { label: 'Layout…', kbd: 'Ctrl+Shift+L', action: () => openSettings('Appearance') },
@@ -120,20 +121,37 @@ if (inTauri) {
     const w = getCurrentWindow()
     let asking = false
     w.onCloseRequested(async (ev) => {
-      if (!state.dirty) return
       ev.preventDefault()
-      if (asking) return
+      // The question is there already. If it is not, what it led to hangs, and it is asked again.
+      if (asking && layerOpen()) return
       asking = true
-      const go = await confirmUnsaved()
-      asking = false
-      if (go) await w.destroy()
+      try {
+        await stopExport()
+        if (!(await confirmUnsaved())) return
+        if (state.dirty || imports.busy()) {
+          // "Don't save" means it: without this the next start brought the changes back, as after a
+          // crash. An engine that does not answer does not keep the window open: then they come back.
+          trail('did', 'closing without saving')
+          await atMost(5000, run('project.new --discard', { quiet: true }))
+        }
+        await w.destroy()
+      } finally {
+        asking = false
+      }
     })
   })
 }
 
-$('#t-start').onclick = () => { tp.pos = 0; changed() }
-el.play.onclick = togglePlay
-el.rec.onclick = toggleRecord
+/** To the start of the song, and show it. During a take the position is the take's clock. */
+function toStart() {
+  if (tp.recording) return
+  tp.pos = 0
+  showPlayhead()
+  changed()
+}
+$('#t-start').onclick = toStart
+el.play.onclick = () => press('play')
+el.rec.onclick = () => press('record')
 $('.headroom').onclick = () => { resetPeak(); changed() }
 $('#device').onclick = () => openSettings('Audio')
 $('#gear').onclick = () => openSettings()
@@ -155,10 +173,10 @@ $('#f-sig').onclick = (e) => {
 const rows = $('#header-rows')
 $('#headers').insertAdjacentHTML('afterbegin', `<div class="ruler-label"><span>Tracks <span id="track-count"></span></span><button class="snap-btn" id="snap" title="Grid for moving and trimming clips. Hold Alt while dragging to ignore it."></button></div>`)
 const SNAPS: [string, number][] = [['Bar', -1], ['Beat', 1], ['1/8', 0.5], ['1/16', 0.25], ['Off', 0]]
-const snapLabel = () => (ui.snap === bpb() ? 'Bar' : SNAPS.find(([, v]) => v === ui.snap)?.[0] ?? `${ui.snap}`)
+const snapLabel = () => SNAPS.find(([, v]) => v === ui.snap)?.[0] ?? `${ui.snap}`
 $('#snap').onclick = (e) => {
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
-  menu({ x: r.left, y: r.bottom + 4 }, SNAPS.map(([label, v]) => ({ label: `Snap: ${label}`, action: () => { ui.snap = v < 0 ? bpb() : v; changed() } })))
+  menu({ x: r.left, y: r.bottom + 4 }, SNAPS.map(([label, v]) => ({ label: `Snap: ${label}`, on: v === ui.snap, action: () => { ui.snap = v; changed() } })))
 }
 
 function renderHeaders() {
@@ -169,7 +187,7 @@ function renderHeaders() {
     <div class="track ${t.id === ui.selTrack ? 'sel' : ''}" data-id="${t.id}" style="--c:${trackColor(t.id)}">
       <div class="color"></div>
       <div class="body">
-        <div class="row1"><span class="kind" title="${t.kind === 'instrument' ? 'Instrument track' : inputsOf(t) ? 'Audio track hearing an input' : 'Audio track'}">${t.kind === 'instrument' ? icon.keys : inputsOf(t) ? icon.mic : icon.wave}</span><span class="tname">${esc(t.name)}</span>${t.kind === 'instrument' ? instHtml(t) : inputHtml(t)}</div>
+        <div class="row1"><span class="kind" title="${t.instrument ? 'A track with an instrument' : inputsOf(t) ? 'A track hearing an input' : 'A track'}">${t.instrument ? icon.keys : inputsOf(t) ? icon.mic : icon.wave}</span><span class="tname">${esc(t.name)}</span>${inputHtml(t)}${instHtml(t)}<button class="tbtn opt" title="Options: browse for audio, an input, an instrument">${icon.wrench}</button></div>
         <div class="row2">
           <button class="tbtn m ${t.mute ? 'on' : ''}" title="Mute (M)">M</button>
           <button class="tbtn s ${t.solo ? 'on' : ''}" title="Solo (S)">S</button>
@@ -178,49 +196,69 @@ function renderHeaders() {
           <button class="tbtn fx ${t.effects.length ? 'on' : ''}" title="${t.effects.length ? `Effects: ${t.effects.map(fxLabel).join(', ')}` : 'Add an effect'}">FX</button>
         </div>
       </div>
-    </div>`).join('') + `<div class="add-track"><button class="btn" data-add="audio">${icon.plus} Audio</button><button class="btn" data-add="input" title="An audio track that hears input 1 of the interface live: a guitar or a microphone">${icon.plus} Input</button><button class="btn" data-add="instrument">${icon.plus} Instrument</button></div>`
+    </div>`).join('') + `<div class="add-track"><button class="btn" data-add="audio">${icon.plus} Audio</button><button class="btn" data-add="input" title="A track that hears input 1 of the interface live: a guitar or a microphone">${icon.plus} Input</button><button class="btn" data-add="instrument">${icon.plus} Instrument</button></div>`
 
   rows.querySelectorAll<HTMLElement>('.track').forEach((row) => {
     const id = +row.dataset.id!
     const t = track(id)!
     row.onpointerdown = () => { if (ui.selTrack !== id) { ui.selTrack = id; changed() } }
-    row.oncontextmenu = (e) => { e.preventDefault(); ui.selTrack = id; changed(); trackMenu(t, { x: e.clientX, y: e.clientY }) }
+    row.oncontextmenu = (e) => {
+      if (e.target instanceof Element && e.target.closest('input')) return // its own menu: copy and paste
+      e.preventDefault(); ui.selTrack = id; changed(); trackMenu(t, { x: e.clientX, y: e.clientY })
+    }
     $('.tname', row).ondblclick = () => rename(t)
     $('.m', row).onclick = (e) => { e.stopPropagation(); toggleMute(id) }
     $('.s', row).onclick = (e) => { e.stopPropagation(); toggleSolo(id) }
-    // An instrument track: its plugin, and whether the keyboards play it (D-044).
-    const ib = row.querySelector<HTMLElement>('.tinst:not(.in):not(.browse)'), kb = row.querySelector<HTMLElement>('.tbtn.k')
+    // The instrument, if it has one: a click opens its window; and whether the keyboards play it (D-044).
+    const ib = row.querySelector<HTMLElement>('.tinst.inst'), kb = row.querySelector<HTMLElement>('.tbtn.k')
     if (ib) ib.onclick = (e) => { e.stopPropagation(); instClick(t) }
     if (kb) kb.onclick = (e) => { e.stopPropagation(); toggleLive(t, e.ctrlKey || e.shiftKey) }
-    // An audio track: the input it hears live, or none (D-057).
+    // The input it hears live, if any (D-057): a click chooses another.
     const inb = row.querySelector<HTMLElement>('.tinst.in')
     if (inb) inb.onclick = (e) => { e.stopPropagation(); const r = inb.getBoundingClientRect(); menu({ x: r.left, y: r.bottom + 4 }, inputItems(t)) }
-    const bb = row.querySelector<HTMLElement>('.tinst.browse')
-    if (bb) bb.onclick = (e) => { e.stopPropagation(); void importPick(t.id, trackEnd(t.id), true) }
+    // Its options (D-060, his word 2026-12-05: "an 'Options' dropdown that every track should have").
+    $('.opt', row).onclick = (e) => { e.stopPropagation(); const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); menu({ x: r.left, y: r.bottom + 4 }, trackOptions(t)) }
     // Effects from the track itself (asked for 2026-11-26); pan is on the mixer strip.
     $('.fx', row).onclick = (e) => { e.stopPropagation(); const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); fxMenu(id, { x: r.left, y: r.bottom + 4 }) }
     const g = $('.gain', row), hf = $('.hfader', row)
     // The slider is the mixer's fader lying down: the same law, the same command, calm to drag.
     faderDrag(hf, 'x', () => t.gain_db, (db) => { hf.style.setProperty('--p', String(dbToPos(db))); g.textContent = `${fmtDb(db)} dB` }, (db) => `track.gain #${id} ${db}`)
     // The number: drag it up or down, or click it and type the exact value.
-    dragNumber(g, () => t.gain_db, { min: -60, max: 24, perPx: 0.1, step: 0.1, reset: 0, preview: (v) => (g.textContent = `${fmtDb(v)} dB`), commit: (v) => run(`track.gain #${id} ${+v.toFixed(1)}`), live: (v) => `track.gain #${id} ${+v.toFixed(1)}`,
+    dragNumber(g, () => t.gain_db, { min: -60, max: 24, perPx: 0.1, step: 0.1, reset: 0, preview: (v) => (g.textContent = `${fmtDb(v)} dB`), commit: (v) => run(`track.gain #${id} ${+v.toFixed(6)}`), live: (v) => `track.gain #${id} ${v}`,
       click: () => inlineEdit(g, fmtDb(t.gain_db), (v) => run(`track.gain #${id} ${q(v.replace(/\s*db$/i, ''))}`)) })
   })
   rows.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((b) => (b.onclick = () => addTrack(b.dataset.add as 'audio' | 'input' | 'instrument')))
 }
 
-/** An audio track's button: "Browse" for a file (his word, 2026-12-05: "Audio shouldn't have 'No
- *  input' it should just have 'Browse'"), or, on a track that hears an input (D-057), that input. */
+/** The input button of a track that hears one (D-057); nothing otherwise, as Browse, inputs and
+ *  instruments are in the track's options (D-060). Red when the input cannot be heard. */
 function inputHtml(t: Track): string {
-  if (!inputsOf(t)) return `<button class="tinst browse" title="Add an audio file to this track, after its last clip. An input is chosen from the track's right-click menu">Browse</button>`
-  return `<button class="tinst in on" title="${esc(inputTitle(t))}">${esc(inputLabel(t))}</button>`
+  if (!inputsOf(t)) return ''
+  return `<button class="tinst in on ${ins.trouble ? 'bad' : ''}" title="${esc(inputTitle(t))}">${esc(inputLabel(t))}</button>`
 }
 
-/** The instrument and keyboard buttons of an instrument track's header. */
+/** The instrument and keyboard buttons of a track with an instrument, or with one on its way
+ *  (D-044); nothing otherwise. */
 function instHtml(t: Track): string {
-  const b = instButton(t), k = keyButton(t)
-  return `<button class="tinst ${b.cls}" title="${esc(b.title)}">${esc(b.label)}</button>`
-    + (t.instrument ? `<button class="tbtn k ${k.on ? 'on' : ''} ${k.on && inst.hit ? 'hit' : ''}" title="${esc(k.title)}">${icon.keys}</button>` : '')
+  const b = instButton(t)
+  if (!b) return ''
+  const k = keyButton(t)
+  return `<button class="tinst inst ${b.cls}" title="${esc(b.title)}"><span>${esc(b.label)}</span>${b.sound ? `<em>${esc(b.sound)}</em>` : ''}</button>` + (!t.instrument ? '' :
+    `<button class="tbtn k ${k.on ? 'on' : ''} ${k.on && inst.hit ? 'hit' : ''}" title="${esc(k.title)}">${icon.keys}</button>`)
+}
+
+/** A track's options: its wrench, and the lower half of its right-click menu (D-060, his word
+ *  2026-12-05: "A track is a track, adjustable"). Any track takes audio files, an input and an
+ *  instrument, and can have all three. */
+function trackOptions(t: Track): Item[] {
+  void lookForInstruments()
+  return [
+    { label: 'Browse for audio…', small: 'after its last clip', action: () => void importPick(t.id, trackEnd(t.id), true) },
+    { head: 'Input' },
+    ...inputItems(t),
+    ...(inputsOf(t) ? [{ label: 'Remove input', small: 'stop hearing it', action: () => run(`track.source #${t.id} none`) }] : []),
+    ...instrumentItems(t),
+  ]
 }
 
 function trackMenu(t: Track, at: { x: number; y: number }) {
@@ -229,33 +267,42 @@ function trackMenu(t: Track, at: { x: number; y: number }) {
     { label: 'Rename', kbd: 'F2', action: () => rename(t) },
     { label: 'Move up', action: () => run(`track.move #${t.id} ${i}`), disabled: i === 0 },
     { label: 'Move down', action: () => run(`track.move #${t.id} ${i + 2}`), disabled: i === n - 1 },
-    { label: 'Import audio at playhead…', kbd: 'Ctrl+I', action: () => importPick(t.id, pasteTarget().at) },
     { label: 'Effects…', action: () => fxMenu(t.id, at) },
-    // The instrument's own lines, in this one menu (Dzyan, 2026-11-28: one click, one meaning).
-    ...(t.kind === 'instrument' ? ['sep', ...instItems(t)] as Item[] : []),
-    ...(t.kind === 'audio' ? ['sep', ...inputItems(t)] as Item[] : []),
     'sep',
-    { label: 'Remove track', kbd: 'Ctrl+Del', danger: true, action: () => run(`track.remove #${t.id}`) },
+    ...trackOptions(t),
+    'sep',
+    { label: 'Remove track', kbd: 'Ctrl+Del', danger: true, action: () => removeTrack(t.id) },
   ])
 }
 
+const removeTrack = (id: number | null) => edits.do(async () => { if (track(id)) await run(`track.remove #${id}`) })
+
 function rename(t: { id: number; name: string }) {
+  ensureVisible(t.id)
+  view.redraw()
   const nameEl = rows.querySelector<HTMLElement>(`.track[data-id="${t.id}"] .tname`)
-  if (nameEl) inlineEdit(nameEl, t.name, (v) => run(`track.rename #${t.id} ${q(v)}`))
+  if (nameEl) inlineEdit(nameEl, t.name, (v) => run(`track.rename #${t.id} ${q(v)}`), true)
 }
 
+let adding = false
 async function addTrack(kind: 'audio' | 'input' | 'instrument') {
+  if (adding) return // a double click is one track
+  adding = true
+  try { await addOne(kind) } finally { adding = false }
+}
+async function addOne(kind: 'audio' | 'input' | 'instrument') {
   const base = kind === 'audio' ? 'Audio' : kind === 'input' ? 'Input' : 'Instrument'
   let k = state.project.tracks.length + 1
   while (state.project.tracks.some((t) => t.name === `${base} ${k}`)) k++
-  // An input track (D-057) is an audio track that hears input 1 from the start.
-  const r = await run(`track.add ${q(`${base} ${k}`)} --kind ${kind === 'instrument' ? 'instrument' : 'audio'}${kind === 'input' ? ' --input 1' : ''}`)
+  // Every track is the same kind of thing (D-060); the three buttons are shortcuts that start one
+  // with a file, with input 1 (D-057) or with an instrument.
+  const r = await run(`track.add ${q(`${base} ${k}`)}${kind === 'input' ? ' --input 1' : ''}`)
   if (r[0]?.ok) {
     const t = state.project.tracks.at(-1)
     if (t) { ui.selTrack = t.id; ensureVisible(t.id); changed() }
-    // An instrument track is no use without an instrument: ask for it straight away.
-    if (t && kind === 'instrument') void openInstrumentPicker(t)
-    // An audio track: straight to the file browser (his word, 2026-12-05).
+    // The instrument, straight away; but not in place of something opened in the meantime.
+    if (t && kind === 'instrument' && !layerOpen()) void openInstrumentPicker(t)
+    // A file, straight away (his word, 2026-12-05).
     if (t && kind === 'audio') void importPick(t.id, 0, true)
   }
 }
@@ -270,60 +317,78 @@ function ensureVisible(id: number) {
 }
 
 $('#headers').addEventListener('wheel', (e) => { e.preventDefault(); ui.scrollY += e.deltaY; clampScroll(); redraw() }, { passive: false })
+// The browser moves this list by itself, to show the button that Tab has come to: the lanes go along.
+// Until 2026-12-23 every track then stood beside another one's lane.
+$('#headers').addEventListener('scroll', () => {
+  const box = $('#headers')
+  if (!box.scrollTop) return
+  ui.scrollY += box.scrollTop
+  box.scrollTop = 0
+  clampScroll(); redraw()
+})
 view.redraw = () => { rows.style.transform = `translateY(${-ui.scrollY}px)`; draw(); updateReadouts() }
 
 // ------------------------------------------------------------------ clip editing (all real engine commands)
+// One after another (`edits`), each on what is selected by then: Ctrl+D twice copies the copy, and
+// Delete right after it takes the copy away again. Until 2026-12-22 a quick second key worked on
+// what the first had found.
 const selIds = () => [...ui.selClips].filter((i) => clip(i))
-async function runSelecting(line: string) {
-  const r = await run(line)
+async function runSelecting(line: string, handles?: string[]) {
+  const r = await run(line, { handles })
   const made = created(r)
   if (made.length) { selectClips(made); changed() }
+  return r.at(-1)
 }
-function copyClips() { const s = selIds(); if (s.length) run(`edit.copy ${ids(s)}`) }
-function cutClips() { const s = selIds(); if (s.length) { run(`edit.cut ${ids(s)}`); selectClips([]) } }
-function pasteClips(trackId?: number | null, at?: number) {
+const onClips = (work: (list: string, all: number[]) => Promise<unknown>) => edits.do(async () => { const s = selIds(); if (s.length) await work(ids(s), s) })
+const undo = () => edits.do(() => run('undo'))
+const redo = () => edits.do(() => run('redo'))
+const copyClips = () => onClips((s) => run(`edit.copy ${s}`))
+// What is gone leaves the selection by itself (`onChange` below); what was clicked meanwhile stays in it.
+const cutClips = () => onClips((s) => run(`edit.cut ${s}`))
+const deleteClips = () => onClips((s) => run(`clip.remove ${s}`))
+const duplicateClips = () => onClips((s) => runSelecting(`clip.copy ${s}`))
+const pasteClips = (trackId?: number | null, at?: number) => edits.do(async () => {
   const t = pasteTarget()
   const tr = trackId ?? t.track
   if (tr == null) return toast('info', 'Add a track first')
-  runSelecting(`edit.paste #${tr} ${at ?? t.at}`)
-}
-function duplicateClips() { const s = selIds(); if (s.length) runSelecting(`clip.copy ${ids(s)}`) }
-function deleteClips() { const s = selIds(); if (s.length) { run(`clip.remove ${ids(s)}`); selectClips([]) } }
-function splitClips() {
+  const line = `edit.paste #${tr} ${at ?? t.at}`, r = await runSelecting(line, ['E5017'])
+  if (r?.code !== 'E5017') return
+  // Copied in a project at another rate: the same question as for a file.
+  const { rate, seconds } = rateIn(r), project = projectNo
+  await layerFree()
+  if (project === projectNo && await askConvert([['The copied audio', rate, seconds]], state.project.sample_rate, 'import') === 'convert' && project === projectNo) await runSelecting(`${line} --convert`)
+})
+const splitClips = () => edits.do(async () => {
   if (ui.range) return splitRange()
   const at = Math.round(tp.pos * PPQ)
   let s = selIds()
   if (!s.length) s = state.project.clips.filter((c) => c.track === ui.selTrack && c.start < at && c.start + c.length > at).map((c) => c.id)
   if (!s.length) return toast('info', 'Nothing to split', 'Put the playhead over a clip, select it, then Ctrl+E.')
-  runSelecting(`clip.split ${ids(s)} ${beats(at)}`)
-}
-function nudge(dir: number, bar: boolean) {
-  const s = selIds()
-  if (!s.length) return false
-  const step = bar ? bpb() : ui.snap || 0.25
-  const first = Math.min(...s.map((i) => clip(i)!.start)) / PPQ
-  const by = Math.max(dir * step, -first)
-  if (by) run(`clip.move ${ids(s)} --by ${+by.toFixed(6)}`)
-  return true
-}
+  await runSelecting(`clip.split ${ids(s)} ${beats(at)}`)
+})
+const nudge = (dir: number, bar: boolean) => onClips(async (s, all) => {
+  const first = all.reduce((m, i) => Math.min(m, clip(i)!.start), Infinity)
+  const by = Math.max(Math.round(dir * (bar ? bpb() : grid() || 0.25) * PPQ), -first)
+  if (by) await run(`clip.move ${s} --by ${beats(by)}`)
+})
 function renameClip(c: Clip) {
   textPrompt('Rename clip', c.name, (name) => run(`clip.rename #${c.id} ${q(name)}`))
 }
 
 // ------------------------------------------------------------------ the marked part (D-045)
 const rangeLine = (cmd: string, extra = '') => {
-  const r = ui.range!
-  return `${cmd} ${r.tracks.map((t) => `#${t}`).join(',')} ${+r.start.toFixed(6)} ${+r.end.toFixed(6)}${extra}`
+  const r = ui.range!, at = (b: number) => beats(Math.round(b * PPQ))
+  return `${cmd} ${r.tracks.map((t) => `#${t}`).join(',')} ${at(r.start)} ${at(r.end)}${extra}`
 }
 async function splitRange() {
   if (!ui.range) return
   const last = (await run(rangeLine('range.split'))).at(-1)
   if (last?.ok) { ui.range = null; selectClips(last.data.inside ?? []); changed() }
 }
-async function deleteRange() {
+const deleteRange = () => edits.do(async () => {
   if (!ui.range) return
   if ((await run(rangeLine('range.delete'))).at(-1)?.ok) { ui.range = null; changed() }
-}
+})
 /** Whether an audio clip on the marked tracks starts (in) or ends (out) inside the marked part. */
 function rangeFades(side: 'in' | 'out'): boolean {
   const r = ui.range
@@ -337,7 +402,7 @@ hooks.rangeMenu = (at) => {
   if (!ui.range) return
   const fin = rangeFades('in'), fout = rangeFades('out')
   menu(at, [
-    { label: 'Split into its own clip', kbd: 'Ctrl+E', action: splitRange },
+    { label: 'Split into its own clip', kbd: 'Ctrl+E', action: splitClips },
     { label: 'Fade in over it', action: () => run(rangeLine('range.fade', ' in')), disabled: !fin, small: fin ? undefined : "Mark from before a clip's start" },
     { label: 'Fade out over it', action: () => run(rangeLine('range.fade', ' out')), disabled: !fout, small: fout ? undefined : "Mark to past a clip's end" },
     { label: 'Export it…', action: () => openExport('marked') },
@@ -374,68 +439,90 @@ hooks.emptyMenu = (trackId, at, pos) => {
   menu(pos, [
     { label: 'Paste here', kbd: 'Ctrl+V', action: () => pasteClips(trackId, at) },
     { label: 'Import audio here…', kbd: 'Ctrl+I', action: () => importPick(trackId, at) },
-    ...(t?.kind === 'instrument' ? [{ label: 'New MIDI clip here', action: () => runSelecting(`clip.add #${t.id} ${Math.floor(at / bpb()) * bpb()} ${bpb()}`) }] : []),
+    ...(t ? [{ label: 'New MIDI clip here', action: () => runSelecting(`clip.add #${t.id} ${Math.floor(at / bpb()) * bpb()} ${bpb()}`) }] : []),
     { label: 'Select all clips', kbd: 'Ctrl+A', action: () => { selectClips(state.project.clips.map((c) => c.id)); changed() } },
   ])
 }
 
 // ------------------------------------------------------------------ audio import
-/** Import files and place them at `at`: the first on `trackId` if that is an audio track, every
- *  other one on a new audio track named after its file. Files are used where they are, never
- *  copied (D-049), so a project that was never saved takes them too. */
 /** Import files. `after`: onto this track, each file after the track's last clip (Browse, his
  *  word 2026-12-05: "Subsequent browse selections on that track should always put the file in front
- *  of the previous"). Otherwise at `at`, and a file that would overlap gets a track of its own. */
-async function importFiles(paths: string[], trackId: number | null, at: number, after = false) {
-  if (!paths.length) return
-  let target = track(trackId)?.kind === 'audio' ? trackId : null
-  const made: number[] = []
+ *  of the previous"). Otherwise the first at `at` on this track, and every other one, and any that
+ *  would overlap, on a new track named after its file. Files are used where they are, never copied
+ *  (D-049), so a project that was never saved takes them too. One that cannot be read is left out
+ *  and named at the end; it does not keep the others out (2026-12-22). A second lot waits for the
+ *  first, so the two do not take the same place. */
+const importFiles = (paths: string[], trackId: number | null, at: number, after = false) => {
+  const project = projectNo
+  return imports.do(() => importNow(paths, trackId, at, after, () => project !== projectNo))
+}
+async function importNow(paths: string[], trackId: number | null, at: number, after: boolean, gone: () => boolean) {
+  let target = track(trackId) ? trackId : null, done = 0
+  const made: number[] = [], bad: string[] = []
   // Once the person has agreed to convert, the rest of the files in this drop are converted too.
   let convert = false
   for (const path of paths) {
-    let [imp] = await run(`audio.import ${q(path)}${convert ? ' --convert' : ''}`, { handles: ['E5017'] })
-    if (imp && !imp.ok && imp.code === 'E5017') {
-      // A file at another rate: ask, instead of refusing it. Its rate is in the message.
-      const rate = +(imp.message?.match(/is (\d+) Hz/)?.[1] ?? 0), secs = +(imp.message?.match(/([\d.]+) s long/)?.[1] ?? 0)
-      const name = path.split(/[\\/]/).pop() ?? path
+    if (gone()) break // another project is there, or on its way: these were not for it
+    let [imp] = await run(`audio.import ${q(path)}${convert ? ' --convert' : ''}`, { handles: 'all' })
+    if (imp?.code === 'E5017') {
+      // A file at another rate: ask, instead of refusing it. Not in place of what is open just now.
+      const { rate, seconds } = rateIn(imp)
       const audioClips = state.project.clips.some((c) => c.content.kind === 'audio' && c.content.frames)
-      const answer = await askConvert([[name, rate, secs]], state.project.sample_rate, 'import', !audioClips)
-      if (answer === 'project') {
-        if (!(await run(`project.rate ${rate}`))[0]?.ok) break
-        ;[imp] = await run(`audio.import ${q(path)}`)
-      } else if (answer === 'convert') {
-        convert = true
-        ;[imp] = await run(`audio.import ${q(path)} --convert`)
-      } else break
+      await layerFree()
+      const answer = gone() ? null : await askConvert([[fileName(path), rate, seconds]], state.project.sample_rate, 'import', !audioClips)
+      if (gone() || !answer || (answer === 'project' && !(await run(`project.rate ${rate}`))[0]?.ok)) break
+      convert ||= answer === 'convert'
+      ;[imp] = await run(`audio.import ${q(path)}${convert ? ' --convert' : ''}`, { handles: 'all' })
     }
-    if (!imp?.ok) break
-    const converted = imp.data?.converted === true
+    if (gone()) break
+    done++
+    const refuse = (why: string) => bad.push(`${fileName(path)}: ${why}`)
+    if (!imp?.ok) { refuse(imp ? `${imp.title}. ${imp.message} (${imp.code})` : 'no answer'); continue }
+    // Four channels are an impulse response, which the reverb takes and a clip does not. The engine
+    // says so (E5012) only to a track, and none is made for a file that is refused.
+    if (imp.data.channels > 2) {
+      const why = `it has ${imp.data.channels} channels; a clip has one or two`
+      note('E5012', `${fileName(path)}: ${why}`)
+      refuse(`${why} (E5012)`)
+      continue
+    }
+    const converted = imp.data.converted === true
+    // The track can be gone by now: removed meanwhile, or of the project before this one, chosen in
+    // the moment before the new one showed (2026-12-23). The file gets one of its own.
+    if (target !== null && !track(target)) target = null
     if (after && target !== null) at = trackEnd(target)
     // Never stack a file on top of audio already there: use a new track instead.
     const p = state.project, lenBeats = imp.data.frames / ((imp.data.rate * 60) / p.tempo_bpm)
     if (target !== null && p.clips.some((c) => c.track === target && c.start / PPQ < at + lenBeats && (c.start + c.length) / PPQ > at)) target = null
     if (target === null) {
-      const [added] = await run(`track.add ${q(String(imp.data.name).replace(/\.\w+$/, ''))} --kind audio`)
-      if (!added?.ok) break
+      // A file's name can be longer than a track's may be.
+      const [added] = await run(`track.add ${q([...String(imp.data.name).replace(/\.\w+$/, '')].slice(0, 100).join('').trim() || 'Audio')}`)
+      if (gone() || !added?.ok) break
       target = added.data.id
     }
-    made.push(...created(await run(`clip.place #${target} ${at} ${q(imp.data.source)}${converted ? ' --convert' : ''}`)))
+    const [placed] = await run(`clip.place #${target} ${beats(Math.round(at * PPQ))} ${q(imp.data.source)}${converted ? ' --convert' : ''}`, { handles: 'all' })
+    if (placed?.ok) made.push(...created([placed]))
+    else if (!gone()) refuse(placed ? `${placed.message} (${placed.code})` : 'no answer')
     if (!after) target = null
   }
+  const left = paths.length - done
+  if (left && paths.length > 1) toast('info', 'The import was stopped', `${left} of ${paths.length} files ${left === 1 ? 'was' : 'were'} left out.`)
+  if (gone()) return
   if (made.length) { selectClips(made); changed() }
+  if (bad.length) toast('error', bad.length === 1 ? 'A file could not be imported' : `${bad.length} of ${paths.length} files could not be imported`, bad.slice(0, 3).join(' ') + (bad.length > 3 ? ' The console names the rest.' : ''))
 }
 
 /** A clip's file is not where the project says (D-049): the system's picker, to show where it
  *  is now. The engine looks beside it for the project's other missing files. */
 async function findMissing(source: string) {
-  const [file] = await pickFiles(`Where is ${fileName(source)} now?`)
+  const [file] = await pickFiles(`Where is ${fileName(source)} now?`, parentOf(source))
   if (!file) return
   const [r] = await run(`audio.locate ${q(source)} ${q(file)}`)
   if (r?.ok) toast('info', r.text?.split('\n')[0] ?? 'Found', r.text?.split('\n')[1] ?? '')
 }
 
-/** Import (Ctrl+I, the menus, the button on an empty audio track): straight to the system's file
- *  picker. Before 2026-11-26 it asked for a path to be typed. */
+/** Browse for audio (Ctrl+I, the menus, + Audio): straight to the system's file picker. Before
+ *  2026-11-26 it asked for a path to be typed. */
 async function importPick(trackId: number | null, at: number, after = false) {
   const files = await pickFiles('Import audio')
   if (files.length) await importFiles(files, trackId, at, after)
@@ -444,7 +531,12 @@ async function importPick(trackId: number | null, at: number, after = false) {
 function trackEnd(id: number): number {
   return Math.max(0, ...state.project.clips.filter((c) => c.track === id).map((c) => (c.start + c.length) / PPQ))
 }
-hooks.addAudio = (trackId) => importPick(trackId, trackEnd(trackId), true)
+/** Browse from the project menu or Ctrl+I: onto the selected track, after its last clip, like the
+ *  track's own Browse; with no track selected, onto a new track. */
+function browseSelected() {
+  const t = track(ui.selTrack)
+  void importPick(t ? t.id : null, t ? trackEnd(t.id) : 0, !!t)
+}
 
 /** The FX button on a track: its effects, and adding one. Straight to the picker when it has none. */
 function fxMenu(trackId: number, at: { x: number; y: number }) {
@@ -461,11 +553,21 @@ function fxMenu(trackId: number, at: { x: number; y: number }) {
 // Files dropped on the window (Tauri gives real paths; a plain browser does not).
 if (inTauri) {
   import('@tauri-apps/api/webview').then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent((ev) => {
-    if (ev.payload.type !== 'drop') return
-    const dpr = devicePixelRatio || 1
-    const t = dropTarget(ev.payload.position.x / dpr, ev.payload.position.y / dpr)
-    importFiles(ev.payload.paths, t.track, t.at)
+    if (ev.payload.type === 'drop') void dropped(ev.payload.paths, ev.payload.position)
   }))
+}
+async function dropped(paths: string[], pos: { x: number; y: number }) {
+  if (layerOpen()) return toast('info', 'Not imported', 'Close the open dialog first, then drop the files again.')
+  if (opening()) return toast('info', 'Not imported', 'Another project is opening. Drop the files again once it is there.')
+  const dpr = devicePixelRatio || 1
+  const t = dropTarget(pos.x / dpr, pos.y / dpr)
+  // A project is opened, not imported (2026-12-22).
+  const songs = paths.filter((p) => /\.crucible$/i.test(p))
+  if (songs.length && songs.length === paths.length) { if (await confirmUnsaved()) await openFile(songs[0]) }
+  else {
+    if (songs.length) toast('info', 'The project was left out', 'Drop a Crucible project on its own to open it.')
+    await importFiles(paths.filter((p) => !songs.includes(p)), t.track, t.at)
+  }
 }
 
 // ------------------------------------------------------------------ frames: resize and hide (frames.ts)
@@ -474,17 +576,7 @@ setUpFrames()
 // ------------------------------------------------------------------ transport loop
 // The draw loop runs only while something moves: playing, or meters falling back after stop.
 let last = 0, looping = false
-async function togglePlay() {
-  await transportToggle()
-  changed()
-  startLoop()
-}
-async function toggleRecord() {
-  await transportRecord()
-  changed()
-  startLoop()
-}
-function startLoop() {
+loop.start = () => {
   if (looping) return
   looping = true
   last = performance.now()
@@ -492,11 +584,13 @@ function startLoop() {
 }
 // Frame cost, measured: the budget is 8 ms of work per frame (01-vision-and-priorities.md).
 export const perf = { frames: 0, totalMs: 0, worstMs: 0 }
+let rolling = false
 function frame(now: number) {
   const t0 = performance.now()
   const dt = Math.min(0.1, (now - last) / 1000)
   last = now
   advance(dt)
+  if (tp.playing !== rolling) { rolling = tp.playing; if (rolling) showPlayhead() }
   if (tp.playing) follow()
   if (tp.recording) recordingTracks.ids = [...inst.byTrack.values()].filter((i) => i.state === 'loaded' && i.live).map((i) => i.track)
   draw(); drawMeters(); updateReadouts()
@@ -506,18 +600,31 @@ function frame(now: number) {
   if (settling()) requestAnimationFrame(frame)
   else looping = false
 }
-if (import.meta.env.DEV) Object.assign(window, { __crucible: { perf, draw, drawMeters, state: () => state, ui, tp, run, changed, flush, advance, togglePlay } })
+// What the window holds, from outside: for its tests (tools/gui-*.ts) and for looking into a problem.
+Object.assign(window, { __crucible: { perf, draw, drawMeters, state: () => state, ui, tp, run, edits, imports, changed, flush, advance, press } })
 
 // ------------------------------------------------------------------ render on change
+// Delete and the arrows act where the last press among notes or clips was: in the piano roll, or on
+// the timeline, which says so itself. Play, a tab or a track's button leaves that as it is: the note is
+// still lit, and Delete took the clip that holds it instead (2026-12-23).
+addEventListener('pointerdown', (e) => {
+  if (ui.tab === 'piano' && e.target instanceof Element && e.target.closest('#panel-body')) ui.focus = 'piano'
+}, true)
+const inPiano = () => ui.focus === 'piano' && ui.tab === 'piano' && ui.panelOpen
+
 onChange(() => {
   if (ui.selTrack !== null && !track(ui.selTrack)) ui.selTrack = null
+  // A track removed takes its part of the mark with it.
+  const marked = ui.range?.tracks.filter(track)
+  if (ui.range && marked!.length < ui.range.tracks.length) ui.range = marked!.length ? { ...ui.range, tracks: marked! } : null
   if ([...ui.selClips].some((i) => !clip(i))) selectClips([...ui.selClips].filter((i) => clip(i)))
   if (ui.selClip !== null && !clip(ui.selClip)) ui.selClip = null
   clampScroll()
   rows.style.transform = `translateY(${-ui.scrollY}px)`
   // With a mouse button held, only the canvas is redrawn. Rebuilding the page now would replace
-  // the element being clicked or dragged; it is rebuilt when the button is released.
-  if (pointerHeld()) { owe(); draw(); return }
+  // the element being clicked or dragged; it is rebuilt when the button is released. The same
+  // while a name or a number is typed in its place.
+  if (pointerHeld() || typingInPlace()) { owe(); draw(); return }
   updateTop()
   renderHeaders()
   renderTabs()
@@ -526,57 +633,105 @@ onChange(() => {
 })
 
 // ------------------------------------------------------------------ keyboard
+// The browser inside the window has keys and a menu of its own: reload, print, find, back. In a DAW
+// they only do harm: F5 in a take loaded the whole window afresh (2026-12-22). Text fields and the
+// console keep the menu, for copy and paste.
+if (inTauri) addEventListener('contextmenu', (e) => {
+  if (!(e.target instanceof Element && e.target.closest('input, textarea, .console .out'))) e.preventDefault()
+})
+/** With Ctrl: Save, Open, New, Import, Export, Settings. They work while something is typed on the
+ *  page as well: Ctrl+S in the tempo box or the console used to do nothing (2026-12-23). */
+function fileKey(e: KeyboardEvent): (() => unknown) | null {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return null
+  switch (e.key.toLowerCase()) {
+    case 's': return e.shiftKey ? saveAs : save
+    case 'o': return openProject
+    case 'n': return newProject
+    case 'i': return browseSelected
+    case 'e': return e.shiftKey ? () => openExport() : null
+    case ',': return () => openSettings()
+  }
+  return null
+}
+const BROWSER_KEYS = new Set(['F3', 'F5', 'F7', 'BrowserBack', 'BrowserForward', 'BrowserRefresh', 'BrowserSearch', 'BrowserHome'])
+// Heard before anything else: a text field keeps its keys to itself, and F5 in the console did it too.
 addEventListener('keydown', (e) => {
-  // F9 marks the moment in the log. It works everywhere, also while typing or in a dialog.
-  if (e.key === 'F9' && !e.repeat) { e.preventDefault(); return markPrompt() }
-  if (e.target instanceof Element && e.target.matches('input, select, textarea')) return
-  if (e.key === 'Escape' && layerOpen()) return closeLayer()
-  if (layerOpen()) return
   const ctrl = e.ctrlKey || e.metaKey
-  const sel = ui.selTrack
+  if (inTauri && (BROWSER_KEYS.has(e.key) || (e.altKey && /^Arrow(Left|Right)$/.test(e.key)) || (ctrl && /^[a-z0-9]$/i.test(e.key) && !'acvxyz'.includes(e.key.toLowerCase())))) e.preventDefault()
+  // F9 marks the moment in the log. It works everywhere, also while typing or in a dialog.
+  if (e.key === 'F9') { e.preventDefault(); if (!e.repeat) markPrompt() }
+  const file = !layerOpen() && !opening() && e.target instanceof HTMLElement && e.target.matches('input, select, textarea') ? fileKey(e) : null
+  if (file) {
+    e.preventDefault(); e.stopPropagation()
+    if (e.repeat) return
+    ;(e.target as HTMLElement).blur() // what was typed is taken first
+    void file()
+  }
+}, true)
+
+/** A held key repeats thirty times a second. For the few that may, the next repeat waits until
+ *  the last one's command is done, so nothing goes on after the key is let go. */
+let repeating: Promise<unknown> | null = null
+function steady(e: KeyboardEvent, f: () => Promise<unknown>) {
+  e.preventDefault()
+  if (e.repeat && repeating) return
+  const mine = f().finally(() => { if (repeating === mine) repeating = null })
+  repeating = mine
+}
+const MAY_REPEAT = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', '+', '=', '-', '_'])
+
+addEventListener('keydown', (e) => {
+  const ctrl = e.ctrlKey || e.metaKey
   const k = e.key.toLowerCase()
+  if (e.key === 'F9') return
+  if (e.key === 'Escape' && layerOpen()) return closeLayer()
+  if (e.target instanceof Element && e.target.matches('input, select, textarea')) return
+  if (layerOpen() || opening()) return
+  const sel = ui.selTrack
   const handled = () => e.preventDefault()
+  // Any other key does its thing once, however long it is held: a held Space used to start and stop
+  // the song again and again (2026-12-22).
+  if (e.repeat && !MAY_REPEAT.has(e.key) && !(ctrl && (k === 'z' || k === 'y'))) { if (e.key !== 'Tab') handled(); return }
+  // While something is dragged only Play and Record work: undo or Delete would pull it out from
+  // under the pointer. (Escape takes the drag back: drag.ts.)
+  if (dragging() && !(!ctrl && [' ', 'r'].includes(k))) return handled()
   // Selected text (the Console's output, a message) is the person's to copy to the Windows
   // clipboard. Copy, cut and select-all act on clips only when no text is selected. Before
   // 2026-11-25 Ctrl+C always copied clips, so copying an error message from the Console failed.
   const text = getSelection()
   if (ctrl && (k === 'c' || k === 'x' || k === 'a') && text && !text.isCollapsed && text.toString().trim()) return
+  const file = fileKey(e)
+  if (file) { handled(); void file(); return }
   if (ctrl) {
-    if (k === 'z' && !e.shiftKey) { handled(); run('undo') }
-    else if ((k === 'z' && e.shiftKey) || k === 'y') { handled(); run('redo') }
-    else if (k === 's' && e.shiftKey) { handled(); saveAs() }
-    else if (k === 's') { handled(); save() }
-    else if (k === 'o') { handled(); openProject() }
-    else if (k === 'n') { handled(); newProject() }
-    else if (k === 'e' && e.shiftKey) { handled(); openExport() }
-    else if (k === 'i') { handled(); const t = pasteTarget(); importPick(t.track, t.at) }
+    if (k === 'z' && !e.shiftKey) steady(e, undo)
+    else if ((k === 'z' && e.shiftKey) || k === 'y') steady(e, redo)
     else if (k === 'e') { handled(); splitClips() }
     else if (k === 'c') { handled(); copyClips() }
     else if (k === 'x') { handled(); cutClips() }
     else if (k === 'v') { handled(); pasteClips() }
     else if (k === 'd') { handled(); duplicateClips() }
-    else if (k === 'a') { handled(); selectClips(state.project.clips.map((c) => c.id)); changed() }
+    else if (k === 'a') { handled(); ui.focus = 'timeline'; selectClips(state.project.clips.map((c) => c.id)); changed() }
     else if (k === 'l' && e.shiftKey) { handled(); toast('info', `Layout: ${cycleLayout().name}`) }
-    else if ((k === 'delete' || k === 'backspace') && sel) { handled(); run(`track.remove #${sel}`) }
-    else if (k === ',') { handled(); openSettings() }
+    else if (k === 'delete' || k === 'backspace') { handled(); removeTrack(ui.selTrack) }
     else if (k === 't') { handled(); addTrack(e.shiftKey ? 'audio' : 'instrument') }
     return
   }
   switch (e.key) {
-    case ' ': handled(); togglePlay(); break
-    case 'r': case 'R': handled(); toggleRecord(); break
-    case 'Home': case 'Enter': handled(); tp.pos = 0; changed(); break
+    case ' ': handled(); press('play'); break
+    case 'r': case 'R': handled(); press('record'); break
+    case 'Home': case 'Enter': handled(); toStart(); break
     case 'm': case 'M': if (sel) toggleMute(sel); break
     case 's': case 'S': if (sel) toggleSolo(sel); break
     case 'Delete': case 'Backspace':
       handled()
-      if (ui.focus === 'piano' && deleteSelectedNote()) break
+      // In the piano roll it means the note, never the clip the notes are in (2026-12-22).
+      if (inPiano()) { if (!deleteSelectedNote()) toast('info', 'No note is selected', 'Click a note, then press Del. To delete the clip, click it in the timeline first.'); break }
       if (ui.range) deleteRange()
       else if (ui.selClips.size) deleteClips()
       else if (sel) toast('info', 'Ctrl+Delete removes the track', 'Delete on its own removes selected clips.')
       break
     case 'Escape': if (ui.range) { ui.range = null; changed() } else if (ui.selClips.size) { selectClips([]); changed() } break
-    case 'ArrowLeft': case 'ArrowRight': if (nudge(e.key === 'ArrowLeft' ? -1 : 1, e.shiftKey)) handled(); break
+    case 'ArrowLeft': case 'ArrowRight': if (selIds().length && !inPiano()) steady(e, () => nudge(e.key === 'ArrowLeft' ? -1 : 1, e.shiftKey)); break
     case 'F2': if (sel) { handled(); rename(track(sel)!) } break
     case 'ArrowUp': case 'ArrowDown': {
       handled()
@@ -600,10 +755,12 @@ addEventListener('keydown', (e) => {
 async function start() {
   ui.log.push({ kind: 'help', text: `Crucible console. Connected to the engine through the ${transportName}. Type help.` })
   await run('project.state', { quiet: true })
+  await pickUp()
   await loadKinds()
   ui.selTrack = state.project.tracks[0]?.id ?? null
   watchDevices()
   watchInstruments()
+  void loadInstruments()
   watchInputs()
   document.fonts?.ready.then(() => changed()) // canvases redraw once the bundled fonts are in
   const help = await run('help', { quiet: true })
@@ -612,10 +769,8 @@ async function start() {
   if (inTauri) {
     const [asked] = await run('ui.startup_file', { quiet: true })
     const file = asked?.ok ? asked.data?.file : null
-    if (file) {
-      const r = await run(`project.open ${q(file)}`)
-      if (r.every((x) => x.ok)) { ui.selTrack = state.project.tracks[0]?.id ?? null; toast('info', r.at(-1)?.text?.split('\n')[0] ?? 'Opened'); sayMissing() }
-    }
+    // Asked, in case something was begun already while the window was starting.
+    if (file && await confirmUnsaved()) await openFile(file)
   }
   changed()
 }

@@ -7,19 +7,19 @@ import { invoke } from '@tauri-apps/api/core'
  *  sample frame has ticks of its own). Positions in the state are ticks; commands take beats. */
 export const PPQ = 9_600_000
 
-export type TrackKind = 'audio' | 'instrument'
 /** An insert effect on a track. Settings not in `params` are at the effect's default (`fx.kinds`). */
 export interface Insert { id: number; kind: string; bypass: boolean; params: Record<string, number>; file?: string; /** IR Reverb: the file's rate when chosen or agreed to; 0 or absent before format 10. */ rate?: number }
-/** The plugin on an instrument track (D-044): known by class id on every machine, never by path. */
+/** A track's instrument (D-044): known by class id on every machine, never by path. */
 export interface Instrument { class_id: string; name: string; vendor: string; version: string; state?: string }
 export interface Track {
-  id: number; name: string; kind: TrackKind; gain_db: number; pan: number; mute: boolean; solo: boolean; effects: Insert[]
+  /** Any track holds audio and MIDI clips, an input and an instrument (D-060). */
+  id: number; name: string; gain_db: number; pan: number; mute: boolean; solo: boolean; effects: Insert[]
   instrument?: Instrument
   /** Which MIDI keyboard may play the track: text its name contains. Absent: any. */
   input?: string
   /** MIDI channel 1 to 16. Absent or 0: all. */
   input_channel?: number
-  /** An audio track: the interface's inputs it hears, numbered from 1, one or two (D-057). Absent: input 1. */
+  /** The interface's inputs this track hears, numbered from 1, one or two (D-057). Absent: none. */
   sound_in?: number[]
 }
 export interface Note { pitch: number; start: number; length: number; velocity: number }
@@ -38,6 +38,8 @@ export interface State {
   project: Project; folder: string | null; /** The project's .crucible file (D-046). */ file?: string | null; dirty: boolean; undo: string | null; redo: string | null; journal: boolean; revision: number
   /** Audio files the project uses that are not where it says (D-049): their clips are red and silent. */
   missing?: string[]
+  /** How often each audio file was found changed on the disk: its outline is fetched again then. */
+  outlines?: Record<string, number>
 }
 export interface Reply { ok: boolean; command: string; text?: string; data?: any; code?: string; message?: string; title?: string; help?: string }
 export interface Result { replies: Reply[]; state: State }
@@ -64,19 +66,42 @@ export function exec(line: string): Promise<Result> {
   // click reads before its effect and can never get in the way of the command.
   const did = trailHook.take()
   if (did) queue = queue.then(() => execNow(did)).catch(() => {})
+  // Beside the queue goes what waits for a person or for other programs and not for the engine: the
+  // system's pickers, a look at the installed plugins, what every device takes, a report. Stop, the
+  // playhead and the meters go on meanwhile (2026-12-22). And F9's mark, whose moment counts.
+  if (inTauri && /^(ui\.pick_\w+|plugin\.scan|plugin\.folder|audio\.devices --probe|report|mark)\b[^;]*$/.test(line)) return ask(line)
   const next = queue.then(() => execNow(line))
   queue = next.catch(() => {})
   return next
 }
 
+async function ask(line: string): Promise<Result> {
+  const r = await invoke<{ replies: Reply[] }>('ask', { line })
+  return { replies: r.replies, state: held ?? (await exec('project.info')).state }
+}
+
+/** How far the export under way is, in frames, asked beside the queue, which the export holds.
+ *  `stop`: give it up. Null in a plain browser, which has no such way in. */
+export async function exportProgress(stop: boolean): Promise<{ done: number; total: number } | null> {
+  return inTauri ? invoke('progress', { stop }) : null
+}
+
 async function execNow(line: string): Promise<Result> {
   const since = held?.revision
   let r: { replies: Reply[]; state: Sync }
-  if (inTauri) r = await invoke('exec', { line, since: since ?? null })
-  else {
-    const res = await fetch('/__crucible', { method: 'POST', body: line, headers: since === undefined ? {} : { 'x-crucible-since': String(since) } })
-    if (!res.ok) throw new Error(await res.text())
-    r = await res.json()
+  // A command that takes a while (a big instrument loading) shows on the pointer: what is clicked
+  // meanwhile waits behind it, and until 2026-12-22 nothing said so.
+  const slow = setTimeout(() => document.documentElement.classList.add('busy'), 400)
+  try {
+    if (inTauri) r = await invoke('exec', { line, since: since ?? null })
+    else {
+      const res = await fetch('/__crucible', { method: 'POST', body: line, headers: since === undefined ? {} : { 'x-crucible-since': String(since) } })
+      if (!res.ok) throw new Error(await res.text())
+      r = await res.json()
+    }
+  } finally {
+    clearTimeout(slow)
+    document.documentElement.classList.remove('busy')
   }
   if (!r?.state?.project) throw new Error(`the engine sent no state for: ${line}`)
   const merged = merge(held, r.state)
@@ -107,10 +132,11 @@ function merge(prev: State | null, s: Sync): State | null {
   return { ...state, project: { ...state.project, clips } }
 }
 
-/** Quote a value for the command line, so names with spaces or quotes survive. */
+/** Quote a value for the command line, so names with spaces or quotes survive, and one that starts
+ *  with "--" is not taken for an option. */
 export function q(v: string | number): string {
   const s = String(v)
-  return /^[^\s;"'#]+$/.test(s) ? s : `"${s.replace(/"/g, '""')}"`
+  return /^(?!--)[^\s;"'#]+$/.test(s) ? s : `"${s.replace(/"/g, '""')}"`
 }
 
 /** Ticks to a beats argument. Eight decimals round-trip every tick exactly. */

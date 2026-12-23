@@ -26,7 +26,7 @@ fn run(e: &mut Engine, line: &str) -> Reply {
 }
 
 fn temp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("crucible-budget-{name}-{}", std::process::id()));
+    let d = crucible_diagnostics::test_folder(&format!("budget-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -87,7 +87,7 @@ fn large(dir: &Path) -> Engine {
     e
 }
 
-/// `tracks` audio tracks, each with one clip of noise, a Reverb and an Echo: a mix whose work
+/// `tracks` tracks, each with one clip of noise, a Reverb and an Echo: a mix whose work
 /// is the effects.
 fn mix(dir: &Path, tracks: usize, seconds: usize) -> Engine {
     let wav = dir.join("mix.wav");
@@ -154,7 +154,7 @@ fn budgets() {
     for hands in [0, usize::MAX] {
         crate::crew::force(hands);
         let t0 = Instant::now();
-        let r = run(&mut e, &format!("project.export \"{out}\" --bits 32f"));
+        let r = run(&mut e, &format!("project.export \"{out}\" --replace --bits 32f"));
         let wall = t0.elapsed().as_secs_f64();
         let audio_s = r.data["seconds"].as_f64().unwrap_or(seconds as f64);
         speeds.push(audio_s / wall);

@@ -1,17 +1,23 @@
 // Waveform levels for audio clips: real peaks from the engine (`audio.peaks`), fetched once per
-// file and kept for the session. A clip with no file behind it draws no waveform.
-import { exec, q, type Clip } from './engine'
-import { changed, state } from './store'
+// file, and again when the file changed on disk (`state.outlines`) or the project or its rate is
+// another. A clip with no file behind it draws no waveform.
+import { q, type Clip } from './engine'
+import { ask, changed, onProject, state } from './store'
 
 /** `data[k] * scale` is the level of the k-th slice, 1 at full scale and up to 2 (+6 dBFS) for a
  *  file that goes over; `perBeat` slices per beat of content. */
 export interface Peaks { data: ArrayLike<number>; perBeat: number; scale: number }
 
 const FRAMES_PER_PEAK = 256 // as in crucible-engine/src/audio.rs
-const cache = new Map<string, Uint8Array | 'loading' | 'failed'>()
+/** By file, for one project folder and one rate: a file inside the project is named from its folder,
+ *  and a converted one is outlined at the project's rate. Replaced as a whole when either changes, so
+ *  an answer that comes late lands in the old one. Another project starts afresh too: a file that
+ *  could not be read may be there now. */
+let cache = new Map<string, { /** The file's number in `state.outlines` then. */ no: number; data: Uint8Array | 'loading' | 'failed' }>()
+let cacheFor = ''
+onProject(() => { cache = new Map() })
 /** The byte for full scale in the outlines the engine sends (`full` in its reply). */
 let full = 127.5
-let cacheFolder: string | null = null
 
 function decode(b64: string): Uint8Array {
   const bin = atob(b64)
@@ -25,23 +31,25 @@ export function clipPeaks(c: Clip): Peaks | null {
   if (c.content.kind !== 'audio') return null
   const content = c.content
   if (!content.frames) return { data: [], perBeat: 1, scale: 1 }
-  if (state.folder !== cacheFolder) { cache.clear(); cacheFolder = state.folder }
-  const hit = cache.get(content.source)
-  const p = state.project
+  const p = state.project, key = `${p.sample_rate} ${state.folder}`
+  if (key !== cacheFor) { cache = new Map(); cacheFor = key }
+  const no = state.outlines?.[content.source] ?? 0
+  const mine = cache, hit = mine.get(content.source)
   const framesPerBeat = (p.sample_rate * 60) / p.tempo_bpm
-  if (hit instanceof Uint8Array) return { data: hit, perBeat: framesPerBeat / FRAMES_PER_PEAK, scale: 1 / full }
-  if (!hit) {
-    cache.set(content.source, 'loading')
-    exec(`audio.peaks ${q(content.source)}`)
-      .then((r) => {
-        const reply = r.replies[0]
+  if (hit?.no !== no) {
+    // Not here yet, or the file has changed since (recorded over, or put back).
+    const entry = { no, data: 'loading' as Uint8Array | 'loading' | 'failed' }
+    mine.set(content.source, entry)
+    ask(`audio.peaks ${q(content.source)}`)
+      .then((reply) => {
         if (reply?.ok && reply.data.full) full = reply.data.full
-        cache.set(content.source, reply?.ok ? decode(reply.data.peaks) : 'failed')
+        entry.data = reply?.ok ? decode(reply.data.peaks) : 'failed'
         changed()
       })
-      .catch(() => cache.set(content.source, 'failed'))
+      .catch(() => { entry.data = 'failed' })
+    return null
   }
-  return null
+  return hit.data instanceof Uint8Array ? { data: hit.data, perBeat: framesPerBeat / FRAMES_PER_PEAK, scale: 1 / full } : null
 }
 
 /** Loudest level in content beats [b0, b1). */

@@ -2,11 +2,29 @@
 
 Update this file at the end of every session. Keep it short. Newest log entry on top.
 
-## Where things stand (as of 2026-12-04)
+## Where things stand (as of 2026-12-23)
 
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
+- **Committed and pushed, not released (2026-12-23): D-061** (smaller menus, Browse everywhere,
+  "try to break it", input and sound names), together with D-060. Release 0.0.14 only at his word.
+  - *Verified by machine:* after the review's fixes, diagnostics 8, dsp 18 and engine 133 unit tests
+    (audio-io, plugin-host and project last ran before the review, all passing); engine random
+    commands seeds 1 to 24 at rest and while playing; window test 200 of 201 (the one failure was the
+    test's own assumption, a dropped file at beat 0 while the playhead was at beat 1: the check now
+    reads the playhead, not re-run); random hand seed 401, 2 minutes, 700 acts, nothing broke; tsc
+    clean for window and tools; privacy scan clean.
+  - *Not done, stopped at his word to save usage:* clippy after the review; a re-run of the window
+    test with the corrected check; more random-hand seeds; window checks for the W5010 notice and for
+    Delete or Cut while the engine is busy.
+  - *Needs him:* `docs/test-reports/2026-12-23-hard-to-break.md`, by ear and with the UMC.
+- **Committed with D-061 (2026-12-23), not released: D-060, a track is a track** (project format 11:
+  0.0.13 cannot open its files): any track takes audio files, an input and an instrument; a wrench
+  of options on every track (Browse for audio, inputs, instruments remembered from the plugin list);
+  no "No input", no lane "Add audio"; errors found behind the scenes go to the console with a count
+  on its tab; Settings, Audio: Mode Exclusive / Shared with tooltips. Window test 158 of 158. Test
+  sheet: `docs/test-reports/2026-12-05-one-kind-of-track.md`.
 - **Released: 0.0.13** on GitHub (`v0.0.13`, pre-release, 2026-12-05, commit `637d887`; window test
   154 of 154, download hash matched), D-059: the top bar, track list and bottom panel
   resize with the mouse and hide (double-click their edge; a click on the strip brings them
@@ -179,6 +197,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 | # | Blocker | His action |
 |---|---|---|
 | 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 released in 0.0.10: try it with Keyscape (and Omnisphere on the Lynx), steps 11 to 13 of the sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
+| 00h | **D-060, one kind of track, and D-061, hard to break** (committed 2026-12-23, not released) | Say release 0.0.14 when ready; then `docs/test-reports/2026-12-05-one-kind-of-track.md` and `2026-12-23-hard-to-break.md` |
 | 00g | **Input tracks, the plain driver choice, unplugging** (0.0.12; his 0.0.11 test is done: heard well, but 96 kHz only because Shared was saved) | `docs/test-reports/2026-12-05-input-tracks-and-unplug.md` |
 | 00a | **Test 0.0.10** (install it; it holds 0.0.9 and 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
 | 0 | **Test 0.0.8** (install it; it holds 0.0.7) | `docs/test-reports/2026-11-29-0.0.7-his-findings.md`, then `2026-11-30-0.0.8-linked-audio.md`; then the 0.0.6 sheets `2026-11-29-one-file-projects-and-recording.md` and `2026-11-28-marking-fades-mp3.md` |
@@ -274,7 +293,7 @@ cd app && npm run dev                   # UI in a browser at :1420, driving targ
 ```
 
 In a browser, the dev-only Vite bridge (`app/vite.config.ts`) runs `crucible --json shell`, so the UI
-talks to the real engine. `window.__crucible.perf` holds measured frame cost in dev builds.
+talks to the real engine. `window.__crucible.perf` holds measured frame cost (in every build).
 
 Test audio: `dist/test-audio/make_test_audio.py` (stems, a 44.1 kHz file, a 10-minute file) and
 `to-mp3.ps1` (Windows' own MP3 encoder). `build-demo-project.crucible` there rebuilds the demo
@@ -294,17 +313,17 @@ After adding an error code: `cargo run -p crucible-cli -- codes --markdown` and 
 
 | Path | What | Verified how |
 |---|---|---|
-| `crates/crucible-audio-io` | SEAM 1. `wasapi_endpoints.rs`: the device list with rates and users, plug detection. Lists audio devices in full via cpal (`audio.probe`). Exclusive mode via `wasapi`: capability probe, timing test, output stream. `output.rs`: one `open_output` for ASIO and shared mode (cpal) and exclusive. `convert.rs` float-to-device conversion (bit-exact with import) | Ran on dev workstation. Conversion unit-tested. Exclusive and shared streams played the demo song with 0 dropouts. **ASIO stream never run** (no driver here) |
+| `crates/crucible-audio-io` | SEAM 1. `wasapi_endpoints.rs`: the device list with rates and users, plug detection. Lists audio devices in full via cpal (`audio.probe`). Exclusive mode via `wasapi`: capability probe, timing test, output stream. `output.rs`: one `open_output` for ASIO and shared mode (cpal) and exclusive. `input.rs`: the inputs. `asio_names.rs`: what an ASIO driver calls its inputs (D-061). `stand_in.rs`: a device made of nothing, for the tests. `convert.rs` float-to-device conversion (bit-exact with import) | Ran on dev workstation. Conversion unit-tested. Exclusive and shared streams played the demo song with 0 dropouts. **ASIO stream never run** (no driver here) |
 | `crates/crucible-midi-io` | SEAM 1. Lists MIDI inputs and opens them (`connect`) via midir | Ran; this machine has none |
 | `crates/crucible-plugin-host` | Finds `.vst3` bundles, probes each in a child process with a timeout. `catalog.rs`: the plugin list kept between runs, scans only what is new. `instance.rs`: one loaded plugin as a control half and an audio half (D-044). `plugin_paths` and `editor_window` are SEAM 2 | Unit tests incl. simulated crash/hang; the test instrument loaded, played, saved, restored, made busy |
 | `crates/crucible-test-synth` | A real VST3 instrument for tests only (sine per key, one setting, sustain pedal, a window). Never shipped | Through the host tests and the GUI test |
 | `crates/crucible-diagnostics` | Error codes (`codes.rs`), session log (`session.rs`), the build's commit (`build.rs`), machine facts (`system.rs`), Windows crash handler and minidumps (`platform_windows.rs`, the crate's only OS code) | Unit tests, including a child process that really crashes. End-to-end with a fake crashing VST3 (see session log) |
 | `crates/crucible-project` | Project model as plain data; atomic save; load with validation; crash journal | Unit tests: round trip, foreign folder refused, newer format refused, damaged file refused, journal |
-| `crates/crucible-engine` | `command.rs`: command tables, parser, canonical text form. `lib.rs`: project and track commands, undo, redo, history, journal replay, `sync` change lists. `clips.rs`: clip, note, clipboard commands. `audio.rs`: import, place, peaks, mixer, `render`, export. `fx.rs`: effect commands. `play.rs`: live playback (feeder thread, queue, callback), `transport.*`, `audio.output`, the `AUDIO` log lines. `trail.rs`: command outcomes in the log, `mark`, `log.ui`, `log.snapshot` (D-037). `devices.rs`: `audio.devices`, `audio.changes` (D-038). `rack.rs`: instruments and keyboards (D-044): `plugin.*`, `instrument.*`, `track.live`, `track.input`; `play.rs` `Stage` mixes them in the device callback | Unit tests (42), CLI, browser, real devices |
+| `crates/crucible-engine` | `command.rs`: command tables, parser, canonical text form. `lib.rs`: project and track commands, undo, redo, history, journal replay, `sync` change lists. `clips.rs`: clip, note, clipboard commands. `audio.rs`: import, place, peaks, mixer, `render`, export. `wav.rs`: reading WAV, RF64 and headers that lie included (D-061). `fx.rs`: effect commands. `play.rs`: live playback (feeder thread, queue, callback), `transport.*`, `audio.output`, the `AUDIO` log lines. `trail.rs`: command outcomes in the log, `mark`, `log.ui`, `log.snapshot` (D-037). `devices.rs`: `audio.devices`, `audio.changes` (D-038). `rack.rs`: instruments and keyboards (D-044): `plugin.*`, `instrument.*`, `track.live`, `track.input`; `play.rs` `Stage` mixes them in the device callback. `record.rs`: takes. `listen.rs`: inputs heard live (D-057). `chaos.rs`: random commands, a test | Unit tests (121), CLI, browser, real devices |
 | `crates/crucible-dsp` | Built-in effects: `reverb.rs` (FDN), `convolve.rs` (IR Reverb), `delay.rs` (Delay/Echo), `filter.rs`, `math.rs` (deterministic exp/ln/sin), parameter tables in `lib.rs` | 15 unit tests (decay per band, convolution against direct, timing, no allocation, determinism, block-size independence including going idle, tail hand-over); CPU bench with `--ignored` |
 | `crates/crucible-cli` | The `crucible` binary. Host commands (help, version, codes, logs, report, diag, audio.devices, audio.test, midi.inputs, plugin.scan, run) joined with the engine's. Modes: one command, `-c`, `run`, `shell`, `--json`, `--project` | Ran on dev workstation, including each error path |
 | `app/src-tauri` | The window `crucible-app.exe`: Tauri 2 shell, one `exec` command, help for engine commands, the `report` command (starts `crucible.exe report`), a watchdog for slow commands, window events into the log | Built release; driven through WebView2's debugging port with real clicks and keys |
-| `app/src` | UI: `main.ts` (top bar, headers, keys, import), `timeline.ts`, `panels.ts` (mixer, piano roll, clip editor, console), `dialogs.ts` (export, settings), `effects.ts` (effect picker and editor), `store.ts`, `engine.ts` (the bridge, change-list merge, command queue), `devices.ts` (the device list, plug notices, the Audio page of Settings), `trail.ts` (clicks, keys, messages and errors into the log, D-037), `transport.ts` (play, stop, seek, playhead and meters from `transport.status`), `wave.ts` (waveforms), `layout.ts`, `demo.ts` (stand-ins) | Driven in the browser pane against the real engine |
+| `app/src` | UI: `main.ts` (top bar, headers, keys, import), `timeline.ts`, `panels.ts` (mixer, piano roll, clip editor, console), `dialogs.ts` (export, settings), `effects.ts` (effect picker and editor), `instruments.ts`, `inputs.ts`, `drag.ts` (whatever follows the pointer, and Escape), `store.ts`, `engine.ts` (the bridge, change-list merge, command queue), `devices.ts` (the device list, plug notices, the Audio page of Settings), `trail.ts` (clicks, keys, messages and errors into the log, D-037), `transport.ts` (play, stop, seek, playhead and meters from `transport.status`), `wave.ts` (waveforms), `layout.ts`, `demo.ts` (stand-ins) | Driven in the browser pane against the real engine |
 | `spikes/m0-omnisphere` | THROWAWAY `m0-play`: load a plugin, editor window, live MIDI, shared or `--exclusive` output, state save/restore, offline render | Error paths only. **No real plugin yet** |
 
 ## Standing approvals
@@ -355,6 +374,47 @@ the 2026-11-21 batch (mouse editing, layouts, fonts, green, research). Ask befor
 Related: `..\music-editor` is Dzyan's own MIT Rust audio editor with reusable DSP and loudness code.
 
 ## Session log
+
+### 2026-12-22 and 23: D-061, made to be broken; names on the tracks; smaller menus (Claude Opus 5.5, with Opus 5.6 and Fable 5.2)
+
+His ask: smaller menus; Browse (Windows' own window) wherever a place or a name is asked for; "try
+to break stuff ... create chaos"; the input's and the instrument's sound name on the track,
+"hardware and VST agnostic". He approved commit and push (no tag, no release) for when it is done.
+- Engine: `chaos.rs` (random commands at rest and while playing, recording, unplugging; crash,
+  undo-all, save and open must agree), `wav.rs` (own WAV reader), `stand_in.rs` (tests never open
+  the machine's device), `asio_names.rs` (an ASIO driver's input names); E5029 (no silent
+  overwrite), E5031 (one Crucible per project), E5032 (saved by another computer meanwhile), E5030
+  (a take holds the song still), W5010 (a crash journal for an older version is kept aside).
+- A review by agents of the whole change: 56 findings in files, playback, rules and window, all
+  real, all fixed. The ones that decide something are in D-061: a lost device is opened again by
+  itself and held notes and pedals are let go; inputs only from the interface they were chosen on;
+  every missing file named; an export begins with the song; echo tails up to five minutes; the page
+  out of reach while another project opens; F9 during an export; Escape restores selection, mark,
+  view and exact levels.
+- Window: menus 24 px lines; Browse in Export (`ui.pick_save`); `drag.ts` for every drag; sound
+  and input names on the track; problems of playback into the console, each named.
+- **Verified by machine:** as in "Where things stand" above.
+- **Not verified:** by him, by ear, with the UMC or Keyscape; clippy after the review.
+
+### 2026-12-05, evening: D-060, one kind of track; errors into the console (Claude Opus 5.5)
+
+His first notes on 0.0.13 ("A few things, will add as I test"): no "No input" (mute instead);
+the input errors into the Console; Settings' mode names too on the nose (tooltips instead); and
+"A track is a track, adjustable": any track takes audio, an input and an instrument, a wrench
+of options on every track, no "Add audio" in the lane, the instruments list remembered.
+- Engine: `TrackKind` removed, project format 11 (D-060). The kind checks are gone; the rack,
+  recording and keyboards go by `t.instrument`; `track.add --kind` only names; `clip.add` is MIDI.
+- Window: wrench and right-click share `trackOptions` (headed groups, `Item.head`/`on`, no
+  submenus per the brief); remembered instruments (`plugin.list` at start, one quiet `plugin.scan`
+  per run when options first open); `note()` puts behind-the-scenes errors in the console with a
+  count on its tab; Settings: Mode, Exclusive / Shared, tooltips (D-058 changed).
+- Known limit written down: live track + audio clips runs effects as two copies (Q26).
+- The 0.0.13 release commit left `Cargo.lock`'s version bump out; it goes in with this work.
+- **Verified by machine:** 136 unit tests (2 new), clippy and tsc clean, window test 158 of 158 on
+  the first full run (new: wrench list, Browse from it, instrument from it on an input track,
+  Remove input, no "No input", modes and tooltips, input trouble into the console); screenshots
+  of the headers, both wrench menus, the red input with the console count, and Settings.
+- **Not verified:** by him; Keyscape in the wrench list; by ear. Not committed (no word yet).
 
 ### 2026-12-05, later: D-059, frames and Browse (Claude Opus 5.5)
 

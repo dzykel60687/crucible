@@ -668,7 +668,7 @@ alternates); rebuild the rest as in section 7. `mix_gains` uses cos and sin of t
 | Control | Range | Delay default | Echo default |
 |---|---|---|---|
 | Character | Clean, Tape | Clean | Tape |
-| Time | 1 ms to 2 s, or a note value (straight, dotted, triplet) | 1/4 note | 1/8 dotted |
+| Time | 1 ms to 2 s, or a note value (straight, dotted, triplet), up to 12 s: a whole note at 20 BPM (D-061) | 1/4 note | 1/8 dotted |
 | Feedback | 0 to 98% (Clean), 0 to 110% (Tape, saturating) | 30% | 40% |
 | Tone | High cut in the loop, 1 to 20 kHz | 12 kHz | 4.5 kHz |
 | Ping-pong | Off, On | Off | Off |
@@ -708,7 +708,7 @@ Reverb and Delay (both characters), each at 44.1, 48 and 96 kHz.
 | 21 | Delay feedback law | Clean, tone fully open: repeat k is at feedback^k within 0.05 dB |
 | 22 | Delay time change | Clean: changing 250 to 400 ms during noise gives no discontinuity and no pitch change. Tape: the glide's pitch stays within a set limit |
 | 23 | Interpolation quality | 1 kHz sine through a 1 ms, 1 Hz modulated read: error against the ideal frequency-modulated sine below −80 dB with cubic; linear measured for comparison |
-| 24 | Tail length | Each effect's reported tail is at least the time for a 0 dBFS impulse to fall below −90 dBFS, so export renders it (`12-known-daw-problems.md` R4) |
+| 24 | Tail length | Each effect's reported tail is at least the time for a 0 dBFS impulse to fall below −90 dBFS, so export renders it (`12-known-daw-problems.md` R4). An echo that dies away has up to five minutes; one that feeds back at 100 % or more is cut at 30 s (2026-12-23: all were cut at 30 s) |
 | 25 | CPU and memory | Measured on the laptop, 48 kHz, 128-frame buffer, 60 s: Reverb ≤ 1% of one core; Delay ≤ 0.2%; IR Reverb with a 3 s true-stereo IR ≤ 2% average and worst callback ≤ 25% of the buffer period; IR Reverb memory reported per instance (proposed budgets) |
 
 ### Needs Dzyan's ears

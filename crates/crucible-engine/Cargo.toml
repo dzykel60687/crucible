@@ -14,11 +14,11 @@ crucible-dsp = { path = "../crucible-dsp" }
 # Audio devices for playback (seam 1). The engine itself has no OS code.
 crucible-audio-io = { path = "../crucible-audio-io" }
 crucible-midi-io = { path = "../crucible-midi-io" }
-# Plugins (seam 2): instruments on instrument tracks (D-044).
+# Plugins (seam 2): the tracks' instruments (D-044).
 crucible-plugin-host = { path = "../crucible-plugin-host" }
-# WAV read and write for import and export. Pure Rust, Apache-2.0. Stops at 4 GB per file (T7).
+# Writes the exported WAV files (reading is `wav.rs`). Pure Rust, Apache-2.0. Stops at 4 GB per file (T7).
 hound = "3.5"
-# MP3 and FLAC import: decoded once, at import, into a WAV in the project's audio folder.
+# MP3 and FLAC: decoded into memory when they are first needed; the file stays as it is (D-049).
 # Pure Rust, MPL-2.0. Only the two decoders are compiled in.
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "flac"] }
 rubato = "5.1.0"
@@ -27,5 +27,7 @@ rubato = "5.1.0"
 mp3lame-encoder = "0.3"
 
 [dev-dependencies]
+# Tests never open the machine's sound device: they get one that is not there.
+crucible-audio-io = { path = "../crucible-audio-io", features = ["stand-in"] }
 # The test instrument (D-044): cargo builds the plugin before these tests run.
 crucible-test-synth = { path = "../crucible-test-synth" }

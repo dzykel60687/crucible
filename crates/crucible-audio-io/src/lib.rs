@@ -1,11 +1,8 @@
 //! SEAM 1: audio devices.
 //!
-//! Everything that talks to the operating system's audio APIs lives in this crate.
-//! Callers see plain data types and, later, an `AudioBackend` trait. They never see
-//! cpal, WASAPI or ASIO directly.
-//!
-//! Today this crate only *enumerates* devices (milestone M0 step A). Opening streams
-//! comes in M0 step B.
+//! Everything that talks to the operating system's audio APIs lives in this crate: it lists the
+//! devices, notices changes, and opens outputs and inputs. Callers see plain data types, never
+//! cpal, WASAPI or ASIO.
 
 // PLATFORM: portable today. Enumeration goes through cpal, which wraps
 //   Windows: WASAPI (and ASIO, when the "asio" cargo feature is enabled)
@@ -14,6 +11,7 @@
 // Windows-specific modules of this crate:
 //   - wasapi_exclusive.rs: WASAPI exclusive mode (cpal 0.18.2 only does shared mode, T2).
 //   - wasapi_endpoints.rs: the device list with rates and users, and plug detection.
+//   - asio_names.rs: what an ASIO driver calls its inputs (D-061).
 // ASIO streams and shared-mode streams go through cpal (output.rs). The "asio" feature needs
 // the ASIO SDK and LLVM at build time, see .cargo/config.toml (D-035).
 //
@@ -23,15 +21,21 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use crucible_diagnostics::DawError;
 use serde::Serialize;
 
+#[cfg(all(windows, feature = "asio"))]
+mod asio_names;
 pub mod convert;
 pub mod input;
 mod output;
+#[cfg(feature = "stand-in")]
+pub mod stand_in;
 #[cfg(windows)]
 mod wasapi_endpoints;
 #[cfg(windows)]
 mod wasapi_exclusive;
 
 pub use input::{Capture, InputInfo};
+#[cfg(feature = "stand-in")]
+pub use output::open_stand_in;
 pub use output::{Driver, Output, OutputRequest, asio_drivers, open_output};
 
 /// Raises the calling thread to audio priority until dropped. For threads that feed the audio
@@ -282,8 +286,20 @@ pub fn closest_name<'a>(wanted: &str, candidates: &'a [String]) -> Option<&'a st
     }
 }
 
+/// Whether two names, perhaps from different drivers, are one interface's.
+pub fn same_device(a: &str, b: &str) -> bool {
+    closest_name(a, &[b.to_string()]).is_some()
+}
+
 #[cfg(test)]
 mod name_tests {
+    #[test]
+    fn an_interface_is_not_the_laptops_own() {
+        let umc = "UMC ASIO Driver";
+        assert!(super::same_device(umc, "IN 1-2 (BEHRINGER UMC 202HD 192k)") && super::same_device("IN 1-2 (BEHRINGER UMC 202HD 192k)", umc));
+        assert!(!super::same_device(umc, "Microphone Array (Realtek(R) Audio)"));
+    }
+
     #[test]
     fn one_interface_under_two_drivers_is_recognised() {
         let asio = vec!["UMC ASIO Driver".to_string(), "ASIO4ALL v2".to_string(), "FL Studio ASIO".to_string()];

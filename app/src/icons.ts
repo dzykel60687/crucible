@@ -18,7 +18,7 @@ export const icon = {
   plus: s('<path d="M12 5v14M5 12h14"/>'),
   wave: s('<path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10M21 12h0"/>'),
   keys: s('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v9M12 5v9M16 5v9M8 14v5M12 14v5M16 14v5"/>'),
-  // A microphone: an audio track that hears an input live (D-057).
+  // A microphone: a track that hears an input live (D-057).
   mic: s('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>'),
   mono: s('<circle cx="12" cy="12" r="7"/>'),
   ab: s('<path d="M4 18 8 6l4 12M5.3 14h5.4"/><path d="M14 6h3.5a3 3 0 0 1 0 6H14zM14 12h4a3 3 0 0 1 0 6h-4z"/>'),
@@ -29,6 +29,7 @@ export const icon = {
   folder: s('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
   export: s('<path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/>'),
   plug: s('<path d="M9 2v6M15 2v6"/><path d="M6 8h12v4a6 6 0 0 1-12 0z"/><path d="M12 18v4"/>'),
+  wrench: s('<path d="M20.2 6.79A5 5 0 1 1 17.21 3.8L16.18 6.62 17.38 7.82Z" fill="currentColor" stroke="none"/><path d="M13 11 5 19" stroke-width="3"/>'),
   pointer: s('<path d="m5 3 14 8-6 1.5L10 19z"/>'),
   pencil: s('<path d="M16 3.5a2.1 2.1 0 0 1 3 3L8 17.5 4 19l1.5-4z"/>'),
   magnet: s('<path d="M6 3v9a6 6 0 0 0 12 0V3"/><path d="M6 7h4M14 7h4"/>'),

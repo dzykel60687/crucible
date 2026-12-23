@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn crash_is_logged_and_dumped() {
-        let dir = std::env::temp_dir().join(format!("crucible-crash-test-{}", std::process::id()));
+        let dir = crate::test_folder("crash-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let out = std::process::Command::new(std::env::current_exe().unwrap())

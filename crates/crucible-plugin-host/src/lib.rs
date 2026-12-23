@@ -15,7 +15,7 @@ pub mod editor_window;
 pub mod instance;
 pub mod plugin_paths;
 
-pub use instance::{Instance, Loaded, Midi, Processor};
+pub use instance::{Instance, Loaded, Midi, PEDAL, Processor};
 
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -300,13 +300,46 @@ mod tests {
 
     /// The test instrument, laid out as a bundle in a temp folder of this test's own.
     fn test_bundle(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("crucible-host-{name}-{}", std::process::id()));
+        let dir = crucible_diagnostics::test_folder(&format!("host-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         crucible_test_synth::bundle_into(&dir).expect("the test plugin")
     }
 
     fn rms(x: &[f32]) -> f64 {
         (x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64).sqrt()
+    }
+
+    /// The name of the sound a plugin has chosen, by the parameter it marks as its program. It
+    /// follows a change the plugin tells of at the next look-in, one it keeps quiet about when its
+    /// window closes, and the settings when they are restored.
+    #[test]
+    fn a_plugin_says_which_sound_it_has() {
+        use crucible_test_synth::{PARAM_PROGRAM, PROGRAMS};
+        let bundle = test_bundle("sound");
+        let inst = Instance::load(&bundle, None, 48_000, 512).expect("load");
+        let sound = || inst.sound().unwrap_or_default();
+        assert_eq!(sound(), PROGRAMS[0]);
+        inst.turn_for_test(PARAM_PROGRAM, 0.5);
+        inst.service();
+        assert_eq!(sound(), PROGRAMS[1], "it told the host");
+        inst.turn_for_test(PARAM_PROGRAM, 1.0);
+        inst.service();
+        assert_eq!(sound(), PROGRAMS[1], "the third one comes without a word");
+        inst.hide();
+        inst.service();
+        assert_eq!(sound(), PROGRAMS[2], "so it is asked when the window closes");
+
+        let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+        inst.processor().process(&[], &mut l, &mut r, true);
+        let state = inst.state().unwrap();
+        inst.turn_for_test(PARAM_PROGRAM, 0.0);
+        inst.service();
+        assert_eq!(sound(), PROGRAMS[0]);
+        inst.set_state(&state).unwrap();
+        assert_eq!(sound(), PROGRAMS[2], "as saved");
+        inst.unload();
+        instance::bury();
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
     }
 
     /// The whole path a real plugin takes, on the test instrument: found on disk, described by
@@ -396,7 +429,7 @@ mod tests {
 
     #[test]
     fn finds_bundles_and_ignores_other_files() {
-        let root = std::env::temp_dir().join(format!("crucible-scan-test-{}", std::process::id()));
+        let root = crucible_diagnostics::test_folder("scan-test");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Vendor/Synth.vst3/Contents")).unwrap();
         std::fs::create_dir_all(root.join("Other.VST3")).unwrap();

@@ -52,6 +52,16 @@ A coding session has no ears, no eyes on a plugin window, and no licensed plugin
 - Devices and plugins are enumerated correctly on the machine it runs on.
 - A free VST3 instrument loads, processes audio and returns its state, once one is installed.
 - The front end renders and holds its frame rate in a browser with fake data.
+- The real window under a hand's clicks, drags and keys: `node tools/gui-test.ts` (every GUI bug
+  found gets a check there). It plays a few seconds through the default device.
+- The real window in chaos (D-061): `node tools/gui-chaos.ts`, a minute of random clicks, drags,
+  keys, dropped files, play, stop, export, save and open, by a seed; at -60 dB, so it can run while
+  the computer is used. `--seed N --minutes M` chooses the same acts again, or makes it longer;
+  what they find on the screen can differ, so the log of what was done tells a run. When something
+  breaks it keeps the log and the list of what was done in `target/gui-chaos-<seed>.log`.
+- The engine under random commands: `chaos.rs`, part of `cargo test` (`CRUCIBLE_CHAOS=<runs>` for more,
+  `<from>-<to>` for some of the seeds).
+  The tests never open a sound device (`stand_in.rs` plays its part).
 
 **Needs Dzyan:**
 

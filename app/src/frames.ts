@@ -4,6 +4,7 @@
 // hide the frame. A hidden top bar or track list leaves its grip as a thin strip; a click on the
 // strip brings it back. A hidden bottom panel keeps its tabs, which bring it back (as the B key
 // does). Sizes are remembered per machine and belong to the layout they were made in.
+import { followPointer } from './drag'
 import { changed, ui } from './store'
 
 const KEY = 'crucible.frames'
@@ -32,18 +33,18 @@ export function resetFrames() {
   apply()
 }
 
-/** Follow the pointer from a press on a grip until it is let go. `move` gets how far it went. */
+/** Follow the pointer from a press on a grip until it is let go. `move` gets how far it went;
+ *  Escape puts the frame back. */
 function follow(e: PointerEvent, move: (dx: number, dy: number) => void, done: (moved: boolean) => void) {
   const x0 = e.clientX, y0 = e.clientY
   let moved = false
-  ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
-  const mv = (m: PointerEvent) => {
-    if (Math.abs(m.clientX - x0) + Math.abs(m.clientY - y0) > 2) moved = true
-    if (moved) move(m.clientX - x0, m.clientY - y0)
-  }
-  const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); done(moved) }
-  addEventListener('pointermove', mv)
-  addEventListener('pointerup', up)
+  followPointer(e, {
+    move: (m) => {
+      if (Math.abs(m.clientX - x0) + Math.abs(m.clientY - y0) > 2) moved = true
+      if (moved) move(m.clientX - x0, m.clientY - y0)
+    },
+    end: (kept) => { if (!kept && moved) move(0, 0); done(moved) },
+  })
 }
 
 function grip(parent: HTMLElement, cls: string, title: string): HTMLElement {

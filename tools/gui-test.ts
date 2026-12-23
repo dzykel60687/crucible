@@ -10,189 +10,32 @@
 // and answers for the system's pickers of its own (so the machine's real ones are left alone),
 // plays the test project through the default output for about fifteen seconds, closes it,
 // starts it again with the saved project as its argument, and reads the session log for errors.
-// Mouse and keys go in through the debugging port as real input events (a press, about 90 ms, a
-// release), not as script calls, so a click is lost here exactly when a person's would be.
+// How the window is started and worked is in gui-window.ts; gui-chaos.ts is the same hand gone wild.
 // Exit code 0 means every check passed.
 //
 // TypeScript, run by Node directly (D-048: Rust and TypeScript only). Window calls that a page
 // cannot make (closing a window, freezing a thread) are `devtool` commands (tools/devtool).
 //
-// PLATFORM: Windows (WebView2's debugging port; devtool's Win32 calls). macOS and Linux: start
-// the window with its web inspector's remote port instead; the checks themselves are portable.
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+// PLATFORM: Windows, as gui-window.ts.
+import { spawn } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { alive, attach, PPQ, repo, setUp, sleep } from './gui-window.ts'
 
-// ---------------------------------------------------------------- the window, started
-const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const argv = process.argv.slice(2)
 const exe = resolve(argv.find((a) => !a.startsWith('--')) ?? join(repo, 'target', 'release', 'crucible-app.exe'))
 const dropouts = !argv.includes('--no-dropouts')
 const port = '9333'
-/** Ticks per beat: must equal `PPQ` in crucible-project (D-050). */
-const PPQ = 9_600_000
-const logFile = join(dirname(exe), 'crucible-app.log')
-// A 44.1 kHz file, for the convert question.
-const cdPath = join(repo, 'dist', 'test-audio', 'cd-44k1.wav')
-// The test imports a copy of its own: audio is used where it is (D-049), and the test moves
-// that file to make it go missing.
-const cdFile = existsSync(cdPath) ? join(tmpdir(), `crucible-gui-test-${process.pid}-in`, 'cd-44k1.wav') : ''
-// The system's file and folder pickers cannot be worked by the test. The window answers them
-// with these instead (see `pick` in app/src-tauri/src/main.rs): the file to import, and an empty
-// folder to save the test's project in.
-const saveRoot = join(tmpdir(), `crucible-gui-test-${process.pid}`)
-mkdirSync(saveRoot, { recursive: true })
-if (cdFile) { mkdirSync(dirname(cdFile), { recursive: true }); copyFileSync(cdPath, cdFile) }
-// The test instrument (crates/crucible-test-synth) and the dev tool, built if they are not.
-spawnSync('cargo', ['build', '--release', '-p', 'crucible-test-synth', '-p', 'crucible-devtool'], { cwd: repo, stdio: 'ignore' })
-const devtool = join(repo, 'target', 'release', 'devtool.exe')
-const synth = join(repo, 'target', 'release', 'crucible_test_synth.dll')
-if (!existsSync(exe) || !existsSync(devtool) || !existsSync(synth)) {
-  console.log(`FAIL  missing: ${[exe, devtool, synth].filter((f) => !existsSync(f)).join(', ')}`)
-  process.exit(2)
-}
-// Plugins (D-044): a folder of the test's own holding the test instrument, and a plugin list of
-// its own. The machine's real plugins and its real list are left alone.
-const plugins = `${saveRoot}-plugins`
-const inner = join(plugins, 'vst3', 'Crucible Test Tone.vst3', 'Contents', 'x86_64-win')
-mkdirSync(inner, { recursive: true })
-copyFileSync(synth, join(inner, 'Crucible Test Tone.vst3'))
-const env: Record<string, string> = {
-  ...(process.env as Record<string, string>),
-  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
-  CRUCIBLE_TEST_PICK_FOLDER: saveRoot,
-  // The window's per-user files (projects' working files, unsaved projects' audio, D-046).
-  CRUCIBLE_DATA_DIR: `${saveRoot}-data`,
-  CRUCIBLE_VST3_PATH: join(plugins, 'vst3'),
-  CRUCIBLE_PLUGIN_CATALOG: join(plugins, 'plugins.json'),
-}
-if (cdFile) env.CRUCIBLE_TEST_PICK_FILES = cdFile
-let app: ChildProcess = spawn(exe, [], { env, stdio: 'ignore' })
+// The file and folder pickers answer with these: a 44.1 kHz file (for the convert question), and an
+// empty folder to save the test's project in.
+const { devtool, saveRoot, cdFile, logFile, tool, start, stop, cleanUp } = setUp(exe, port, 'gui-test')
+let app = start()
 const appPid = String(app.pid)
-/** Run a devtool command and collect what it says. */
-const tool = (...args: string[]): Promise<string> => new Promise((done) => {
-  let out = ''
-  const p = spawn(devtool, args)
-  p.stdout.on('data', (d) => { out += d })
-  p.stderr.on('data', (d) => { out += d })
-  p.on('close', () => done(out))
-})
-const alive = (pid: number | undefined) => { try { process.kill(Number(pid), 0); return true } catch { return false } }
-/** Close the window as its X does; after four seconds, end it. */
-async function stopApp() {
-  if (!alive(app.pid)) return
-  await tool('close-window', '--pid', String(app.pid))
-  for (let i = 0; i < 40 && alive(app.pid); i++) await sleep(100)
-  if (alive(app.pid)) app.kill()
-}
-function cleanUp() {
-  for (const d of [saveRoot, plugins, `${saveRoot}-data`, `${saveRoot}-in`, `${saveRoot}-elsewhere`]) rmSync(d, { recursive: true, force: true })
-}
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 const results: { name: string; ok: boolean; detail: string }[] = []
 const check = (name: string, ok: unknown, detail = '') => { results.push({ name, ok: !!ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`) }
-
-/** The page of the window on the debugging port, once it is up. */
-async function findPage(): Promise<any> {
-  for (let i = 0; i < 60; i++) {
-    try {
-      const page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t: any) => t.type === 'page')
-      if (page) return page
-    } catch { /* not up yet */ }
-    await sleep(250)
-  }
-  return null
-}
-
-// ---------------------------------------------------------------- the debugging port
-const page = await findPage()
-if (!page) { console.log('FAIL  the window did not open its debugging port'); await stopApp(); cleanUp(); process.exit(2) }
-const ws = new WebSocket(page.webSocketDebuggerUrl)
-await new Promise((r) => ws.addEventListener('open', r))
-let id = 0
-const waits = new Map()
-const pageErrors = []
-ws.addEventListener('message', (m) => {
-  const d = JSON.parse(m.data)
-  if (d.id && waits.has(d.id)) { waits.get(d.id)(d); waits.delete(d.id) }
-  if (d.method === 'Runtime.exceptionThrown') pageErrors.push(d.params.exceptionDetails.exception?.description ?? d.params.exceptionDetails.text)
-})
-const send = (method, params = {}) => new Promise((r) => { const i = ++id; waits.set(i, r); ws.send(JSON.stringify({ id: i, method, params })) })
-await send('Runtime.enable')
-const js = async (expression) => {
-  const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
-  if (r.result?.exceptionDetails) throw new Error(`in the page: ${r.result.exceptionDetails.exception?.description ?? r.result.exceptionDetails.text}\n${expression.slice(0, 200)}`)
-  return r.result?.result?.value
-}
-const exec = (line) => js(`window.__TAURI_INTERNALS__.invoke('exec', { line: ${JSON.stringify(line)}, since: null }).then((r) => r.replies.map((x) => ({ ok: x.ok, text: x.text ?? x.message ?? '', data: x.data ?? null, code: x.code })))`)
-const status = async () => (await exec('transport.status'))[0].data
-const project = async () => (await js(`window.__TAURI_INTERNALS__.invoke('exec', { line: 'project.info', since: null }).then((r) => r.state.project)`))
-
-// ---------------------------------------------------------------- a hand
-const rectOf = (sel, nth = 0) => js(`(() => { const e = document.querySelectorAll(${JSON.stringify(sel)})[${nth}]; if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width / 2, cy: r.y + r.height / 2 } })()`)
-const mouse = (type, x, y, extra = {}) => send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1, ...extra })
-async function clickAt(x, y, hold = 90, count = 1) {
-  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
-  await mouse('mousePressed', x, y, { clickCount: count })
-  await sleep(hold)
-  await mouse('mouseReleased', x, y, { clickCount: count })
-}
-async function click(sel, nth = 0, hold = 90) {
-  const r = await rectOf(sel, nth)
-  if (!r) throw new Error(`nothing matches ${sel} [${nth}]`)
-  await clickAt(r.cx, r.cy, hold)
-  await sleep(160)
-}
-async function rightClick(sel, nth = 0) {
-  const r = await rectOf(sel, nth)
-  if (!r) throw new Error(`nothing matches ${sel} [${nth}]`)
-  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.cx, y: r.cy })
-  await mouse('mousePressed', r.cx, r.cy, { button: 'right' })
-  await sleep(90)
-  await mouse('mouseReleased', r.cx, r.cy, { button: 'right' })
-  await sleep(160)
-}
-async function drag(x0, y0, x1, y1) {
-  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0, y: y0 })
-  await mouse('mousePressed', x0, y0)
-  for (let i = 1; i <= 8; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0 + (x1 - x0) * i / 8, y: y0 + (y1 - y0) * i / 8, button: 'left', buttons: 1 }); await sleep(15) }
-  await mouse('mouseReleased', x1, y1)
-  await sleep(200)
-}
-async function key(k, code, vk, mods = 0, text) {
-  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code, windowsVirtualKeyCode: vk, modifiers: mods, ...(text ? { text } : {}) })
-  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: vk, modifiers: mods })
-  await sleep(160)
-}
-const escape = () => key('Escape', 'Escape', 27)
-const layerOpen = () => js(`document.getElementById('layer').children.length > 0`)
-
-/** Everything a popup must be: on screen, a real size, and nothing with text squashed flat. */
-const popupProblems = () => js(`(() => {
-  const out = []
-  for (const el of document.querySelectorAll('#layer .dialog, #layer .menu')) {
-    const r = el.getBoundingClientRect()
-    if (r.width < 80 || r.height < 30) out.push('tiny: ' + Math.round(r.width) + 'x' + Math.round(r.height))
-    if (r.left < 0 || r.top < 0 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1) out.push('partly off screen')
-    for (const c of el.querySelectorAll('*')) {
-      if (!c.children.length && c.textContent.trim() && c.tagName !== 'OPTION' && c.getClientRects().length) {
-        const cr = c.getBoundingClientRect()
-        if (cr.height < 4 || cr.width < 4) out.push('squashed: "' + c.textContent.trim().slice(0, 30) + '"')
-      }
-      if (c.classList && c.classList.contains('list') && c.children.length && c.getBoundingClientRect().height < 10) out.push('a list is collapsed')
-    }
-  }
-  return out
-})()`)
-
-// The port answers before the page has loaded: wait for the window to have built itself.
-for (let i = 0; i < 80; i++) {
-  if (await js(`!!(window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke && document.getElementById('t-play'))`).catch(() => false)) break
-  await sleep(125)
-}
+const win = await attach(port)
+if (!win) { console.log('FAIL  the window did not open its debugging port'); await stop(app); await cleanUp(); process.exit(2) }
+const { ws, send, js, pageErrors, exec, status, project, rectOf, mouse, clickAt, click, rightClick, menuLines, menuPick, trackOptions, drag, dragWith, key, wheel, drop, popupProblems, escape, layerOpen, view } = win
 
 /** Watch one action: what changed on the page, and which commands went to the engine.
  *  The commands are read from the session log, which gets a line for each as it starts. Until
@@ -215,9 +58,6 @@ const seen = async () => {
 
 // ---------------------------------------------------------------- the test
 await sleep(1500)
-// The window remembers the folder last saved in. The test saves in a folder of its own, so it
-// puts back what the person had (step 19).
-const placeBefore = await js(`localStorage.getItem('crucible.place')`)
 check('the window starts empty: no demo song', (await project()).tracks.length === 0)
 check('the top bar names a real output device', /kHz|No audio output/.test(await js(`document.getElementById('dev-text').textContent`)), await js(`document.getElementById('dev-text').textContent`))
 // The test project (five tracks, nine clips, no sound) is made by typing its command into the
@@ -337,11 +177,13 @@ check('Settings lists the audio outputs that are connected', outputs >= 1, `${ou
   await click('.settings [data-drv] button', 0)
   await sleep(300)
   const back = (await exec('audio.output'))[0]?.data?.choice?.driver
-  check('Settings, Audio: other programs "Quiet while Crucible plays" or "Keep playing", nothing else', JSON.stringify(labels) === '["Quiet while Crucible plays","Keep playing"]' && shared === 'shared' && back === null, `${JSON.stringify(labels)}: ${shared} then ${back}`)
+  const tips = await js(`[...document.querySelectorAll('.settings [data-drv] button')].map((b) => b.title)`)
+  check('Settings, Audio: mode "Exclusive" or "Shared", nothing else', JSON.stringify(labels) === '["Exclusive","Shared"]' && shared === 'shared' && back === null, `${JSON.stringify(labels)}: ${shared} then ${back}`)
+  check('...each saying what it means when hovered, not on the page', tips.length === 2 && /Other programs on this device are silent/.test(tips[0]) && /Other programs keep playing/.test(tips[1]) && !(await js(`/Other programs keep playing/.test(document.querySelector('.settings').textContent)`)), JSON.stringify(tips).slice(0, 200))
 }
 await click('.dialog [data-close]')
 check('the X closes Settings', !(await layerOpen()))
-for (const [what, open, sel] of [['the project menu', () => click('#proj'), '.menu'], ['Export', () => key('E', 'KeyE', 69, 2 | 8), '.dialog'], ['the mark box (F9)', () => key('F9', 'F9', 120), '.dialog']]) {
+for (const [what, open, sel] of [['the project menu', () => click('#proj'), '.menu'], ['Export', () => key('E', 'KeyE', 69, 2 | 8), '.dialog'], ['the mark box (F9)', () => key('F9', 'F9', 120), '.dialog']] as [string, () => Promise<void>, string][]) {
   await open()
   const there = await js(`!!document.querySelector('#layer ${sel}')`)
   const problems = there ? await popupProblems() : ['did not open']
@@ -423,36 +265,35 @@ await tab('mixer')
 
 /// 10 to 16. Found by Dzyan on 2026-11-26, his first long session with real songs (D-042, D-043).
 const typeInConsole = async (text) => {
-  await tab('console')
+  // A click on the tab that is open folds the panel away.
+  if (!(await js(`!!document.querySelector('.console input')?.offsetParent`))) await tab('console')
   await click('.console input')
   await send('Input.insertText', { text })
   await key('Enter', 'Enter', 13, 0, '\r')
-  await sleep(600)
+  await done()
+  await sleep(300)
   await tab('mixer')
 }
+/** Until the window has the answer to everything it asked for so far. The engine can be busy for a
+ *  second or two; clicks on what the window still shows of before go to the wrong things. */
+const done = () => js(`window.__crucible.run('project.info', { quiet: true }).then(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0))))`)
 /** What the window itself holds: asked through the page, so it is the page's own state. */
 const pageState = () => js(`window.__TAURI_INTERNALS__.invoke('exec', { line: 'project.info', since: null }).then((r) => ({ folder: r.state.folder, dirty: r.state.dirty, name: r.state.project.name, end: r.state.project.end ?? 0, tracks: r.state.project.tracks, clips: r.state.project.clips.length }))`)
-/** Where the timeline's view is: scroll in pixels, pixels per beat, and where the song's end is drawn. */
-const view = async () => { const [x, ppb, end] = (await js(`document.getElementById('timeline').dataset.view ?? ''`)).split(' ').map(Number); return { x, ppb, end } }
-const wheel = async (x, y, deltaY, modifiers = 0) => { await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY, modifiers }); await sleep(120) }
-const dragWith = async (x0, y0, x1, y1, modifiers = 0) => {
-  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0, y: y0, modifiers })
-  await mouse('mousePressed', x0, y0, { modifiers })
-  for (let i = 1; i <= 8; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0 + (x1 - x0) * i / 8, y: y0 + (y1 - y0) * i / 8, button: 'left', buttons: 1, modifiers }); await sleep(15) }
-  await mouse('mouseReleased', x1, y1, { modifiers })
-  await sleep(250)
-}
 
 if (cdFile && saveRoot) {
-  // 10. Work first, save later: a project never saved takes a file, from the "Add audio" button
-  // on an empty audio track, chosen in the system's file picker (the test answers for the picker).
-  await typeInConsole('project.new --discard; track.add Gtr --kind audio')
+  // 10. Work first, save later: a project never saved takes a file, from "Browse for audio" in the
+  // track's options (D-060: the empty lane no longer has its own "Add audio" button), chosen in the
+  // system's file picker (the test answers for the picker).
+  await typeInConsole('project.new --discard; track.add Gtr')
   const tl = await rectOf('#timeline')
   const rowH = await js(`parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--row-h')) || 72`)
   await reset()
-  await clickAt(tl.x + 14 + 62, tl.y + 30 + rowH / 2)
+  await trackOptions()
+  const opts = await js(`[...document.querySelectorAll('#layer .menu > *')].map((b) => b.textContent)`)
+  check('a track\'s wrench offers Browse, its inputs and instruments, as one plain list', opts[0]?.startsWith('Browse for audio') && opts.includes('Input') && opts.includes('Instrument') && opts.some((x) => x.startsWith('Input 1')) && opts.some((x) => x.startsWith('More instruments')) && !opts.some((x) => x.startsWith('No input')), opts.join(' | ').slice(0, 300))
+  await menuPick('Browse for audio')
   await sleep(1300)
-  check('"Add audio" on an empty audio track opens the file picker, with no path to type', (await seen()).commands.some((c) => c.startsWith('ui.pick_files')), (await seen()).commands.join(' | ').slice(0, 160))
+  check('"Browse for audio" opens the file picker, with no path to type', (await seen()).commands.some((c) => c.startsWith('ui.pick_files')), (await seen()).commands.join(' | ').slice(0, 160))
   const asked = await js(`document.querySelector('#layer .dialog h2')?.textContent ?? ''`)
   check('importing a file at another rate asks whether to convert', /Convert/.test(asked), asked)
   let problems = await popupProblems()
@@ -760,7 +601,7 @@ await escape()
 // test instrument (crates/crucible-test-synth: a real VST3 plugin, loaded like any other) and a
 // plugin list of its own, so this is the first scan on this "machine".
 {
-  const said = (title) => new Promise((done) => {
+  const said = (title: string): Promise<string> => new Promise((done) => {
     let out = ''
     const p = spawn(devtool, ['close-window', title])
     p.stdout.on('data', (d) => { out += d })
@@ -776,7 +617,7 @@ await escape()
   await click('[data-add="instrument"]')
   let names = []
   for (let i = 0; i < 80 && !names.length; i++) { await sleep(250); names = await js(`[...document.querySelectorAll('#layer .inst-pick [data-id] b')].map((b) => b.textContent)`) }
-  check('adding an instrument track opens the picker, which finds the plugins installed', names.includes('Crucible Test Tone'), names.join(', ') || await js(`document.querySelector('#layer .inst-pick')?.textContent.slice(0, 160) ?? 'no picker'`))
+  check('+ Instrument opens the picker, which finds the plugins installed', names.includes('Crucible Test Tone'), names.join(', ') || await js(`document.querySelector('#layer .inst-pick')?.textContent.slice(0, 160) ?? 'no picker'`))
   let problems = await popupProblems()
   check('...and the picker is sound, with Scan again and Add a folder', problems.length === 0 && await js(`['#pl-scan', '#pl-folder'].every((s) => document.querySelector(s))`), problems.join('; '))
   await click('#pl-find')
@@ -796,7 +637,7 @@ await escape()
   const s = await seen()
   check('...all through the engine\'s commands', ['track.add', 'plugin.scan', 'instrument.set', 'instrument.show'].every((c) => s.commands.some((x) => x.startsWith(c))), s.commands.join(' | ').slice(0, 300))
   await sleep(400)
-  check('the track shows its instrument and a lit keyboard button', await js(`(() => { const row = [...document.querySelectorAll('#header-rows .track')].at(-1); return row.querySelector('.tinst')?.textContent === 'Crucible Test Tone' && !!row.querySelector('.tbtn.k.on') })()`), await js(`[...document.querySelectorAll('#header-rows .track')].at(-1).querySelector('.row1').textContent`))
+  check('the track shows its instrument and a lit keyboard button', await js(`(() => { const row = [...document.querySelectorAll('#header-rows .track')].at(-1); return row.querySelector('.tinst.inst span')?.textContent === 'Crucible Test Tone' && !!row.querySelector('.tbtn.k.on') })()`), await js(`[...document.querySelectorAll('#header-rows .track')].at(-1).querySelector('.row1').textContent`))
 
   // The plugin's window is a real one: found by its title and closed the way its own X closes it.
   const closed = await said('Crucible Test Tone - VST3')
@@ -872,7 +713,7 @@ await escape()
 
   // One click, one meaning (Dzyan, 2026-11-28): a left-click on the instrument opens its window
   // and shows no menu; the right-click menu, on the instrument or anywhere on the track, has it all.
-  await click('#header-rows .tinst', await last('#header-rows .tinst'))
+  await click('#header-rows .tinst.inst', await last('#header-rows .tinst.inst'))
   me = await until((v) => v?.editor, 30)
   const noMenu = await js(`!document.querySelector('#layer .menu')`)
   check('a left-click on the instrument opens its window, with no menu', me?.editor === true && noMenu, `editor ${me?.editor}, menu ${!noMenu}`)
@@ -882,7 +723,7 @@ await escape()
   const pluginTitle = 'Crucible Test Tone - VST3'
   const before = await tool('window', pluginTitle)
   await tool('window', pluginTitle, '--minimize')
-  await click('#header-rows .tinst', await last('#header-rows .tinst'))
+  await click('#header-rows .tinst.inst', await last('#header-rows .tinst.inst'))
   await sleep(600)
   const after = await tool('window', pluginTitle)
   check("the plugin's window has no minimise button of its own", /minimize-box=no/.test(before), before.trim())
@@ -892,9 +733,10 @@ await escape()
   // (it read "Close" once, 2026-11-28, when asked too soon).
   await until((v) => v && !v.editor, 30)
   await sleep(400)
-  await rightClick('#header-rows .tinst', await last('#header-rows .tinst'))
+  await rightClick('#header-rows .tinst.inst', await last('#header-rows .tinst.inst'))
   const items = await js(`document.querySelector('#layer .menu')?.textContent ?? ''`)
-  check('...and the right-click menu has its window, a test note, the keyboard, change and removal', ["Open Crucible Test Tone's window", 'test note', 'Keyboard and channel', 'Change instrument', 'Remove instrument', 'Rename', 'Effects'].every((t) => items.includes(t)), items.slice(0, 260))
+  const ticked = await js(`[...document.querySelectorAll('#layer .menu button.on')].map((b) => b.textContent)`)
+  check('...and the right-click menu has the track\'s options: its instrument ticked, a test note, the keyboard, more instruments, removal, Browse and inputs', ['test note', 'Keyboard and channel', 'More instruments', 'Remove instrument', 'Browse for audio', 'Input 1', 'Rename', 'Effects'].every((t) => items.includes(t)) && ticked.length === 1 && ticked[0].startsWith('Crucible Test Tone'), items.slice(0, 300))
   await menuItem('Keyboard and channel')
   problems = await popupProblems()
   check('the keyboard question is sound and offers all keyboards and all channels', problems.length === 0 && await js(`document.querySelector('#kb-name')?.options[0].textContent === 'All keyboards' && document.querySelector('#kb-ch')?.options.length === 17`), problems.join('; '))
@@ -909,7 +751,7 @@ await escape()
 
   // Two instruments on one keyboard (Dzyan, 2026-11-29: two Keyscapes, "it should still send
   // those notes to both tracks"): a click on the second track's button adds it; the first stays.
-  await typeInConsole('track.add "Second Keys" --kind instrument; instrument.set "Second Keys" "Crucible Test Tone"')
+  await typeInConsole('track.add "Second Keys"; instrument.set "Second Keys" "Crucible Test Tone"')
   await sleep(1500)
   const liveNow = async () => (await inst()).instruments.filter((i: any) => i.live).map((i: any) => i.track)
   // Loading an instrument gives it the keyboards alone (D-044); put them back on the first track
@@ -932,14 +774,16 @@ await escape()
   await sleep(800)
 
   await rightClick('#header-rows .track .tname', await last('#header-rows .track .tname'))
+  const keysId = me.track
   await menuItem('Remove instrument')
-  me = await until((v) => v?.state === 'none', 20)
+  let gone = false
+  for (let i = 0; i < 20 && !gone; i++) { await sleep(250); gone = !(await inst()).instruments.some((x) => x.track === keysId) }
   await sleep(300)
-  const asks = await js(`[...document.querySelectorAll('#header-rows .track')].at(-1).querySelector('.tinst')?.textContent`)
+  const left = await js(`[...document.querySelectorAll('#header-rows .track')].at(-1).querySelector('.tinst.inst, .tbtn.k') === null`)
   await click('#timeline')
   await key('z', 'KeyZ', 90, 2)
-  const again = await until((v) => v?.state === 'loaded', 40)
-  check('removing the instrument and undoing it brings it back, loaded', me?.state === 'none' && /Choose instrument/.test(asks ?? '') && again?.state === 'loaded', `${me?.state} | ${asks} | ${again?.state}`)
+  const again = await until((v) => v?.track === keysId && v.state === 'loaded', 40)
+  check('removing the instrument leaves a plain track, and undoing it brings it back, loaded', gone && left && again?.state === 'loaded', `${gone} | ${left} | ${again?.state}`)
 }
 
 // 8. Nothing went wrong inside the page itself.
@@ -959,10 +803,11 @@ check('no errors in the window\'s own code', pageErrors.length === 0, pageErrors
 }
 
 // 18b. D-057: an input track hears its input live, with no switch to press (his word,
-// 2026-12-05). "+ Input" adds an audio track that hears input 1; its input button's menu chooses
-// another input or none.
+// 2026-12-05). "+ Input" adds a track that hears input 1; its input button's menu chooses another
+// input; its wrench takes an instrument too (D-060) and removes the input.
 // Whether this machine's inputs open is not the point here (the dev laptop has no interface).
 {
+  await typeInConsole('project.new --discard')
   const row = `[...document.querySelectorAll('#header-rows .track')].at(-1)`
   const hears = async () => ((await exec('input.status'))[0]?.data?.listening ?? []).map((l) => `${l.name}:${l.hears}`)
   const squashed = await js(`[...document.querySelectorAll('.add-track .btn')].filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent)`)
@@ -970,22 +815,59 @@ check('no errors in the window\'s own code', pageErrors.length === 0, pageErrors
   await click('.add-track [data-add="input"]')
   await sleep(900)
   const t = (await project()).tracks.at(-1)
-  check('+ Input adds an audio track that hears input 1 at once, with no other click', t.kind === 'audio' && JSON.stringify(t.sound_in) === '[1]' && (await hears()).includes(`${t.name}:input 1`) && await js(`${row}.querySelector('.tinst.in.on')?.textContent === 'In 1'`), `${t.name} ${JSON.stringify(t.sound_in)} engine: ${JSON.stringify(await hears())}`)
+  check('+ Input adds a track that hears input 1 at once, with no other click', JSON.stringify(t.sound_in) === '[1]' && (await hears()).includes(`${t.name}:input 1`) && await js(`${row}.querySelector('.tinst.in.on')?.textContent === 'In 1'`), `${t.name} ${JSON.stringify(t.sound_in)} engine: ${JSON.stringify(await hears())}`)
   check('...and it has no headphones button to press', await js(`!${row}.querySelector('.tbtn.l')`))
   await click('#header-rows .tinst.in', (await js(`document.querySelectorAll('#header-rows .tinst.in').length`)) - 1)
-  const items = await js(`[...document.querySelectorAll('#layer .menu button')].map((b) => b.textContent)`)
-  await click('#layer .menu button', items.findIndex((x) => x.startsWith('Inputs 1-2')))
+  const items = await menuLines()
+  const bars = await js(`[...document.querySelectorAll('#layer .menu button')].filter((b) => /^Input/.test(b.textContent)).map((b) => Math.round(b.querySelector('.lvl')?.getBoundingClientRect().width ?? 0))`)
+  check('each input in that menu has a bar for how loud it is just now', bars.length > 1 && bars.every((w) => w >= 30), `${JSON.stringify(bars)} px wide`)
+  await menuPick('Inputs 1-2')
   await sleep(400)
   const t2 = (await project()).tracks.at(-1)
-  check('the input button\'s menu offers no input, each input and pairs, and chooses inputs 1-2', items[0].startsWith('No input') && items.some((x) => x.startsWith('Input 2')) && JSON.stringify(t2.sound_in) === '[1,2]' && await js(`${row}.querySelector('.tinst.in')?.textContent === 'In 1-2'`), `${items.join(' | ')} -> ${JSON.stringify(t2.sound_in)}`)
-  await click('#header-rows .tinst.in', (await js(`document.querySelectorAll('#header-rows .tinst.in').length`)) - 1)
-  await click('#layer .menu button', 0)
+  check('the input button\'s menu offers each input and pairs, no "No input" (his word: mute instead), and chooses inputs 1-2', items[0].startsWith('Input 1') && items.some((x) => x.startsWith('Input 2')) && !items.some((x) => /no input/i.test(x)) && JSON.stringify(t2.sound_in) === '[1,2]' && await js(`${row}.querySelector('.tinst.in')?.textContent === 'In 1-2'`), `${items.join(' | ')} -> ${JSON.stringify(t2.sound_in)}`)
+
+  // D-060: the same track takes an instrument from its wrench, from the remembered list, and keeps
+  // hearing its input; the instrument shows on the track. (Needs the test instrument, found above.)
+  if ((await exec('plugin.list'))[0]?.data?.plugins?.some((p) => p.name === 'Crucible Test Tone')) {
+    await trackOptions()
+    await menuPick('Crucible Test Tone')
+    let loaded = null
+    for (let i = 0; i < 40 && !loaded; i++) { await sleep(250); loaded = (await exec('instrument.status'))[0].data.instruments.find((x) => x.track === t.id && x.state === 'loaded') ?? null }
+    await sleep(300)
+    check('any track takes an instrument from its wrench\'s list, and keeps hearing its input', !!loaded && (await hears()).includes(`${t.name}:inputs 1-2`) && await js(`${row}.querySelector('.tinst.inst span')?.textContent === 'Crucible Test Tone' && !!${row}.querySelector('.tinst.in')`), `${JSON.stringify(loaded)?.slice(0, 120)} ${JSON.stringify(await hears())}`)
+    await exec(`instrument.hide #${t.id}`)
+    await trackOptions()
+    await menuPick('Remove instrument')
+    await sleep(400)
+  }
+
+  // His word, 2026-12-05: "These errors should go into the Console", not over the window. An input
+  // that cannot be heard (here: a rate no shared device runs at) puts one red line in the console,
+  // counts it on the Console tab and turns the input button red.
+  const driver = (await exec('audio.output'))[0]?.data?.choice?.driver ?? null
+  const toasts0 = await js(`document.querySelectorAll('.toast').length`)
+  await click('#panel-tabs .tab[data-tab="mixer"]')
+  await exec('audio.output --driver shared; project.rate 176400')
+  let badge = ''
+  for (let i = 0; i < 30 && !badge; i++) { await sleep(200); badge = await js(`document.querySelector('#panel-tabs .tab[data-tab="console"] .badge')?.textContent ?? ''`) }
+  const red = await js(`!!${row}.querySelector('.tinst.in.bad')`)
+  const toasted = await js(`[...document.querySelectorAll('.toast')].slice(${toasts0}).map((x) => x.textContent).filter((x) => /cannot be heard/.test(x))`)
+  await click('#panel-tabs .tab[data-tab="console"]')
+  await sleep(300)
+  const line = await js(`[...document.querySelectorAll('.console .out .err')].map((x) => x.textContent).filter((x) => x.startsWith('The input cannot be heard')).length`)
+  const cleared = await js(`!document.querySelector('#panel-tabs .tab[data-tab="console"] .badge')`)
+  check('an input that cannot be heard goes into the console with a count on its tab, no message over the window', +badge >= 1 && red && toasted.length === 0 && line >= 1 && cleared, `badge "${badge}", red ${red}, messages ${JSON.stringify(toasted)}, lines ${line}, cleared ${cleared}`)
+  await exec(`project.rate 48000; audio.output --driver ${driver ?? 'auto'}`)
+  await sleep(800)
+
+  await trackOptions()
+  await menuPick('Remove input')
   await sleep(500)
-  check('..."No input" stops hearing it, and the track offers Browse instead', (await hears()).length === 0 && await js(`!${row}.querySelector('.tinst.in') && ${row}.querySelector('.tinst.browse')?.textContent === 'Browse'`), JSON.stringify(await hears()))
+  check('..."Remove input" in the wrench stops hearing it, leaving a plain track with no Browse button', (await hears()).length === 0 && await js(`!${row}.querySelector('.tinst')`), JSON.stringify(await hears()))
 }
 
-// 18c. His word, 2026-12-05: "+ Audio" goes straight to the file browser; an audio track has
-// "Browse", and each file browsed onto it goes after the last one. The test answers the picker
+// 18c. His word, 2026-12-05: "+ Audio" goes straight to the file browser; a track's wrench has
+// "Browse for audio", and each file browsed onto it goes after the last one. The test answers the picker
 // with its 44.1 kHz file, so the convert question comes first, as it would for him.
 if (cdFile) {
   const convert = async () => {
@@ -1003,10 +885,11 @@ if (cdFile) {
   const on = async () => (await project()).clips.filter((c) => c.track === t.id).sort((a, b) => a.start - b.start)
   const first = await on()
   check('+ Audio opens the file browser at once, and the file lands on the new track at the start', opened && first.length === 1 && first[0].start === 0, `browser ${opened}, ${first.length} clip(s) on ${t.name}`)
-  await click('#header-rows .tinst.browse', (await js(`document.querySelectorAll('#header-rows .tinst.browse').length`)) - 1)
+  await trackOptions()
+  await menuPick('Browse for audio')
   await convert()
   const two = await on()
-  check('Browse on the track puts the next file right after the last one', two.length === 2 && two[1].start === two[0].start + two[0].length, JSON.stringify(two.map((c) => [c.start, c.length])))
+  check('"Browse for audio" in the track\'s wrench puts the next file right after the last one', two.length === 2 && two[1].start === two[0].start + two[0].length, JSON.stringify(two.map((c) => [c.start, c.length])))
 }
 
 // 18d. His word, 2026-12-05: the top bar, the track list and the bottom panel can be resized with
@@ -1047,67 +930,390 @@ if (cdFile) {
   await js(`localStorage.removeItem('crucible.frames'); ['--top-zoom', '--header-w', '--panel-h'].forEach((p) => document.documentElement.style.removeProperty(p))`)
 }
 
+// 18e. Found by breaking it on purpose (his word, 2026-12-22: "try to break stuff ... try to create
+// chaos and see how it handles it"). What a random hand finds (gui-chaos.ts) ends up here as well.
+if (cdFile) {
+  const soon = async (f: () => any, ok: (v: any) => boolean = Boolean, tries = 40) => { let v = await f(); for (let i = 0; i < tries && !ok(v); i++) { await sleep(100); v = await f() } return v }
+  const title = () => js(`document.querySelector('#layer .dialog h2')?.textContent ?? ''`)
+  const told = () => js(`[...document.querySelectorAll('#toasts .toast')].map((t) => t.textContent).join(' | ')`)
+  const text = (sel: string) => js(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); return (e?.matches('input') ? e.value : e?.textContent) ?? '' })()`)
+  const answer = async (starts: string) => click('#layer footer button', await js(`[...document.querySelectorAll('#layer footer button')].findIndex((b) => b.textContent.startsWith(${JSON.stringify(starts)}))`))
+  /** One key event, without the pause a finger makes. `more`: 2 for Ctrl, autoRepeat for a held key. */
+  const stroke = (type: string, k: string, code: string, vk: number, more = {}) => send('Input.dispatchKeyEvent', { type, key: k, code, windowsVirtualKeyCode: vk, ...more })
+  const typeOver = async (sel: string, s: string) => { await click(sel); await key('a', 'KeyA', 65, 2); await send('Input.insertText', { text: s }) }
+  const gain = async () => (await project()).tracks[0].gain_db
+
+  await typeInConsole(`project.new --discard; project.rate 44100; track.add Gtr; clip.place Gtr 0 "${cdFile}"`)
+  await key('Home', 'Home', 36)
+
+  // Menus: "Sizing of some menu items as a little large" (his word, 2026-12-22).
+  await trackOptions()
+  const tall = await js(`Math.max(...[...document.querySelectorAll('#layer .menu button')].map((b) => b.getBoundingClientRect().height))`)
+  check('a menu\'s lines are small: 26 px at most', tall > 14 && tall <= 26, `${tall} px`)
+  await escape()
+
+  await click('#header-rows .track .tname')
+  await key('F2', 'F2', 113)
+  await key('a', 'KeyA', 65, 2)
+  await send('Input.insertText', { text: '--- Drums ---' })
+  await key('Enter', 'Enter', 13, 0, '\r')
+  await done()
+  check('a track can be called "--- Drums ---"', (await project()).tracks[0].name === '--- Drums ---', (await project()).tracks[0].name)
+
+  // Ctrl+S did nothing while the cursor was in a text box on the page.
+  await click('#header-rows .track .tname')
+  await key('F2', 'F2', 113)
+  await key('a', 'KeyA', 65, 2)
+  await send('Input.insertText', { text: 'Saved name' })
+  await key('s', 'KeyS', 83, 2)
+  const saving = await soon(title, (t) => /^Save project/.test(t))
+  check('Ctrl+S in the middle of typing a name takes the name and saves', /^Save project/.test(saving) && (await project()).tracks[0].name === 'Saved name', `${(await project()).tracks[0].name}, "${saving}"`)
+  await escape()
+
+  // A long menu opened near the lower edge of a small window ended below it.
+  await send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 520, deviceScaleFactor: 0, mobile: false })
+  await sleep(300)
+  await rightClick('#header-rows .track .tname')
+  await sleep(400)
+  const menuAt = await js(`(() => { const r = document.querySelector('#layer .menu')?.getBoundingClientRect(); return r ? [r.top, r.bottom, innerHeight] : [] })()`)
+  check('a long menu fits a small window', menuAt.length === 3 && menuAt[0] >= 0 && menuAt[1] <= menuAt[2] && (await popupProblems()).length === 0, `from ${menuAt[0]} to ${menuAt[1]} of ${menuAt[2]} px`)
+  await send('Emulation.clearDeviceMetricsOverride')
+  check('...and closes when the window changes size', await soon(async () => !(await layerOpen())))
+  await sleep(300)
+
+  // The list of instruments came up between the press on the tempo and its release: the text box
+  // behind it never closed, and the page showed nothing new from then on.
+  const beat = await rectOf('#f-tempo')
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: beat.cx, y: beat.cy })
+  await mouse('mousePressed', beat.cx, beat.cy)
+  await js(`document.querySelector('.add-track [data-add="instrument"]').click()`)
+  await soon(layerOpen)
+  await mouse('mouseReleased', beat.cx, beat.cy)
+  await sleep(200)
+  await escape()
+  await js(`window.__crucible.run('track.mute 1 --state on', { quiet: true })`)
+  check('a dialog that comes up during a click leaves the page alive', await soon(() => js(`document.querySelectorAll('#header-rows .track').length === 2 && !!document.querySelector('#header-rows .tbtn.m.on')`)), await js(`document.querySelectorAll('#header-rows .track').length + ' tracks on screen'`))
+  await typeInConsole('track.mute 1 --state off; track.remove 2')
+
+  // Play and Stop, by a hand in a hurry.
+  await click('#timeline')
+  await stroke('keyDown', ' ', 'Space', 32)
+  // Fourteen in all: if each counted, the song would end stopped.
+  for (let i = 0; i < 13; i++) { await stroke('keyDown', ' ', 'Space', 32, { autoRepeat: true }); await sleep(30) }
+  await stroke('keyUp', ' ', 'Space', 32)
+  await soon(status, (s) => s.playing, 20)
+  await sleep(300)
+  check('Space held down starts the song once', (await status()).playing === true)
+  await key(' ', 'Space', 32)
+  check('...and pressed again stops it', !(await soon(status, (s) => !s.playing)).playing)
+  const play = await rectOf('#t-play')
+  for (let i = 0; i < 2; i++) { await clickAt(play.cx, play.cy, 20); await sleep(30) }
+  await sleep(1500)
+  check('Play and a Stop right after it leave the song stopped, on screen too', !(await status()).playing && !(await js(`window.__crucible.tp.playing`)))
+  await typeInConsole('transport.play')
+  const lit = await soon(() => js(`window.__crucible.tp.playing`))
+  const p0 = await js(`window.__crucible.tp.pos`)
+  await sleep(400)
+  check('a song started from the console shows as playing, its playhead moving', lit && (await js(`window.__crucible.tp.pos`)) > p0)
+  // The list of devices takes up to three seconds: Stop waited behind it.
+  await click('#gear')
+  let slowest = 0
+  for (let i = 0; i < 8; i++) { const t0 = Date.now(); await status(); slowest = Math.max(slowest, Date.now() - t0); await sleep(50) }
+  check('opening Settings while the song plays does not hold up the engine', slowest < 500, `${slowest} ms at most`)
+  await escape()
+  if ((await status()).playing) await key(' ', 'Space', 32)
+  await soon(status, (s) => !s.playing)
+  await key('Home', 'Home', 36)
+
+  // Drags taken back, or not meant as drags.
+  const box = await rectOf('#timeline'), high = await js(`parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--row-h')) || 72`), now = await view()
+  const at = (beat: number) => box.x + beat * now.ppb - now.x, strip = box.y + 30 + 11, body = box.y + 30 + high / 2 + 10
+  const c0 = (await project()).clips[0], len = c0.length / PPQ
+  const mid = async (x: number, y: number) => send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', buttons: 1 })
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at(1), y: strip })
+  await mouse('mousePressed', at(1), strip)
+  for (let i = 1; i <= 6; i++) { await mid(at(1 + i / 2), strip); await sleep(15) }
+  await escape()
+  await mid(at(5), strip)
+  await mouse('mouseReleased', at(5), strip)
+  await sleep(300)
+  check('Escape in the middle of a drag leaves the clip where it was', (await project()).clips[0].start === c0.start, `start ${(await project()).clips[0].start}`)
+  // An end off the grid: a 3 px drag that counted would snap it to beat 4.
+  await typeInConsole('clip.trim #1 --end 3.9')
+  const c1 = (await project()).clips[0]
+  await drag(at(3.9) - 2, body, at(3.9) - 5, body)
+  check('a click on a clip\'s edge with an unsteady hand (3 px) trims nothing', c1.length !== c0.length && (await project()).clips[0].length === c1.length, `${c1.length / PPQ} to ${(await project()).clips[0].length / PPQ} beats`)
+
+  // Escape puts back what was selected, marked and in view before the press (D-061).
+  const uiNow = (what: string) => js(`(() => { const v = window.__crucible.ui.${what}; return JSON.stringify(v instanceof Set ? [...v] : v) })()`)
+  const empty = box.y + 30 + high * 1.5
+  /** Press, move, Escape while still moving, let go. What `mid` was just before Escape. */
+  const takeBack = async (x0: number, y0: number, x1: number, y1: number, mid = 'scrollX', modifiers = 0) => {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0, y: y0, modifiers })
+    await mouse('mousePressed', x0, y0, { modifiers })
+    for (let i = 1; i <= 6; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0 + (x1 - x0) * i / 6, y: y0 + (y1 - y0) * i / 6, button: 'left', buttons: 1, modifiers }); await sleep(20) }
+    const was = await uiNow(mid)
+    await escape()
+    await mouse('mouseReleased', x1, y1, { modifiers })
+    await sleep(250)
+    return was
+  }
+  await clickAt(at(1), strip)
+  const chosen = await uiNow('selClips')
+  const during = await takeBack(at(0.5), empty, at(3), box.y + 40, 'selClips')
+  check('a rubber band taken back with Escape leaves the clips that were selected', chosen === '[1]' && (await uiNow('selClips')) === chosen, `${chosen}, ${during} during, ${await uiNow('selClips')} after`)
+  await drag(at(0.5), body, at(2.5), body)
+  const markedPart = await uiNow('range')
+  await takeBack(at(0.5), empty, at(3), empty)
+  check('...and the part that was marked', markedPart !== 'null' && (await uiNow('range')) === markedPart, `${markedPart}, then ${await uiNow('range')}`)
+  await typeInConsole('project.end 400')
+  const viewed = await uiNow('scrollX'), panned = await takeBack(at(3), empty, at(3) - 150, empty, 'scrollX', 2)
+  check('...and a view dragged away is back where it was', panned !== viewed && (await uiNow('scrollX')) === viewed, `${viewed}, ${panned} during, ${await uiNow('scrollX')} after`)
+  await typeInConsole('project.end 0')
+
+  // Faders past their ends.
+  await typeInConsole('track.gain #1 20')
+  const slider = await rectOf('#header-rows .hfader')
+  await drag(slider.cx, slider.cy, slider.cx - 6, slider.cy)
+  const less = await gain()
+  check('a level typed above the fader\'s top (+20 dB) changes a little for a small drag', less > 14 && less < 20, `${less} dB`)
+  await typeInConsole('track.gain #1 -90')
+  await wheel(slider.cx, slider.cy, 100)
+  await sleep(700)
+  check('turning the wheel down on a silent track leaves it silent', (await gain()) <= -90, `${await gain()} dB`)
+  await typeInConsole('track.gain #1 -3.25')
+  const num = await rectOf('#header-rows .knob-num.gain')
+  await takeBack(num.cx, num.cy, num.cx, num.cy - 40)
+  check('a level dragged and taken back with Escape is exactly what it was (-3.25 dB)', (await gain()) === -3.25, `${await gain()} dB`)
+  await typeInConsole('track.gain #1 0')
+
+  // Ctrl+D twice before the first copy is there.
+  await clickAt(at(1), strip)
+  for (let i = 0; i < 2; i++) for (const type of ['keyDown', 'keyUp']) await stroke(type, 'd', 'KeyD', 68, { modifiers: 2 })
+  await done()
+  await sleep(400)
+  const copies = (await project()).clips.filter((c) => c.track === 1).sort((a, b) => a.start - b.start)
+  check('Ctrl+D twice in a hurry makes two copies, one after the other', copies.length === 3 && copies.every((c, i) => i === 0 || c.start >= copies[i - 1].start + copies[i - 1].length), JSON.stringify(copies.map((c) => [c.start / PPQ, c.length / PPQ])))
+
+  // Files dropped on the window.
+  const panel = await rectOf('#panel'), rowsNow = (await project()).tracks.length, head = Math.round((await js(`window.__crucible.tp.pos`)) * PPQ)
+  await drop([cdFile], panel.cx, panel.cy)
+  const more = await soon(project, (p) => p.tracks.length > rowsNow && p.clips.length === 4)
+  check('a file dropped outside the tracks gets a track of its own, at the playhead', more.tracks.length === rowsNow + 1 && more.clips.at(-1).track === more.tracks.at(-1).id && Math.abs(more.clips.at(-1).start - head) <= 1, JSON.stringify([more.tracks.length, more.clips.at(-1)?.start, head]))
+  const broken = join(dirname(cdFile), 'broken.wav')
+  writeFileSync(broken, 'this is no sound file')
+  await drop([broken], box.cx, box.cy)
+  const why = await soon(told, (t) => /could not be imported/.test(t))
+  check('a broken file is refused by name, with the reason, and leaves no empty track behind', /broken\.wav/.test(why) && (await project()).tracks.length === rowsNow + 1, why.slice(-200))
+
+  // Export: the place to save in Windows' own window; a taken name; stopping half-way.
+  const picked = join(saveRoot, 'Picked name.wav'), openExport = async () => { await key('E', 'KeyE', 69, 10); await soon(title, (t) => t === 'Export') }
+  await openExport()
+  await click('#layer [data-browse]')
+  const filled = await soon(() => text('#layer [data-file]'), (v) => v === picked)
+  check('Export\'s Browse opens the system\'s "save as" window and fills in what was chosen there', filled === picked, filled)
+  let out = false
+  for (let i = 0; i < 12; i++) { await stroke('keyDown', 'Tab', 'Tab', 9); await stroke('keyUp', 'Tab', 'Tab', 9); out ||= await js(`!!document.activeElement?.closest('#app')`) }
+  check('Tab stays in an open dialog and never reaches a button behind it', !out)
+  await click('#layer [data-go]')
+  await soon(layerOpen, (v) => !v, 100)
+  check('Export writes that file', existsSync(picked) && statSync(picked).size > 100_000 && /Exported/.test(await told()), await told())
+  const written = existsSync(picked) ? statSync(picked).mtimeMs : 0
+  await openExport()
+  await typeOver('#layer [data-file]', picked)
+  await key('Enter', 'Enter', 13, 0, '\r')
+  const taken = await soon(() => text('#layer [data-say]'), (t) => /already there/.test(t))
+  check('a name that is taken is asked about before anything is written', /already there/.test(taken) && /Replace it/.test(await text('#layer [data-go]')) && statSync(picked).mtimeMs === written, taken)
+  await click('#layer [data-go]')
+  await soon(layerOpen, (v) => !v, 100)
+  check('...and "Replace it" replaces it', !(await layerOpen()) && statSync(picked).mtimeMs > written)
+  await typeInConsole('project.end 2000')
+  await openExport()
+  await click('#layer [data-g="fmt"] [data-v="mp3"]')
+  await typeOver('#layer [data-file]', join(saveRoot, 'Stopped.mp3'))
+  await key('Enter', 'Enter', 13, 0, '\r')
+  const pct = await soon(() => text('#layer .pct'), (t) => /\d+ ?%/.test(t))
+  await escape()
+  const stays = await layerOpen()
+  // F9 while the export holds the engine: the moment is marked now, not when it ends.
+  await key('F9', 'F9', 120)
+  const markTold = await soon(told, (t) => /Marked in the log/.test(t), 20)
+  const markLine = () => { try { return readFileSync(logFile, 'utf8').split('\n').find((l) => / MARK /.test(l) && /busy for [\d.]+ s with: project\.export/.test(l)) ?? '' } catch { return '' } }
+  const marking = await soon(async () => markLine(), Boolean, 20)
+  const exporting = await layerOpen() && /\d+ ?%|ring out/.test(await text('#layer .pct'))
+  check('F9 during an export marks the moment in the log at once', /Marked in the log/.test(markTold) && !!marking && exporting, marking.slice(0, 160) || markTold.slice(-120))
+  await click('#layer [data-stop]')
+  const end = await soon(() => text('#layer [data-say]'), (t) => /No file was written/.test(t))
+  check('a long export says how far it is, Escape does not hide it, and Cancel stops it with no file left behind', /\d+ ?%/.test(pct) && stays && /No file was written/.test(end) && !readdirSync(saveRoot).some((f) => /Stopped/.test(f)), `"${pct}", then "${end}"`)
+  await escape()
+  await typeInConsole('project.end 0')
+
+  // The browser's own keys, from inside a text field.
+  await js(`window.__stay = 1; addEventListener('keydown', (e) => { (window.__keys ??= []).push(e.key + (e.defaultPrevented ? ' held back' : '')) }, true)`)
+  await tab('console')
+  await click('.console input')
+  await key('F5', 'F5', 116)
+  await sleep(500)
+  const stay = await js(`window.__stay ?? 0`), keys = await js(`window.__keys ?? []`)
+  await key('F9', 'F9', 120)
+  const marked = await title()
+  await escape()
+  check('F5 in the console does not load the window afresh, and F9 marks the moment from there too', stay === 1 && keys[0] === 'F5 held back' && /Marked/.test(marked), `${JSON.stringify(keys)} "${marked}"`)
+  await click('.console input')
+  await click('#header-rows .track .tname')
+  await js(`window.__crucible.changed()`)
+  await sleep(150)
+  check('a click elsewhere takes the keys out of the console\'s box, also after the next redraw', !(await js(`document.activeElement?.matches('.console input')`)))
+  await tab('mixer')
+
+  // The piano roll: Del means the note, never the clip that holds it.
+  const id = (await project()).next_clip_id, row = (await project()).tracks.length
+  await typeInConsole(`track.add Keys; clip.add Keys 0 4; note.add ${id} 60 0 1; note.add ${id} 64 1 1`)
+  const keyRow = box.y + 30 + high * (row + 0.5)
+  await clickAt(at(3.5), keyRow, 60, 1)
+  await clickAt(at(3.5), keyRow, 60, 2)
+  await sleep(400) // the panel slides in
+  const roll = await rectOf('#panel-body canvas')
+  const least = await js(`parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--piano-row')) || 11`)
+  const lines = Math.max(1, Math.min(128, Math.floor((roll.h - 76) / least))), top = Math.max(lines - 1, Math.min(127, Math.round(62 + lines / 2)))
+  const noteAt = (pitch: number, beat: number): [number, number] => [roll.x + 52 + beat * (roll.w - 52) / 4, roll.y + 22 + (top - pitch + 0.5) * (roll.h - 76) / lines]
+  const notes = async () => (await project()).clips.find((c) => c.id === id)?.content.notes.map((n) => n.pitch).join() ?? 'the clip is gone'
+  await clickAt(...noteAt(62, 3.4))
+  await key('Delete', 'Delete', 46)
+  await done()
+  check('Del in the piano roll with no note chosen deletes nothing, and says so', (await notes()) === '60,64' && /No note is selected/.test(await told()), await notes())
+  await clickAt(...noteAt(64, 1.4))
+  // A press elsewhere (the position in the top bar) leaves the keys with the piano roll.
+  await click('.position')
+  await key('Delete', 'Delete', 46)
+  await done()
+  check('...and with one chosen, that note, also after a click elsewhere in the window', (await notes()) === '60', await notes())
+
+  // What an instrument plays is on its track ("a quick highlight or preview of what input it's on,
+  // and what item in the VST's library is playing", his word, 2026-12-22), and a take is left alone.
+  if ((await exec('plugin.list'))[0]?.data?.plugins?.some((p) => p.name === 'Crucible Test Tone')) {
+    await typeInConsole('instrument.set Keys "Crucible Test Tone"')
+    const sound = await soon(() => js(`[...document.querySelectorAll('#header-rows .tinst.inst em')].at(-1)?.textContent ?? ''`), Boolean, 80)
+    check('the track shows the name of the sound its instrument has chosen', sound === 'Soft Piano', sound || 'nothing')
+    const seen = await js(`(() => { const e = [...document.querySelectorAll('#header-rows .tinst.inst em')].at(-1); if (!e) return []; const r = e.getBoundingClientRect(), b = e.closest('.tinst').getBoundingClientRect(); return [Math.round(r.width), e.scrollWidth - e.clientWidth, Math.round(b.right - r.right)] })()`)
+    check('...in full: without room for both, the plugin\'s name gives way', seen[0] > 30 && seen[1] <= 1 && seen[2] >= 0, `${seen[0]} px wide, ${seen[1]} px cut`)
+    await click('#t-rec')
+    const rec = await soon(status, (s) => !!s.recording)
+    const t0 = Date.now()
+    await clickAt(at(12), box.y + 12)
+    await sleep(600)
+    const later = await status(), beats = (Date.now() - t0) / 500
+    check('a click on the ruler during a take leaves the take and the playhead alone', !!rec.recording && !!later.recording && Math.abs(later.beat - rec.beat - beats) < 1 && Math.abs((await js(`window.__crucible.tp.pos`)) - later.beat) < 1, `beat ${rec.beat?.toFixed(2)} to ${later.beat?.toFixed(2)}, ${beats.toFixed(2)} beats later`)
+    await click('#t-rec')
+    await soon(status, (s) => !s.playing)
+    await exec('instrument.hide Keys')
+  }
+
+  // Settings, Project: one field after the other, with Tab.
+  await click('#gear')
+  await click('.settings nav button', 1)
+  await typeOver('.settings [data-cmd="project.rename"]', 'Chaos')
+  await key('Tab', 'Tab', 9)
+  await sleep(300)
+  await key('Tab', 'Tab', 9)
+  await key('a', 'KeyA', 65, 2)
+  await send('Input.insertText', { text: '133' })
+  await key('Tab', 'Tab', 9)
+  await done()
+  const set = await project()
+  check('Settings, Project: Tab goes from field to field, and each takes what is typed', set.name === 'Chaos' && set.tempo_bpm === 133, `${set.name}, ${set.tempo_bpm} BPM`)
+  await escape()
+
+  // F2 on a track out of view: the list shows it, and every header stays beside its lane.
+  const extra = Array.from({ length: 14 }, (_, i) => `Row${i}`)
+  await typeInConsole(extra.map((n) => `track.add ${n}`).join('; '))
+  const lastId = (await project()).tracks.at(-1).id
+  await js(`(() => { document.activeElement?.blur(); const u = window.__crucible.ui; u.selTrack = ${lastId}; u.scrollY = 0; window.__crucible.flush() })()`)
+  await key('F2', 'F2', 113)
+  await sleep(300)
+  const lined = await js(`(() => { const h = document.getElementById('headers'), b = h.getBoundingClientRect(), r = document.querySelector('#header-rows .track[data-id="${lastId}"]').getBoundingClientRect(); return [h.scrollTop, window.__crucible.ui.scrollY, r.top >= b.top && r.bottom <= b.bottom + 1, !!document.querySelector('#header-rows .tname input')] })()`)
+  check('F2 on a track out of view scrolls to it, headers and lanes in line', lined[0] === 0 && lined[1] > 0 && lined[2] && lined[3], JSON.stringify(lined))
+  // A right-click in that box is the box's own (copy, paste), not the track's menu.
+  const kept = await js(`(() => { const i = document.querySelector('#header-rows .tname input'); if (!i) return []; const e = new MouseEvent('contextmenu', { bubbles: true, cancelable: true }); i.dispatchEvent(e); return [e.defaultPrevented, !!document.querySelector('#layer .menu'), document.activeElement === i] })()`)
+  check('a right-click in a name box keeps the box, with its own menu for copy and paste', kept.length === 3 && !kept[0] && !kept[1] && kept[2], JSON.stringify(kept))
+  await escape()
+  await typeInConsole(extra.map((n) => `track.remove ${n}`).join('; '))
+
+  // A project dropped on the window is opened, not imported, after asking about this one.
+  const saved = join(saveRoot, 'Test Song', 'Test Song.crucible')
+  await drop([saved], box.cx, box.cy)
+  const asks = await soon(title, (t) => /Save changes/.test(t))
+  if (/Save changes/.test(asks)) await answer('Don')
+  const there = await soon(project, (p) => p.name === 'Test Song')
+  check('a project dropped on the window opens, after asking about unsaved changes', /Save changes/.test(asks) && there.name === 'Test Song', `"${asks}", then ${there.name}`)
+
+  // Saved by another computer since it was opened here (E5032): Save asks before it replaces theirs.
+  if (there.name === 'Test Song') {
+    writeFileSync(saved, readFileSync(saved, 'utf8') + '\n')
+    await typeInConsole('track.add Late')
+    await key('s', 'KeyS', 83, 2)
+    const asked = await soon(title, (t) => /Replace the newer/.test(t))
+    if (/Replace the newer/.test(asked)) await answer('Replace it')
+    await soon(async () => (await pageState()).dirty, (d) => !d)
+    check('saving over a version saved elsewhere asks first, and "Replace it" saves', /Replace the newer/.test(asked) && readFileSync(saved, 'utf8').includes('"Late"') && !(await pageState()).dirty, `"${asked}"`)
+  }
+}
+
 // 19. Closing the window with unsaved changes asks first; "Don't save" then closes it (D-042).
 // Last, because the window is gone afterwards. The close is asked for the way the title bar's X
 // asks: from outside the page.
-await js(`(() => { const was = ${JSON.stringify(placeBefore ?? null)}; if (was === null || /crucible-gui-test-/.test(was)) localStorage.removeItem('crucible.place'); else localStorage.setItem('crucible.place', was) })()`)
 {
-  const alive = () => { try { process.kill(Number(appPid), 0); return true } catch { return false } }
   await typeInConsole('track.add Unsaved')
   void tool('close-window', '--pid', appPid)
   let asked = ''
   for (let i = 0; i < 40 && !/Save changes/.test(asked); i++) { await sleep(150); asked = await js(`document.querySelector('#layer .dialog h2')?.textContent ?? ''`).catch(() => '') }
-  check('closing the window with unsaved changes asks first', /Save changes/.test(asked) && alive(), asked || (alive() ? 'no question' : 'the window just closed'))
+  check('closing the window with unsaved changes asks first', /Save changes/.test(asked) && alive(app.pid), asked || (alive(app.pid) ? 'no question' : 'the window just closed'))
   if (/Save changes/.test(asked)) {
     const problems = await popupProblems()
     check('...and that question is sound', problems.length === 0, problems.join('; '))
     const answers = await js(`[...document.querySelectorAll('#layer footer button')].map((b) => b.textContent)`)
     check('...with Save, Don\'t save and Cancel', ['Cancel', 'Save'].every((a) => answers.includes(a)) && answers.some((a) => a.startsWith('Don')), answers.join(' | '))
     await click('#layer footer button', answers.findIndex((a) => a.startsWith('Don')))
-    for (let i = 0; i < 50 && alive(); i++) await sleep(150)
-    check('"Don\'t save" closes the window', !alive())
+    for (let i = 0; i < 50 && alive(app.pid); i++) await sleep(150)
+    check('"Don\'t save" closes the window', !alive(app.pid))
   }
 }
 
+// Section 8 again: what was done after it counts as well.
+check('no errors in the window\'s own code, to the very end', pageErrors.length === 0, pageErrors.slice(0, 2).join(' | ').slice(0, 200))
 ws.close()
 
 // 21. Started with a project file, as a double-click on a .crucible file starts it (D-046): the
 // window has to open it by itself. The project is the one saved above. The first run's log is
 // kept beside the new one, which starts afresh.
-await stopApp()
+await stop(app)
 try { copyFileSync(logFile, logFile.replace(/\.log$/, '.first-run.log')) } catch { /* no log */ }
 const proj = join(saveRoot, 'Test Song', 'Test Song.crucible')
 if (existsSync(proj)) {
-  app = spawn(exe, [proj], { env, stdio: 'ignore' })
-  const again = await findPage()
+  app = start(proj)
+  const second = await attach(port)
   let seen: any = null
-  if (again) {
-    const w2 = new WebSocket(again.webSocketDebuggerUrl)
-    await new Promise((r) => w2.addEventListener('open', r))
-    const waits2 = new Map<number, (d: any) => void>()
-    let n2 = 0
-    w2.addEventListener('message', (m) => { const d = JSON.parse(String(m.data)); if (d.id && waits2.has(d.id)) { waits2.get(d.id)!(d); waits2.delete(d.id) } })
-    const eval2 = (expression: string): Promise<any> => new Promise((r) => { const i = ++n2; waits2.set(i, (d) => r(d.result?.result?.value)); w2.send(JSON.stringify({ id: i, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } })) })
-    for (let i = 0; i < 80; i++) {
-      seen = await eval2(`(async () => { if (!(window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke)) return null
-        const r = await window.__TAURI_INTERNALS__.invoke('exec', { line: 'project.info', since: null })
-        return { name: r.state.project.name, tracks: r.state.project.tracks.length, file: r.state.file ?? null, title: document.querySelector('#proj')?.textContent ?? '' } })()`).catch(() => null)
-      if (seen && seen.name === 'Test Song' && seen.tracks > 0 && seen.title.includes('Test Song')) break
-      await sleep(250)
-    }
-    w2.close()
+  for (let i = 0; second && i < 80; i++) {
+    seen = await second.js(`window.__TAURI_INTERNALS__.invoke('exec', { line: 'project.info', since: null })
+      .then((r) => ({ name: r.state.project.name, tracks: r.state.project.tracks.length, file: r.state.file ?? null, title: document.querySelector('#proj')?.textContent ?? '' }))`).catch(() => null)
+    if (seen && seen.name === 'Test Song' && seen.tracks > 0 && seen.title.includes('Test Song')) break
+    await sleep(250)
   }
+  second?.ws.close()
   check('started with a project file, the window opens it', seen?.name === 'Test Song' && seen.tracks > 0 && /\.crucible$/i.test(seen.file ?? '') && seen.title.includes('Test Song'), JSON.stringify(seen))
-  await stopApp()
+  await stop(app)
 } else if (cdFile) check('started with a project file, the window opens it', false, 'the run saved no project to start with')
 
 // 22. The session log holds no errors from the window itself.
 await sleep(300)
 let bad: string[] = []
-try { bad = readFileSync(logFile, 'utf8').split('\n').filter((l) => / ERROR E9003 | PANIC | CRASH /.test(l)).slice(0, 5) } catch { /* no log */ }
+// Both runs: each starts its log afresh, and the first one's is kept beside it.
+for (const f of [logFile.replace(/\.log$/, '.first-run.log'), logFile]) {
+  try { bad.push(...readFileSync(f, 'utf8').split('\n').filter((l) => / ERROR E9003 | PANIC | CRASH /.test(l)).slice(0, 5)) } catch { /* no log */ }
+}
 check('the session log holds no errors from the window itself', bad.length === 0, bad.map((l) => l.slice(0, 180)).join(' | '))
 
-cleanUp()
+await cleanUp()
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${results.length - failed.length} passed, ${failed.length} failed`)
 console.log(`log: ${logFile}`)

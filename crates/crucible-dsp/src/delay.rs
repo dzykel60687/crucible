@@ -17,7 +17,9 @@ use crate::{Effect, Values};
 pub const NOTE_BEATS: [f64; 12] = [0.0, 4.0, 2.0, 1.0, 0.5, 0.25, 1.5, 0.75, 0.375, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0];
 pub const NOTE_NAMES: &[&str] = &["Off", "1/1", "1/2", "1/4", "1/8", "1/16", "1/4 dotted", "1/8 dotted", "1/16 dotted", "1/4 triplet", "1/8 triplet", "1/16 triplet"];
 
+/// The longest Time, and the longest note value: a whole note at the slowest tempo, 20 BPM.
 const MAX_SECONDS: f64 = 2.0;
+const MAX_NOTE_SECONDS: f64 = 12.0;
 
 pub struct Delay {
     rate: f64,
@@ -44,8 +46,8 @@ pub struct Delay {
 /// Delay time in samples for these settings: the note value at the tempo, or the time in ms.
 pub fn delay_samples(v: &Values, rate: f64, tempo: f64) -> f64 {
     let note = NOTE_BEATS[(v.get("sync") as usize).min(NOTE_BEATS.len() - 1)];
-    let seconds = if note > 0.0 { note * 60.0 / tempo } else { v.get("time") / 1000.0 };
-    (seconds * rate).clamp(2.0, MAX_SECONDS * rate)
+    let (seconds, most) = if note > 0.0 { (note * 60.0 / tempo, MAX_NOTE_SECONDS) } else { (v.get("time") / 1000.0, MAX_SECONDS) };
+    (seconds * rate).clamp(2.0, most * rate)
 }
 
 /// Gentle saturation: slope 1 near zero, approaching +-1. A rational fit to tanh, exact arithmetic.
@@ -68,11 +70,16 @@ impl Delay {
         let wow = (wear * 1.5e-3 * rate, 0.6);
         let flutter = (wear * 0.1e-3 * rate, 6.3);
         // Room for the longest time plus the deepest wobble (Wear 100), whatever the settings, so
-        // a settings change during playback can keep the repeats (`adopt`).
-        let room = (MAX_SECONDS * rate) as usize + (1.6e-3 * rate).ceil() as usize + 8;
-        // Repeats until -90 dB, capped at 30 s (a self-oscillating tape echo never stops).
+        // a settings change during playback can keep the repeats (`adopt`). A note value that lasts
+        // longer takes as many times that as it needs and no more: the room is cleared when the
+        // repeats have died away, and that happens on the audio thread.
+        let longest = MAX_SECONDS * rate;
+        let room = (longest * (d / longest).ceil().max(1.0)) as usize + (1.6e-3 * rate).ceil() as usize + 8;
+        // Repeats until -90 dB. A self-oscillating tape echo never stops, so it is cut after 30 s; one
+        // that dies away has five minutes. (Until 2026-12-23 all were cut after 30 s, which with a
+        // long note value was in the middle of loud repeats.)
         let repeats = if fb <= 0.0 { 1.0 } else if fb >= 1.0 { f64::INFINITY } else { 1.0 - 4.5 * std::f64::consts::LN_10 / crate::math::ln(fb) };
-        let tail = (d * repeats.min(30.0 * rate / d)).min(30.0 * rate) as u64;
+        let tail = (d * repeats).min(if fb >= 1.0 { 30.0 } else { 300.0 } * rate) as u64;
         let (lc, tone) = (if tape { 150.0 } else { 80.0 }, v.get("tone"));
         Delay {
             rate,

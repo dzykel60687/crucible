@@ -6,7 +6,10 @@
 //!
 //! What it does, so tests can predict its output exactly:
 //! - One sine per held key, at the key's pitch, `velocity / 127 * 0.25 * level` loud, no envelope.
-//! - Parameter 0 "Level" (0 to 1, default 1) is its whole saved state: 8 bytes.
+//! - Parameter 0 "Level" (0 to 1, default 1) is the first 8 bytes of its saved state.
+//! - Parameter 2 "Program" chooses one of three names (`PROGRAMS`), as the sound library of a real
+//!   instrument would; it changes nothing in the sound. It is the ninth byte of the state. The
+//!   host is told when it changes, except for the last one: some plugins never say.
 //! - Parameter 1 "Sustain" is what MIDI controller 64 maps to (VST3 has no controller events;
 //!   a host that sends only notes leaves the sustain pedal dead: `12-known-daw-problems.md` P10).
 //!   While it is on, released keys keep sounding.
@@ -29,7 +32,7 @@ mod platform_windows;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
-use vst3::{Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*, uid};
+use vst3::{Class, ComPtr, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*, uid};
 
 pub const NAME: &str = "Crucible Test Tone";
 pub const VENDOR: &str = "Crucible";
@@ -37,6 +40,8 @@ pub const VENDOR: &str = "Crucible";
 pub const BUNDLE: &str = "Crucible Test Tone.vst3";
 pub const PARAM_LEVEL: u32 = 0;
 pub const PARAM_SUSTAIN: u32 = 1;
+pub const PARAM_PROGRAM: u32 = 2;
+pub const PROGRAMS: [&str; 3] = ["Soft Piano", "Glass Bells", "Quiet Strings"];
 /// How long a released key of the bottom octave (1 to 11) takes to fall 60 dB.
 pub const RING_SECONDS: f64 = 5.0;
 
@@ -89,17 +94,27 @@ fn copy_wstring(src: &str, dst: &mut [TChar]) {
     }
 }
 
-/// Read or write the 8-byte state. A short read leaves the level alone.
-unsafe fn read_level(stream: *mut IBStream) -> Option<f64> {
-    let s = ComRef::from_raw(stream)?;
-    let (mut bytes, mut got) = ([0u8; 8], 0i32);
-    (s.read(bytes.as_mut_ptr().cast(), 8, &mut got) == kResultOk && got == 8).then(|| f64::from_le_bytes(bytes)).filter(|v| (0.0..=1.0).contains(v))
+/// Which program a parameter value stands for.
+fn program_at(value: f64) -> usize {
+    ((value * 2.0).round() as usize).min(PROGRAMS.len() - 1)
 }
 
-unsafe fn write_level(stream: *mut IBStream, level: f64) -> tresult {
+/// Read or write the state: the level, then the program. A short read leaves both alone; a state
+/// from before there were programs has the first one.
+unsafe fn read_state(stream: *mut IBStream) -> Option<(f64, f64)> {
+    let s = ComRef::from_raw(stream)?;
+    let (mut bytes, mut got) = ([0u8; 9], 0i32);
+    let _ = s.read(bytes.as_mut_ptr().cast(), 9, &mut got);
+    let level = f64::from_le_bytes(bytes[..8].try_into().ok()?);
+    (got >= 8 && (0.0..=1.0).contains(&level)).then(|| (level, if got == 9 { f64::from(bytes[8]) / 2.0 } else { 0.0 }))
+}
+
+unsafe fn write_state(stream: *mut IBStream, level: f64, program: f64) -> tresult {
     let Some(s) = ComRef::from_raw(stream) else { return kInvalidArgument };
-    let (mut bytes, mut put) = (level.to_le_bytes(), 0i32);
-    s.write(bytes.as_mut_ptr().cast(), 8, &mut put)
+    let (mut bytes, mut put) = ([0u8; 9], 0i32);
+    bytes[..8].copy_from_slice(&level.to_le_bytes());
+    bytes[8] = program_at(program) as u8;
+    s.write(bytes.as_mut_ptr().cast(), 9, &mut put)
 }
 
 // ---------------------------------------------------------------- the sound
@@ -107,6 +122,7 @@ unsafe fn write_level(stream: *mut IBStream, level: f64) -> tresult {
 struct Voices {
     rate: f64,
     level: f64,
+    program: f64,
     sustain: bool,
     /// Per key: loudness while the key is down (0 = silent), whether the pedal alone holds it,
     /// and where its sine is.
@@ -220,13 +236,15 @@ impl IComponentTrait for Processor {
         kResultOk
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
-        if let Some(level) = read_level(state) {
-            self.v.borrow_mut().level = level;
+        if let Some((level, program)) = read_state(state) {
+            let v = &mut *self.v.borrow_mut();
+            (v.level, v.program) = (level, program);
         }
         kResultOk
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
-        write_level(state, self.v.borrow().level)
+        let v = self.v.borrow();
+        write_state(state, v.level, v.program)
     }
 }
 
@@ -269,6 +287,7 @@ impl IAudioProcessorTrait for Processor {
                 match q.getParameterId() {
                     PARAM_LEVEL => v.level = value.clamp(0.0, 1.0),
                     PARAM_SUSTAIN => v.pedal(value >= 0.5),
+                    PARAM_PROGRAM => v.program = value,
                     _ => {}
                 }
             }
@@ -329,6 +348,8 @@ unsafe fn apply(v: &mut Voices, e: &Event) {
 struct Controller {
     level: Cell<f64>,
     sustain: Cell<f64>,
+    program: Cell<f64>,
+    host: RefCell<Option<ComPtr<IComponentHandler>>>,
 }
 
 impl Class for Controller {
@@ -346,8 +367,9 @@ impl IPluginBaseTrait for Controller {
 
 impl IEditControllerTrait for Controller {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
-        if let Some(level) = read_level(state) {
+        if let Some((level, program)) = read_state(state) {
             self.level.set(level);
+            self.program.set(program);
         }
         kResultOk
     }
@@ -358,12 +380,13 @@ impl IEditControllerTrait for Controller {
         kResultOk
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        2
+        3
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
         let (id, title, steps, default) = match index {
             0 => (PARAM_LEVEL, "Level", 0, 1.0),
             1 => (PARAM_SUSTAIN, "Sustain", 1, 0.0),
+            2 => (PARAM_PROGRAM, "Program", PROGRAMS.len() as i32 - 1, 0.0),
             _ => return kInvalidArgument,
         };
         let info = &mut *info;
@@ -375,10 +398,14 @@ impl IEditControllerTrait for Controller {
         info.defaultNormalizedValue = default;
         info.unitId = 0;
         info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
+        if id == PARAM_PROGRAM {
+            info.flags |= ParameterInfo_::ParameterFlags_::kIsProgramChange | ParameterInfo_::ParameterFlags_::kIsList;
+        }
         kResultOk
     }
-    unsafe fn getParamStringByValue(&self, _id: u32, value: f64, string: *mut String128) -> tresult {
-        copy_wstring(&format!("{value:.2}"), &mut *string);
+    unsafe fn getParamStringByValue(&self, id: u32, value: f64, string: *mut String128) -> tresult {
+        let text = if id == PARAM_PROGRAM { PROGRAMS[program_at(value)].to_string() } else { format!("{value:.2}") };
+        copy_wstring(&text, &mut *string);
         kResultOk
     }
     unsafe fn getParamValueByString(&self, _id: u32, _string: *mut TChar, _value: *mut f64) -> tresult {
@@ -394,6 +421,7 @@ impl IEditControllerTrait for Controller {
         match id {
             PARAM_LEVEL => self.level.get(),
             PARAM_SUSTAIN => self.sustain.get(),
+            PARAM_PROGRAM => self.program.get(),
             _ => 0.0,
         }
     }
@@ -401,11 +429,20 @@ impl IEditControllerTrait for Controller {
         match id {
             PARAM_LEVEL => self.level.set(value),
             PARAM_SUSTAIN => self.sustain.set(value),
+            PARAM_PROGRAM => {
+                self.program.set(value);
+                if program_at(value) + 1 < PROGRAMS.len()
+                    && let Some(host) = &*self.host.borrow()
+                {
+                    host.restartComponent(RestartFlags_::kParamValuesChanged);
+                }
+            }
             _ => return kInvalidArgument,
         }
         kResultOk
     }
-    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        *self.host.borrow_mut() = ComRef::from_raw(handler).map(|h| h.to_com_ptr());
         kResultOk
     }
     unsafe fn createView(&self, _name: *const c_char) -> *mut IPlugView {
@@ -465,9 +502,9 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let cid = *(cid as *const TUID);
         let instance = if cid == PROCESSOR_CID {
-            ComWrapper::new(Processor { v: RefCell::new(Voices { rate: 48_000.0, level: 1.0, sustain: false, gain: [0.0; 128], pedal_held: [false; 128], ringing: [false; 128], phase: [0.0; 128] }) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Processor { v: RefCell::new(Voices { rate: 48_000.0, level: 1.0, program: 0.0, sustain: false, gain: [0.0; 128], pedal_held: [false; 128], ringing: [false; 128], phase: [0.0; 128] }) }).to_com_ptr::<FUnknown>()
         } else if cid == CONTROLLER_CID {
-            ComWrapper::new(Controller { level: Cell::new(1.0), sustain: Cell::new(0.0) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Controller { level: Cell::new(1.0), sustain: Cell::new(0.0), program: Cell::new(0.0), host: RefCell::new(None) }).to_com_ptr::<FUnknown>()
         } else {
             None
         };

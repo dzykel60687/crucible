@@ -31,13 +31,27 @@ pub(crate) struct Devices {
     watch: io::DeviceWatch,
     /// The list at the last look, or `None` before the first.
     last: Option<Vec<io::Endpoint>>,
-    /// ASIO driver names from the last `--probe`. Asking again loads the drivers, which must not
-    /// happen while one of them is playing.
-    asio: Vec<String>,
+    /// The ASIO drivers' names when last asked for (`asio_drivers`), or `None` before the first time.
+    asio: Option<Vec<String>>,
     /// MIDI inputs at the last look, and how many times that list has changed. Windows has no
     /// notice for MIDI devices that this program receives, so the list is compared each time.
     midi: Option<Vec<String>>,
     midi_changes: u64,
+    /// What `exclusive_modes` answered, for the `audio.devices --probe` that follows it.
+    exclusive: Option<Vec<io::ExclusiveDeviceReport>>,
+}
+
+/// What each device takes in exclusive mode. Asking can last seconds, so a program with a window
+/// asks without the engine, which Stop may be waiting for, and hands the answer in (2026-12-23).
+pub fn exclusive_modes() -> Option<Vec<io::ExclusiveDeviceReport>> {
+    io::exclusive_capabilities().ok()
+}
+
+impl Engine {
+    /// The answer of `exclusive_modes`: the next `audio.devices --probe` does not ask again.
+    pub fn exclusive_modes_are(&mut self, modes: Option<Vec<io::ExclusiveDeviceReport>>) {
+        devices(self).exclusive = modes;
+    }
 }
 
 /// MIDI input names, and an error if the MIDI system could not be asked.
@@ -58,13 +72,50 @@ fn midi_diff(d: &mut Devices, now: &[String]) -> Vec<String> {
 }
 
 /// How many device changes Windows has reported since Crucible started: a plug, an unplug, a
-/// changed setting.
+/// changed setting. Opening a device and closing it count as well, with some.
+#[cfg(not(test))]
 pub(crate) fn generation(e: &mut Engine) -> u64 {
     devices(e).watch.changes()
 }
 
+/// The devices there are now.
+#[cfg(not(test))]
+pub(crate) fn present() -> Vec<io::Endpoint> {
+    io::endpoints().unwrap_or_default()
+}
+
+/// Tests: the stand-in, never this machine's own.
+#[cfg(test)]
+pub(crate) fn generation(_: &mut Engine) -> u64 {
+    io::stand_in::changes()
+}
+#[cfg(test)]
+pub(crate) fn present() -> Vec<io::Endpoint> {
+    io::stand_in::endpoints()
+}
+
 fn devices(e: &mut Engine) -> &mut Devices {
-    e.devices.get_or_insert_with(|| Devices { watch: io::DeviceWatch::start(), last: None, asio: Vec::new(), midi: None, midi_changes: 0 })
+    e.devices.get_or_insert_with(|| Devices { watch: io::DeviceWatch::start(), last: None, asio: None, midi: None, midi_changes: 0, exclusive: None })
+}
+
+/// The names of the installed ASIO drivers. Asking loads each one in turn, which disturbs a driver
+/// that is open or refuses it: then the last answer stands (2026-12-22). So it does while the song
+/// plays through another driver, unless there is none yet: "none installed" was wrong (2026-12-23).
+pub(crate) fn asio_drivers(e: &mut Engine) -> Vec<String> {
+    let open = play::open_device(e).map(|(driver, name)| (driver == io::Driver::Asio, name.to_string()));
+    let playing = e.player.is_some();
+    let d = devices(e);
+    match open {
+        Some((true, name)) => {
+            let known = d.asio.get_or_insert_default();
+            if !known.contains(&name) {
+                known.push(name);
+            }
+        }
+        Some(_) if playing && d.asio.is_some() => {}
+        _ => d.asio = Some(io::asio_drivers()),
+    }
+    d.asio.clone().unwrap_or_default()
 }
 
 fn describe(d: &io::Endpoint) -> String {
@@ -116,6 +167,9 @@ fn audio_devices(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let rate = e.project.sample_rate;
     let choice = play::choice_json(e);
     let (midi, midi_error) = midi_inputs();
+    if probe {
+        asio_drivers(e);
+    }
     let d = devices(e);
     let mut changes = d.last.as_deref().map(|old| diff(old, &now)).unwrap_or_default();
     changes.extend(midi_diff(d, &midi));
@@ -124,11 +178,8 @@ fn audio_devices(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         diag::event("AUDIO", format!("device change: {c}"));
     }
     d.last = Some(now.clone());
-    let exclusive = if probe { io::exclusive_capabilities().ok() } else { None };
-    if probe && !playing {
-        d.asio = io::asio_drivers();
-    }
-    let (asio, generation) = (d.asio.clone(), d.watch.changes() + d.midi_changes);
+    let exclusive = if probe { d.exclusive.take().or_else(exclusive_modes) } else { None };
+    let (asio, generation) = (d.asio.clone().unwrap_or_default(), d.watch.changes() + d.midi_changes);
 
     let entry = |x: &io::Endpoint| {
         let mut v = json!(x);
@@ -192,16 +243,16 @@ fn audio_changes(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
 
 /// Other programs with sound on the output whose name contains `device`, or on the default
 /// output. For the notes shown when playback starts or cannot start.
-pub(crate) fn others_on(device: Option<&str>) -> Vec<String> {
-    let Ok(list) = io::endpoints() else { return Vec::new() };
+pub(crate) fn others_on(present: &[io::Endpoint], device: Option<&str>) -> Vec<String> {
     let needle = device.map(str::to_lowercase);
-    list.into_iter()
+    present
+        .iter()
         .filter(|d| !d.input)
         .find(|d| match &needle {
             Some(n) => d.name.to_lowercase().contains(n),
             None => d.default,
         })
-        .map(|d| d.used_by)
+        .map(|d| d.used_by.clone())
         .unwrap_or_default()
 }
 

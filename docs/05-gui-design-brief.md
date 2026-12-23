@@ -71,7 +71,7 @@ Ctrl+drag copies, edges trim, empty-space drag selects, Alt ignores the grid. Ev
 on screen and becomes one command, one undo step, when the button is released.
 
 Added 2026-11-22 after testing:
-- A drag that would land a clip on the wrong kind of track shows it while dragging (red outline,
+- A drag that would land a clip where there is no track shows it while dragging (red outline,
   not-allowed cursor), instead of only refusing on release.
 - The selected track after selecting clips is the topmost one, so copy and paste of a box
   selection lands on the same tracks again.

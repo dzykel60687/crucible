@@ -379,7 +379,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** plain WAV stops at 4 GB. Readers reject files with a 0xFFFFFFFF length, which streaming writers produce. Extensible headers, float and 24-in-32 all appear in the wild.
 - **Evidence:** hound documents a 4 GiB data limit (`src/read.rs`, local) and rejects 0xFFFFFFFF lengths ([hound #39](https://github.com/ruuda/hound/issues/39)); it does read extensible headers. Ardour writes RF64 that downgrades itself to plain WAV below 4 GB, with a BWF time stamp ([sndfilesource.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/sndfilesource.cc)). RF64 is [EBU Tech 3306](https://tech.ebu.ch/publications/tech3306).
 - **What they do:** RF64 only when needed; tolerant readers.
-- **Crucible:** T7 answered: hound has the 4 GiB limit. 24-bit stereo at 48 kHz reaches it after about 4.1 hours, 32-bit float after about 3.1. Keep WAV writing behind one small function so RF64 or file splitting can replace it (M2). Read 0xFFFFFFFF lengths from the file size.
+- **Crucible:** T7 answered: hound has the 4 GiB limit. 24-bit stereo at 48 kHz reaches it after about 4.1 hours, 32-bit float after about 3.1. Keep WAV writing behind one small function so RF64 or file splitting can replace it (M2). **Reading is done** (D-061, `crucible-engine/src/wav.rs`): RF64, 0xFFFFFFFF and wrong lengths (the file's size decides), odd-sized chunks, extensible headers, 24-in-32, 8-bit, files cut short.
 - **Severity:** Low. Med for a long live recording.
 
 ### F4. A crash while recording

@@ -55,6 +55,20 @@ pub struct OutputRequest {
     /// Also read the device's inputs into this queue (D-057). With ASIO they are the same
     /// driver's; otherwise the shared-mode input whose name matches the output's.
     pub input: Option<Arc<Capture>>,
+    /// Only if they are this interface's, the one whose inputs were chosen. When it is pulled out
+    /// the system default is a laptop's own speakers, and its microphone beside them howls.
+    pub input_of: Option<String>,
+}
+
+/// Whether `req` may read the inputs of the output named `device`.
+pub(crate) fn may_hear(req: &OutputRequest, device: &str) -> Result<(), DawError> {
+    match &req.input_of {
+        Some(of) if !crate::same_device(of, device) => Err(DawError::new(
+            Code::DeviceNotFound,
+            format!("the inputs heard until now were those of {of}, which is not there. {device} plays instead, and its own inputs are left alone: a microphone beside its speakers howls. To hear them, choose the input on the track again"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A running output stream. Dropping it stops the stream.
@@ -75,6 +89,8 @@ pub struct Output {
 enum Kind {
     Exclusive(ExclusiveOutput),
     Cpal(CpalOutput),
+    #[cfg(feature = "stand-in")]
+    StandIn(crate::stand_in::StandIn),
 }
 
 impl Output {
@@ -88,13 +104,15 @@ impl Output {
         match &self.kind {
             Kind::Exclusive(o) => o.stats(),
             Kind::Cpal(o) => o.stats.snapshot(),
+            #[cfg(feature = "stand-in")]
+            Kind::StandIn(o) => o.stats(),
         }
     }
     /// Dropouts the driver itself reported (ASIO and shared mode only).
     pub fn driver_xruns(&self) -> u64 {
         match &self.kind {
-            Kind::Exclusive(_) => 0,
             Kind::Cpal(o) => o.stats.xruns.load(Ordering::Relaxed),
+            _ => 0,
         }
     }
     /// Why the stream stopped by itself, if it did.
@@ -102,14 +120,33 @@ impl Output {
         match &self.kind {
             Kind::Exclusive(o) => o.failure(),
             Kind::Cpal(o) => o.failure.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            #[cfg(feature = "stand-in")]
+            Kind::StandIn(o) => o.failure.lock().unwrap_or_else(|p| p.into_inner()).clone(),
         }
     }
     pub fn stop(self) -> Result<(), DawError> {
         match self.kind {
             Kind::Exclusive(o) => o.stop(),
             Kind::Cpal(mut o) => o.shutdown(),
+            #[cfg(feature = "stand-in")]
+            Kind::StandIn(mut o) => o.shutdown(),
         }
     }
+    /// Tests: pull the stand-in's cable while it is open.
+    #[cfg(feature = "stand-in")]
+    pub fn pull_out(&self) {
+        if let Kind::StandIn(o) = &self.kind {
+            o.pull_out();
+        }
+    }
+}
+
+/// Tests: `open_output` for the device that is not there, whichever the request names.
+#[cfg(feature = "stand-in")]
+pub fn open_stand_in(req: &OutputRequest, make: &mut dyn FnMut() -> OutputCallback) -> Result<Output, DawError> {
+    let (o, info, input) = crate::stand_in::start(req, make())?;
+    let (input, input_error) = said(input);
+    Ok(Output { driver: Driver::Shared, kind: Kind::StandIn(o), info, notes: Vec::new(), input, input_error, _input_hold: None })
 }
 
 /// Names of the installed ASIO drivers. Empty when there are none or ASIO is not compiled in.
@@ -132,7 +169,7 @@ pub fn open_output(req: &OutputRequest, make: &mut dyn FnMut() -> OutputCallback
     if let Some(capture) = &req.input
         && out.driver != Driver::Asio
     {
-        match hold_input(&out.info.device, req.sample_rate, capture) {
+        match may_hear(req, &out.info.device).and_then(|()| hold_input(&out.info.device, req.sample_rate, capture)) {
             Ok((hold, info)) => (out.input, out._input_hold) = (Some(info), Some(hold)),
             Err(e) => out.input_error = Some(e),
         }
@@ -147,11 +184,7 @@ pub fn open_output(req: &OutputRequest, make: &mut dyn FnMut() -> OutputCallback
 
 fn open_output_only(req: &OutputRequest, make: &mut dyn FnMut() -> OutputCallback) -> Result<Output, DawError> {
     let wrap = |driver, kind: Kind, info: OpenedOutput, notes, input: InputSaid| {
-        let (input, input_error) = match input {
-            Some(Ok(i)) => (Some(i), None),
-            Some(Err(e)) => (None, Some(e)),
-            None => (None, None),
-        };
+        let (input, input_error) = said(input);
         Output { driver, kind, info, notes, input, input_error, _input_hold: None }
     };
     let exclusive = |cb| crate::open_exclusive_output(req.device.clone(), req.sample_rate, req.buffer_frames, req.channels, cb);
@@ -288,7 +321,15 @@ fn for_asio(req: &OutputRequest, drivers: &[String], only_one_will_do: bool) -> 
 }
 
 /// How the inputs went, when an ASIO output was asked to read them too: `None` when not asked.
-type InputSaid = Option<Result<InputInfo, DawError>>;
+pub(crate) type InputSaid = Option<Result<InputInfo, DawError>>;
+
+fn said(input: InputSaid) -> (Option<InputInfo>, Option<DawError>) {
+    match input {
+        Some(Ok(i)) => (Some(i), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    }
+}
 
 /// What the stream's thread keeps: the output, and the ASIO inputs that share its driver.
 type Streams = (cpal::Stream, Option<InputStream>);
@@ -438,7 +479,7 @@ fn start(
     let mut input = None;
     let mut input_said = None;
     if asio && let Some(capture) = &req.input {
-        match open_input(&device, "asio", req.sample_rate, req.buffer_frames, capture, true) {
+        match may_hear(req, &name).and_then(|()| open_input(&device, "asio", req.sample_rate, req.buffer_frames, capture, true)) {
             Ok((s, info)) => (input, input_said) = (Some(s), Some(Ok(info))),
             Err(e) => input_said = Some(Err(e)),
         }
@@ -522,7 +563,7 @@ fn start(
             move |e: cpal::Error| {
                 if e.kind() == cpal::ErrorKind::Xrun {
                     stats_err.xruns.fetch_add(1, Ordering::Relaxed);
-                } else {
+                } else if !crate::input::goes_on(e.kind()) {
                     // The stream is ending: no longer real-time.
                     *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(DawError::new(Code::StreamStopped, gone_words(&e.to_string())));
                 }

@@ -1,10 +1,10 @@
 // Built-in effects in the window: the picker, the editor and the mixer slot menu. Every control
 // is drawn from the engine's own parameter table (`fx.kinds`, crucible-dsp's KINDS), so the window
 // has no ideas of its own about an effect's settings, and every change is an `fx.*` command (D-022).
-import { askConvert, closeLayer, dialog, menu, pickFiles } from './dialogs'
+import { askConvert, closeLayer, dialog, layerFree, layerOpen, menu, pickFiles, rateIn } from './dialogs'
 import { exec, q, type Insert, type Track } from './engine'
 import { icon } from './icons'
-import { esc, fileName, run, state, track } from './store'
+import { esc, fileName, projectNo, run, state, track, unpressed } from './store'
 
 type Control = { type: 'number'; min: number; max: number; unit: string } | { type: 'choice'; options: string[] } | { type: 'switch' }
 export interface FxParam { name: string; label: string; default: number; help: string; control: Control }
@@ -32,12 +32,13 @@ function show(p: FxParam, v: number): string {
 export function openEffectPicker(t: Track) {
   const d = dialog(`Add effect to ${t.name}`, `<div class="content">
       <div class="plugin-list">${kinds.map((k) => `<button data-k="${k.name}"><span class="pi">${icon.plug}</span><span><b>${esc(k.label)}</b><small>${esc(k.help)}</small></span></button>`).join('')}</div>
-      <div class="sub" style="margin-top:10px">These are Crucible's own effects. VST3 instruments are on instrument tracks; VST3 effects are not built yet.</div>
+      <div class="sub" style="margin-top:10px">These are Crucible's own effects. A VST3 instrument is chosen in the track's options (its wrench); VST3 effects are not built yet.</div>
     </div>`, { footer: '<button class="btn" data-close>Cancel</button>' })
   d.querySelectorAll<HTMLButtonElement>('[data-k]').forEach((b) => (b.onclick = async () => {
     closeLayer()
     const [r] = await run(`fx.add #${t.id} ${b.dataset.k}`)
-    if (r?.ok) openEffectEditor(t.id, r.data.slot)
+    // Not in place of what was opened in the meantime: an export's dialog was gone with its Cancel.
+    if (r?.ok && !layerOpen()) openEffectEditor(t.id, r.data.slot)
   }))
 }
 
@@ -54,7 +55,8 @@ export function openEffectEditor(trackId: number, slot: number) {
   const set = async (name: string, v: string | number) => {
     await run(`fx.set #${trackId} ${slot} ${name} ${typeof v === 'number' ? +v.toFixed(4) : q(v)}`)
   }
-  const redo = async (name: string, v: string | number) => { await set(name, v); openEffectEditor(trackId, slot) }
+  const again = () => unpressed(() => { if (d.isConnected) openEffectEditor(trackId, slot) }) // unless it was closed meanwhile
+  const redo = async (name: string, v: string | number) => { await set(name, v); again() }
   const stepOf = (c: { min: number; max: number }) => (c.max - c.min >= 100 ? 1 : c.max - c.min >= 10 ? 0.1 : 0.01)
   const plain = (c: { min: number; max: number }, v: number) => String(+v.toFixed(stepOf(c) >= 1 ? 0 : stepOf(c) >= 0.1 ? 1 : 2))
   const rangeText = (p: FxParam, v: number) => {
@@ -96,26 +98,27 @@ export function openEffectEditor(trackId: number, slot: number) {
   d.querySelectorAll<HTMLButtonElement>('[data-v]').forEach((b) => (b.onclick = () => redo(b.dataset.p!, +b.dataset.v!)))
   d.querySelectorAll<HTMLSelectElement>('[data-choice]').forEach((s) => (s.onchange = () => redo(s.dataset.p!, +s.value)))
   d.querySelectorAll<HTMLButtonElement>('[data-toggle]').forEach((b) => (b.onclick = () => redo(b.dataset.p!, value(k.params.find((p) => p.name === b.dataset.p)!) >= 0.5 ? 'off' : 'on')))
-  d.querySelector<HTMLButtonElement>('[data-bypass]')!.onclick = async () => { await run(`fx.bypass #${trackId} ${slot} --state ${cur()?.bypass ? 'off' : 'on'}`); openEffectEditor(trackId, slot) }
+  d.querySelector<HTMLButtonElement>('[data-bypass]')!.onclick = async () => { await run(`fx.bypass #${trackId} ${slot} --state ${cur()?.bypass ? 'off' : 'on'}`); again() }
   d.querySelector<HTMLButtonElement>('[data-remove]')!.onclick = () => { closeLayer(); run(`fx.remove #${trackId} ${slot}`) }
-  d.querySelector<HTMLButtonElement>('[data-file]')?.addEventListener('click', () => chooseImpulse(trackId, slot))
+  d.querySelector<HTMLButtonElement>('[data-file]')?.addEventListener('click', () => chooseImpulse(trackId, slot, () => d.isConnected))
 }
 
 /** Choose an impulse-response file with the system's picker (used where it is, D-049) and give
  *  it to the IR Reverb in `slot`. An unsaved project takes it too (D-042). One at another rate is
- *  converted only if the person agrees, as for a clip (review D2). */
-async function chooseImpulse(trackId: number, slot: number) {
+ *  converted only if the person agrees, as for a clip (review D2). `open`: whether the editor it was
+ *  asked from is still there; one closed meanwhile does not come back over something else. */
+async function chooseImpulse(trackId: number, slot: number, open: () => boolean) {
   const [path] = await pickFiles('Impulse response: WAV, mono, stereo or 4-channel true stereo')
-  if (path) {
-    const line = `fx.file #${trackId} ${slot} ${q(path)}`
-    const [r] = await run(line, { handles: ['E5017'] })
-    if (r && !r.ok && r.code === 'E5017') {
-      // Its rate and length are in the message, as for an import.
-      const rate = +(r.message?.match(/is (\d+) Hz/)?.[1] ?? 0), secs = +(r.message?.match(/([\d.]+) s long/)?.[1] ?? 0)
-      if ((await askConvert([[fileName(path), rate, secs]], state.project.sample_rate, 'import')) === 'convert') await run(`${line} --convert`)
-    }
+  if (!path) return
+  const back = open(), line = `fx.file #${trackId} ${slot} ${q(path)}`, project = projectNo
+  const [r] = await run(line, { handles: ['E5017'] })
+  if (r?.code === 'E5017') {
+    const { rate, seconds } = rateIn(r)
+    if (!open()) await layerFree()
+    if (project !== projectNo) return
+    if ((await askConvert([[fileName(path), rate, seconds]], state.project.sample_rate, 'import')) === 'convert' && project === projectNo) await run(`${line} --convert`)
   }
-  openEffectEditor(trackId, slot)
+  if (project === projectNo && back && (open() || !layerOpen())) openEffectEditor(trackId, slot)
 }
 
 /** Right-click menu for an effect slot in the mixer. */

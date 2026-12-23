@@ -2,7 +2,7 @@
 // plugged in or unplugged, and the choice of output, driver and buffer. Everything comes from
 // the engine's `audio.devices` and `audio.output` commands; nothing here talks to a driver.
 import { exec, q } from './engine'
-import { changed, esc, run, toast } from './store'
+import { changed, esc, run, toast, unpressed } from './store'
 
 export interface Device {
   name: string; input: boolean; default: boolean
@@ -42,7 +42,7 @@ export async function refreshDevices(probe = false): Promise<DeviceList | null> 
   generation = d.generation
   for (const c of d.changes) toast('info', 'Audio devices', c)
   changed()
-  for (const f of [...listeners]) if (!f()) listeners.delete(f)
+  unpressed(() => { for (const f of [...listeners]) if (!f()) listeners.delete(f) })
   return d
 }
 
@@ -50,15 +50,18 @@ export async function refreshDevices(probe = false): Promise<DeviceList | null> 
  *  the engine every two seconds whether anything was reported, and lists again only then. */
 export function watchDevices() {
   void refreshDevices()
-  let pending = 0
+  let pending = 0, asking = false
   setInterval(async () => {
-    if (document.visibilityState !== 'visible' || pending) return
+    // One question at a time: behind a command that takes long they piled up, and each found the
+    // change and listed the devices again (2026-12-23).
+    if (document.visibilityState !== 'visible' || pending || asking) return
+    asking = true
     try {
       const g = (await exec('audio.changes')).replies[0]?.data?.generation
       if (typeof g !== 'number' || g === generation) return
       // One plug or unplug is reported as several changes: wait for them to finish.
       pending = window.setTimeout(() => { pending = 0; void refreshDevices(devices?.probed ?? false) }, 700)
-    } catch { /* the bridge is restarting */ }
+    } catch { /* the bridge is restarting */ } finally { asking = false }
   }, 2000)
 }
 
@@ -96,8 +99,9 @@ export function chosenAsio(d: DeviceList | null = devices): string | null {
  *  bit-exact (D-018). Shared: other programs keep playing, Windows mixes and converts. The four
  *  drivers stay in the console (`audio.output --driver`) for diagnosing. */
 const SHARING: [string, string, string][] = [
-  ['auto', 'Quiet while Crucible plays', "The lowest delay and bit-exact: the interface's ASIO driver if it has one, else Windows' exclusive mode. Other programs on this device are silent until you press Stop."],
-  ['shared', 'Keep playing', "Other programs keep playing. Windows mixes and converts the sound: more delay, not bit-exact, and inputs only at the rate Windows set for them."],
+  // Short names, the meaning on hover (his word, 2026-12-05: "too on the nose. just add nice tooltips").
+  ['auto', 'Exclusive', "Crucible has the device to itself: the lowest delay, and the sound goes out untouched. Uses the interface's ASIO driver if it has one, else Windows' exclusive mode. Other programs on this device are silent until you press Stop."],
+  ['shared', 'Shared', "Other programs keep playing beside Crucible. Windows mixes them and converts the sound: more delay, not bit-exact, and inputs only at the rate set for them in Windows."],
 ]
 const BUFFERS = [0, 64, 128, 256, 512, 1024]
 
@@ -146,8 +150,8 @@ export function audioHtml(): string {
       d.outputs.map((o) => `<option value="${esc(o.name)}" ${d.choice.device && out === o ? 'selected' : ''}>${esc(o.name)}</option>`).join('')
   return `<h3>Output</h3>
     <label class="row"><span>Device</span><select class="input" data-out>${options}</select></label>
-    <div class="row"><span>Other programs</span><div class="seg" data-drv>${SHARING.map(([v, label]) => `<button data-v="${v}" class="${v === sharing ? 'on' : ''}">${label}</button>`).join('')}</div></div>
-    <div class="row"><span></span><div class="sub">${SHARING.find(([v]) => v === sharing)![2]}${asio ? ` Uses ${esc(asio)} (ASIO).` : ''}</div></div>
+    <div class="row"><span>Mode</span><div class="seg" data-drv>${SHARING.map(([v, label, help]) => `<button data-v="${v}" class="${v === sharing ? 'on' : ''}" title="${esc(help)}">${label}</button>`).join('')}</div></div>
+    ${sharing === 'auto' && asio ? `<div class="row"><span></span><div class="sub">Uses ${esc(asio)}.</div></div>` : ''}
     <div class="row"><span>Buffer</span><div class="seg" data-buf>${BUFFERS.map((b) => `<button data-v="${b}" class="${(d.choice.buffer ?? 0) === b ? 'on' : ''}">${b || "Driver's choice"}</button>`).join('')}</div></div>
     <div class="row"><span></span><div class="sub">${d.choice.buffer ? `${d.choice.buffer} samples at ${rate / 1000} kHz = ${(d.choice.buffer / rate * 1000).toFixed(1)} ms. Smaller is quicker to respond and harder on the computer.` : 'The driver picks its smallest safe size. The top bar shows what it chose while playing.'}</div></div>
     <div class="row"><span>Live instruments</span><div class="seg" data-spread>${[[false, 'One core'], [true, 'Several cores']].map(([v, label]) => `<button data-v="${v ? 'on' : 'off'}" class="${!!d.choice.spread === v ? 'on' : ''}">${label}</button>`).join('')}</div></div>
@@ -156,16 +160,23 @@ export function audioHtml(): string {
     ${d.playing ? '<div class="row"><span></span><div class="sub">Playback keeps its current device until you stop and start it again.</div></div>' : ''}
     <h3>Outputs connected now</h3><div class="list">${d.outputs.map(row).join('') || '<div><span class="grow">None. Plug one in: it appears here by itself.</span></div>'}</div>
     <h3>Inputs connected now</h3><div class="list">${d.inputs.map(row).join('') || '<div><span class="grow">None.</span></div>'}</div>
-    <div class="sub">An audio track hears one of its device's inputs when you choose it on the track (the "No input" button), or add one with + Input. Recording it is not built yet.</div>
+    <div class="sub">A track hears one of these inputs when you choose it in the track's options (its wrench, or a right-click), or add one with + Input. Recording it is not built yet.</div>
     <h3>MIDI inputs connected now</h3><div class="list">${d.midi_error ? `<div><span class="grow">${warn('Could not be listed')}<br><small>${esc(d.midi_error)}</small></span></div>` : d.midi.map((m) => `<div><span class="grow">${esc(m)}</span></div>`).join('') || '<div><span class="grow">None. Plug a keyboard in: it appears here by itself.</span></div>'}</div>
-    <div class="sub">Every keyboard here plays the instrument track whose keyboard button is lit. A track can be told to listen to one keyboard or one channel: right-click the track, then "Keyboard and channel". Keyboards are opened only while an instrument is loaded, so other programs can use them the rest of the time.</div>
+    <div class="sub">Every keyboard here plays the tracks whose keyboard button is lit. A track can be told to listen to one keyboard or one channel: right-click the track, then "Keyboard and channel". Keyboards are opened only while an instrument is loaded, so other programs can use them the rest of the time.</div>
     <h3>ASIO drivers</h3><div class="sub">${d.probed ? (d.asio.length ? esc(d.asio.join(', ')) : 'None installed on this computer.') : 'Checking…'}</div>
     <div class="sub">Crucible cannot see a program that holds a device through ASIO: ASIO goes around Windows.</div>`
 }
 
 /** Make the Audio page's controls run their commands. `again` redraws the page. */
 export function wireAudio(pane: HTMLElement, again: () => void) {
-  const set = async (arg: string) => { await run(`audio.output ${arg}`, { quiet: true }); await refreshDevices(true); again() }
+  // Shown as soon as the engine has it. What the devices can do is known already: asking them all
+  // again, up to three seconds, came first until 2026-12-23, and the click seemed to do nothing.
+  const set = async (arg: string) => {
+    const [r] = await run(`audio.output ${arg}`, { quiet: true })
+    if (r?.ok && devices) devices = { ...devices, choice: r.data.choice }
+    changed()
+    again()
+  }
   const out = pane.querySelector<HTMLSelectElement>('[data-out]')
   if (out) out.onchange = () => set(`--device ${q(out.value)}`)
   pane.querySelectorAll<HTMLButtonElement>('[data-drv] button').forEach((b) => (b.onclick = () => set(`--driver ${b.dataset.v}`)))

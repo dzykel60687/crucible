@@ -1,18 +1,20 @@
-// Instruments (D-044): choosing a plugin for an instrument track, its menu, which keyboard plays
+// Instruments (D-044, D-060): choosing a plugin for a track, its menu, which keyboard plays
 // it, and what the engine says about each loaded plugin. Everything here is a command
 // (`plugin.*`, `instrument.*`, `track.live`, `track.input`); the window decides nothing itself.
 import { closeLayer, dialog, pickFolder, type Item } from './dialogs'
 import { exec, q, type Track } from './engine'
 import { icon } from './icons'
-import { changed, esc, run, state, toast, track } from './store'
+import { ask, changed, esc, note, projectNo, run, state, toast, track, unpressed } from './store'
 import { showLevel, tp } from './transport'
 
-/** One instrument track as `instrument.status` reports it. */
+/** A track with an instrument, as `instrument.status` reports it. */
 export interface InstStatus {
   track: number; state: 'loaded' | 'missing' | 'failed' | 'none'; why: string | null; live: boolean
   editor?: boolean; peak?: [number | null, number | null] | null
   plugin?: { name: string; vendor: string; has_editor: boolean }
   busy_blocks?: number; failed_blocks?: number
+  /** The sound it has chosen, when the plugin tells its host; many do not. */
+  sound?: string | null
 }
 interface Keyboard { name: string; messages: number }
 interface Plugin { name: string; vendor: string; version: string; category: string; class_id: string; instrument: boolean; path: string }
@@ -39,14 +41,14 @@ export function watchInstruments() {
   setInterval(async () => {
     if (busy || document.hidden) return
     if (!state.project.tracks.some((t) => t.instrument)) {
-      if (inst.byTrack.size) { inst.byTrack.clear(); inst.keyboards = []; inst.silent = null; changed() }
+      if (inst.byTrack.size) { inst.byTrack.clear(); inst.keyboards = []; inst.silent = null; told = ''; changed() }
       return
     }
     busy = true
     try {
-      const d = (await exec('instrument.status')).replies[0]?.data
+      const d = (await ask('instrument.status'))?.data
       if (!d) return
-      const seen = JSON.stringify([d.instruments.map((i: InstStatus) => [i.track, i.state, i.live, i.editor, i.why]), d.keyboards.map((k: Keyboard) => k.name), d.refused, d.silent])
+      const seen = JSON.stringify([d.instruments.map((i: InstStatus) => [i.track, i.state, i.live, i.editor, i.why, i.sound]), d.keyboards.map((k: Keyboard) => k.name), d.refused, d.silent])
       inst.byTrack = new Map(d.instruments.map((i: InstStatus) => [i.track, i]))
       inst.keyboards = d.keyboards
       inst.refused = d.refused
@@ -64,7 +66,7 @@ export function watchInstruments() {
         document.querySelectorAll('.tbtn.k.on').forEach((b) => b.classList.toggle('hit', hit))
       }
       if (seen !== told) {
-        if (d.silent && !told.includes(d.silent)) toast('error', 'The instruments cannot be heard', d.silent)
+        if (d.silent && !told.includes(d.silent)) note('The instruments cannot be heard', d.silent)
         told = seen
         changed()
       }
@@ -76,13 +78,19 @@ export function watchInstruments() {
   }, 100)
 }
 
-/** The instrument button on a track: its words, its look and its tooltip. */
-export function instButton(t: Track): { label: string; cls: string; title: string } {
-  if (!t.instrument) return { label: 'Choose instrument…', cls: 'none', title: 'Choose the plugin that makes this track\'s sound' }
+/** What is being loaded, by track. A big sampled instrument can take a while, and until it is there
+ *  the project does not name it, so without this a choice from the menu looked like nothing. */
+const loading = new Map<number, string>()
+
+/** The instrument button on a track: its words, its look and its tooltip. Null: it has none. */
+export function instButton(t: Track): { label: string; cls: string; title: string; sound?: string } | null {
+  const coming = loading.get(t.id)
+  if (coming) return { label: `Loading ${coming}…`, cls: 'none', title: 'A big sampled instrument can take a while.' }
+  if (!t.instrument) return null
   const s = inst.byTrack.get(t.id)
   if (s?.state === 'missing') return { label: `${t.instrument.name} (not installed)`, cls: 'bad', title: s.why ?? '' }
   if (s?.state === 'failed') return { label: `${t.instrument.name} (did not load)`, cls: 'bad', title: s.why ?? '' }
-  return { label: t.instrument.name, cls: s?.editor ? 'open' : '', title: `${t.instrument.name} by ${t.instrument.vendor}. Click: open its window. Right-click: its keyboard, a test note, change or remove it.` }
+  return { label: t.instrument.name, sound: s?.sound ?? undefined, cls: s?.editor ? 'open' : '', title: `${s?.sound ? `Sound: ${s.sound}. ` : ''}${t.instrument.name} by ${t.instrument.vendor}. Click: open its window. Right-click: its keyboard, a test note, change or remove it.` }
 }
 
 /** The keyboard button on a track: whether the MIDI keyboards play it, and what is connected. */
@@ -104,38 +112,100 @@ export function toggleLive(t: Track, only: boolean) {
   return run(`track.live #${t.id} ${s?.live ? 'off' : 'on'}`)
 }
 
-/** The instrument button's menu. Straight to the picker when the track has none. */
 /** Left-click on a track's instrument (Dzyan, 2026-11-28): open the plugin's window, nothing else.
  *  Everything else about it is in the track's right-click menu (`instItems`). */
 export function instClick(t: Track) {
-  if (!t.instrument) return void openInstrumentPicker(t)
+  if (loading.has(t.id) || !t.instrument) return
   const s = inst.byTrack.get(t.id)
   if (s?.state === 'loaded') return void run(`instrument.show #${t.id}`)
   if (s && s.state !== 'none') toast('error', `${t.instrument.name} ${s.state === 'missing' ? 'is not installed on this PC' : 'did not load'}`, `${s.why ?? ''} Right-click the track to change or remove it.`)
 }
 
-/** The instrument's lines in its track's right-click menu. */
-export function instItems(t: Track): Item[] {
-  if (!t.instrument) return [{ label: 'Choose instrument…', action: () => openInstrumentPicker(t) }]
+// The instruments this PC has, as the engine's plugin list last said (it keeps the list between
+// runs and adds what each scan finds, D-044), so a track's options can offer them at once (his
+// word, 2026-12-05: "cache and remember VST options and add them to dropdown as they are
+// discovered"). The ones used last come first.
+let known: Plugin[] = []
+let looked = false
+const RECENT = 'crucible.recentInstruments'
+const recent = (): string[] => { try { return JSON.parse(localStorage.getItem(RECENT) ?? '[]') } catch { return [] } }
+const SHOWN = 8
+
+/** Take the plugin list from a `plugin.list` or `plugin.scan` reply. */
+function remember(l: Listing | null | undefined) {
+  if (l?.plugins) known = l.plugins.filter((p) => p.instrument)
+}
+
+/** The remembered list, at start. No scan, so nothing waits. */
+export async function loadInstruments() {
+  try { remember((await exec('plugin.list')).replies[0]?.data) } catch { /* the next look tries again */ }
+}
+
+/** Once per run, when a track's options are first opened: a look for instruments installed since
+ *  (only new files are asked what they are, so it is quick unless something new is there). Never
+ *  the first scan of a PC, which can take minutes: "More instruments…" does that, saying so. */
+export async function lookForInstruments() {
+  if (looked) return
+  looked = true
+  try {
+    const first = (await exec('plugin.list')).replies[0]
+    if (!first?.ok || first.data.scanned === null) return
+    remember(first.data)
+    const before = known.map((p) => p.class_id).join()
+    remember((await exec('plugin.scan')).replies[0]?.data)
+    if (known.map((p) => p.class_id).join() !== before) changed()
+  } catch {
+    looked = false
+  }
+}
+
+/** Put a plugin on a track: load it, then open its window, as other programs do. */
+export async function chooseInstrument(t: Track, p: Plugin): Promise<boolean> {
+  if (loading.has(t.id)) return false // the one before it is still loading
+  const project = projectNo
+  loading.set(t.id, p.name)
+  changed()
+  let r
+  try { [r] = await run(`instrument.set #${t.id} ${p.class_id}`) } finally { loading.delete(t.id); changed() }
+  if (!r?.ok) return false
+  localStorage.setItem(RECENT, JSON.stringify([p.class_id, ...recent().filter((c) => c !== p.class_id)].slice(0, 20)))
+  if (project === projectNo && track(t.id) && r.data?.plugin?.has_editor) await run(`instrument.show #${t.id}`, { quiet: true })
+  return true
+}
+
+/** The instrument lines of a track's options (its wrench and its right-click menu, D-060): the
+ *  instruments on this PC, the track's own ticked (a click on it opens its window), "More
+ *  instruments…" for the rest and for a search or scan; then the loaded one's test note, keyboard
+ *  and removal. */
+export function instrumentItems(t: Track): Item[] {
+  const mine = t.instrument?.class_id.toLowerCase()
+  const order = recent()
+  const rank = (p: Plugin) => { const i = order.indexOf(p.class_id); return i < 0 ? 1e9 : i }
+  const list = [...known].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).slice(0, SHOWN)
+  // The track's own instrument is always shown, even when it is not installed here.
+  if (t.instrument && !list.some((p) => p.class_id.toLowerCase() === mine)) list.unshift({ ...t.instrument, category: '', instrument: true, path: '' })
   const s = inst.byTrack.get(t.id)
-  const loaded = s?.state === 'loaded', name = t.instrument.name
-  const items: Item[] = []
-  if (!loaded && s && s.state !== 'none') items.push({ label: s.state === 'missing' ? `${name}: not installed on this PC` : `${name}: did not load`, small: 'why', action: () => toast('error', name, s.why ?? ''), danger: true })
-  items.push(
-    { label: s?.editor ? `Close ${name}'s window` : `Open ${name}'s window`, action: () => run(`instrument.${s?.editor ? 'hide' : 'show'} #${t.id}`), disabled: !loaded || !s?.plugin?.has_editor },
-    { label: 'Play a test note', small: 'middle C', action: () => testNote(t.id), disabled: !loaded },
-    { label: 'Keyboard and channel…', small: t.input || t.input_channel ? `${t.input ?? 'all'}${t.input_channel ? `, ch ${t.input_channel}` : ''}` : 'all', action: () => openInput(t) },
-    { label: 'Change instrument…', action: () => openInstrumentPicker(t) },
-    { label: 'Remove instrument', danger: true, action: () => run(`instrument.clear #${t.id}`) },
-  )
+  const items: Item[] = [{ head: 'Instrument' }]
+  for (const p of list) {
+    const on = p.class_id.toLowerCase() === mine
+    items.push(on
+      ? { label: p.name, small: s?.state === 'missing' ? 'not installed' : s?.state === 'failed' ? 'did not load' : 'open its window', on: true, danger: s?.state === 'missing' || s?.state === 'failed', action: () => instClick(t) }
+      : { label: p.name, small: p.vendor, action: () => void chooseInstrument(t, p) })
+  }
+  items.push({ label: 'More instruments…', small: known.length > SHOWN ? `all ${known.length}, search, scan` : 'search, scan', action: () => openInstrumentPicker(t) })
+  if (t.instrument) {
+    const loaded = s?.state === 'loaded'
+    items.push(
+      { label: 'Play a test note', small: 'middle C', action: () => testNote(t.id), disabled: !loaded },
+      { label: 'Keyboard and channel…', small: t.input || t.input_channel ? `${t.input ?? 'all'}${t.input_channel ? `, ch ${t.input_channel}` : ''}` : 'all', action: () => openInput(t) },
+      { label: 'Remove instrument', danger: true, action: () => run(`instrument.clear #${t.id}`) },
+    )
+  }
   return items
 }
 
 /** Middle C for half a second, as if a key were pressed: hears the plugin without a keyboard. */
-async function testNote(id: number) {
-  const [r] = await run(`instrument.note #${id} 60`, { quiet: true })
-  if (r?.ok) setTimeout(() => void run(`instrument.note #${id} 60 --off`, { quiet: true }), 500)
-}
+const testNote = (id: number) => run(`instrument.note #${id} 60 --seconds 0.5`, { quiet: true })
 
 function openInput(t: Track) {
   const names = inst.keyboards.map((k) => k.name)
@@ -197,28 +267,37 @@ export async function openInstrumentPicker(t: Track) {
     // A scan answers with instruments only; ask again when everything is wanted.
     if (all && !line.startsWith('plugin.list')) return load()
     listing = r.data
-    draw()
+    remember(listing)
+    unpressed(draw)
+  }
+  /** What was missing or broken may be there now: load it on the tracks that wait for it, unless
+   *  another project was asked for while the first one loaded. */
+  const again = async () => {
+    const project = projectNo
+    for (const x of state.project.tracks) {
+      if (project !== projectNo) return
+      const s = inst.byTrack.get(x.id)?.state, id = x.instrument?.class_id
+      if (id && (s === 'missing' || s === 'failed') && known.some((p) => p.class_id.toLowerCase() === id.toLowerCase())) await run(`instrument.set #${x.id} ${id}`, { quiet: true })
+    }
   }
   const choose = async (p: Plugin) => {
     working(`Loading ${p.name}… A big sampled instrument can take a while.`)
     d.querySelectorAll<HTMLButtonElement>('footer .btn').forEach((b) => (b.disabled = true))
-    const [r] = await run(`instrument.set #${t.id} ${p.class_id}`)
-    if (!r?.ok) { if (still()) { d.querySelectorAll<HTMLButtonElement>('footer .btn').forEach((b) => (b.disabled = false)); draw() } return }
+    const ok = await chooseInstrument(t, p)
+    if (!ok) { if (still()) { d.querySelectorAll<HTMLButtonElement>('footer .btn').forEach((b) => (b.disabled = false)); draw() } return }
     if (still()) closeLayer()
-    // Its own window, as other programs do after adding an instrument.
-    if (track(t.id) && r.data?.plugin?.has_editor) await run(`instrument.show #${t.id}`, { quiet: true })
   }
   find.oninput = () => { filter = find.value; draw() }
   find.onkeydown = (e) => {
     if (e.key === 'Escape') closeLayer()
     if (e.key === 'Enter') list.querySelector<HTMLButtonElement>('[data-id]')?.click()
   }
-  d.querySelector<HTMLButtonElement>('#pl-scan')!.onclick = () => { working('Looking for plugins… Each new one is asked what it is; a big one takes a few seconds.'); void load('plugin.scan') }
+  d.querySelector<HTMLButtonElement>('#pl-scan')!.onclick = () => { working('Looking for plugins… Each new one is asked what it is; a big one takes a few seconds.'); void load('plugin.scan --retry').then(again) }
   d.querySelector<HTMLButtonElement>('#pl-folder')!.onclick = async () => {
     const folder = await pickFolder('A folder that holds VST3 plugins')
     if (!folder || !still()) return
     working(`Looking in ${folder}…`)
-    void load(`plugin.folder ${q(folder)}`)
+    void load(`plugin.folder ${q(folder)}`).then(again)
   }
   find.focus()
   const [first] = await run('plugin.list', { quiet: true })
@@ -228,6 +307,7 @@ export async function openInstrumentPicker(t: Track) {
     await load('plugin.scan')
   } else if (first?.ok) {
     listing = first.data
+    remember(listing)
     draw()
     // Plugins installed since the last look are found by themselves: only new and changed files
     // are asked what they are, so this is quick unless something new is there.
@@ -237,6 +317,7 @@ export async function openInstrumentPicker(t: Track) {
     const [r] = await run('plugin.scan', { quiet: true })
     if (!still()) return
     note.querySelector('#pl-check')?.remove()
-    if (r?.ok && !all && ids(r.data) !== before) { listing = r.data; draw(); toast('info', 'New plugins found', 'The list now holds what was installed since the last look.') }
+    if (r?.ok) remember(r.data)
+    if (r?.ok && !all && ids(r.data) !== before) { listing = r.data; unpressed(draw); toast('info', 'New plugins found', 'The list now holds what was installed since the last look.') }
   } else working(first?.message ?? 'The plugins could not be listed.')
 }

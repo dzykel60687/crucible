@@ -1,4 +1,4 @@
-//! Instruments (D-044): the plugins on instrument tracks, and the keyboards that play them.
+//! Instruments (D-044): the plugins tracks have, and the keyboards that play them.
 //!
 //! The project says which plugin a track has (`Track::instrument`, by class id). This module
 //! keeps the loaded plugins in step with that after every command (`sync`), so undo, redo, open
@@ -29,7 +29,7 @@ use crate::{Effect, Engine};
 use crucible_diagnostics::{self as diag, Code, DawError};
 use crucible_midi_io as midi;
 use crucible_plugin_host::{self as host, catalog};
-use crucible_project::{Content, Instrument, Project, STATE_DIR, Track, TrackKind};
+use crucible_project::{Content, Instrument, Project, STATE_DIR, Track};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,11 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "plugin.scan",
-        args: &[opt("all", Kind::Bool, "ask every plugin again, not only new and changed ones"), opt("timeout", Kind::Int, "seconds allowed per plugin (default 60)")],
+        args: &[
+            opt("all", Kind::Bool, "ask every plugin again, not only new and changed ones"),
+            opt("retry", Kind::Bool, "ask the ones that could not be read again too"),
+            opt("timeout", Kind::Int, "seconds allowed per plugin (default 60)"),
+        ],
         help: "Look for VST3 plugins in the system's plugin folders and ask each new one what it is.",
         effect: Effect::System,
         run: plugin_scan,
@@ -79,7 +83,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "instrument.set",
         args: &[crate::TRACK, req("plugin", Kind::Text, "a plugin's name or part of it, its class id, or the path of a .vst3")],
-        help: "Put an instrument plugin on an instrument track and let the keyboards play it.",
+        help: "Give a track an instrument plugin and let the keyboards play it.",
         effect: Effect::Edit,
         run: instrument_set,
     },
@@ -95,7 +99,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "instrument.note",
-        args: &[crate::TRACK, req("pitch", Kind::Int, "MIDI note number, 0 to 127 (60 is middle C)"), opt("velocity", Kind::Int, "1 to 127 (default 100)"), opt("off", Kind::Bool, "release the note instead")],
+        args: &[crate::TRACK, req("pitch", Kind::Int, "MIDI note number, 0 to 127 (60 is middle C)"), opt("velocity", Kind::Int, "1 to 127 (default 100)"), opt("off", Kind::Bool, "release the note instead"), opt("seconds", Kind::Number, "release it by itself after this long (at most 60)")],
         help: "Press or release one key on a track's instrument, as a keyboard would.",
         effect: Effect::System,
         run: instrument_note,
@@ -149,7 +153,7 @@ pub(crate) struct Keys {
 }
 
 impl Keys {
-    fn new() -> Keys {
+    pub(crate) fn new() -> Keys {
         Keys { buf: (0..1024).map(|_| AtomicU64::new(0)).collect(), head: AtomicUsize::new(0), tail: AtomicUsize::new(0), write: Mutex::new(()) }
     }
 
@@ -187,7 +191,7 @@ pub(crate) struct Meter {
 
 /// Which keys reach a track.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Route {
+pub(crate) struct Route {
     /// The keyboards play this track.
     live: bool,
     /// Only this keyboard, by its place in the session's list. `u16::MAX`: a named keyboard
@@ -200,7 +204,7 @@ struct Route {
 impl Route {
     /// Whether a message is for this track: sent to it by number, or played on a keyboard and
     /// channel the track listens to.
-    fn hears(&self, track: u32, k: &Key) -> bool {
+    pub(crate) fn hears(&self, track: u32, k: &Key) -> bool {
         if k.track != 0 { k.track == track } else { self.live && self.source.is_none_or(|s| s == k.source) && (self.channel == 0 || self.channel == k.midi.channel() + 1) }
     }
 }
@@ -226,9 +230,11 @@ pub(crate) struct InstSource {
     /// The timeline frame expected next while the song runs. Anything else is a jump.
     next: u64,
     rolling: bool,
-    /// Keys held down right now, as bits: by the clips, and by the keyboards.
+    /// Keys held down right now, as bits: by the clips, and by the keyboards on each MIDI channel.
     clip_on: u128,
-    key_on: u128,
+    key_on: [u128; 16],
+    /// The channels on which a keyboard holds the sustain pedal down, as bits.
+    pedal: u16,
     /// Let go of the clips' notes, or the keyboards', at the next block.
     drop_clip: bool,
     drop_keys: bool,
@@ -243,19 +249,44 @@ pub(crate) struct InstSource {
     taken: bool,
     /// While waiting: the frame expected next, to tell a jump (a seek) from the song running on.
     waited: u64,
+    /// It has not played yet, and follows no other in the same place. Whoever had the plugin before
+    /// may have left with keys down: the device pulled out, the song started during a test note. They
+    /// go up first (2026-12-23: they sounded for ever).
+    fresh: bool,
 }
 
+/// Messages an instrument gets in one block at most. (And sixteen pedals: `release_keys`.)
 const MIDI_ROOM: usize = 2048;
 
+/// The controllers that matter for what goes on sounding: the sustain pedal, and "all notes off".
+pub(crate) use host::PEDAL;
+pub(crate) const ALL_OFF: u8 = 123;
+
+pub(crate) fn control(channel: u8, controller: u8) -> host::Midi {
+    host::Midi { offset: 0, status: 0xB0 | (channel & 15), a: controller, b: 0 }
+}
+
 impl InstSource {
-    fn release(midi: &mut Vec<host::Midi>, held: &mut u128) {
+    fn release(midi: &mut Vec<host::Midi>, held: &mut u128, channel: u8) {
         while *held != 0 {
             let pitch = held.trailing_zeros() as u8;
             *held &= !(1u128 << pitch);
             if midi.len() < MIDI_ROOM {
-                midi.push(host::Midi::note_off(0, 0, pitch));
+                midi.push(host::Midi::note_off(0, channel, pitch));
             }
         }
+    }
+
+    /// The keyboards leave this track: the keys they hold go up, and so does the sustain pedal.
+    /// (Until 2026-12-22 only the keys, and those on channel 1 alone: the pedal rang on.)
+    fn release_keys(&mut self) {
+        for (channel, held) in self.key_on.iter_mut().enumerate() {
+            Self::release(&mut self.midi, held, channel as u8);
+            if self.pedal & (1 << channel) != 0 {
+                self.midi.push(control(channel as u8, PEDAL));
+            }
+        }
+        self.pedal = 0;
     }
 
     /// Make this block of the instrument's sound. `start` is the timeline frame of its first
@@ -314,20 +345,28 @@ impl InstSource {
         self.midi.clear();
         let jumped = rolling && (!self.rolling || start != self.next);
         if self.drop_clip || jumped || (self.rolling && !rolling) {
-            Self::release(&mut self.midi, &mut self.clip_on);
+            Self::release(&mut self.midi, &mut self.clip_on, 0);
         }
         if self.drop_keys {
-            Self::release(&mut self.midi, &mut self.key_on);
+            self.release_keys();
         }
         (self.drop_clip, self.drop_keys) = (false, false);
+        if std::mem::take(&mut self.fresh) {
+            self.proc.keep_only(self.clip_on); // of a hand-over: they are its own now
+        }
         for k in keys {
             if !self.route.hears(self.track, k) {
                 continue;
             }
-            let bit = 1u128 << (k.midi.a & 127);
+            let (bit, channel) = (1u128 << (k.midi.a & 127), k.midi.channel());
+            let held = &mut self.key_on[usize::from(channel)];
             match k.midi.status & 0xF0 {
-                0x90 if k.midi.b > 0 => self.key_on |= bit,
-                0x80 | 0x90 => self.key_on &= !bit,
+                0x90 if k.midi.b > 0 => *held |= bit,
+                0x80 | 0x90 => *held &= !bit,
+                0xB0 if k.midi.a == PEDAL && k.midi.b >= 64 => self.pedal |= 1 << channel,
+                0xB0 if k.midi.a == PEDAL => self.pedal &= !(1 << channel),
+                // Not every plugin knows this message, but every one knows a release.
+                0xB0 if k.midi.a == ALL_OFF => Self::release(&mut self.midi, held, channel),
                 _ => {}
             }
             // A release is never the one to be left out.
@@ -363,8 +402,10 @@ impl InstSource {
     /// Take over from the same track's instrument in the mixer this one replaces: what is
     /// sounding carries on. Notes whose clips changed are let go, as are held keys the track no
     /// longer listens to. No allocation.
-    pub(crate) fn adopt(&mut self, old: &InstSource) {
-        (self.clip_on, self.key_on, self.rolling, self.next) = (old.clip_on, old.key_on, old.rolling, old.next);
+    pub(crate) fn adopt(&mut self, old: &mut InstSource) {
+        self.proc.follow(&mut old.proc);
+        self.fresh = old.fresh;
+        (self.clip_on, self.key_on, self.pedal, self.rolling, self.next) = (old.clip_on, old.key_on, old.pedal, old.rolling, old.next);
         (self.taken, self.waited) = (old.taken || old.from.is_none(), old.waited);
         if self.events_id == old.events_id {
             self.cursor = old.cursor;
@@ -376,6 +417,11 @@ impl InstSource {
 
     pub(crate) fn track(&self) -> u32 {
         self.track
+    }
+
+    /// The keys the keyboards hold, and their pedals, go up at the next block.
+    pub(crate) fn drop_keys(&mut self) {
+        self.drop_keys = true;
     }
 
     /// The frame just after the instrument's last note in the clips has rung out.
@@ -419,6 +465,8 @@ struct MidiIn {
     open: Vec<(usize, midi::Connection)>,
     /// Keyboards that would not open, with why (usually: another program has it).
     refused: Vec<(String, String)>,
+    /// When those were last tried.
+    tried: Option<Instant>,
     error: Option<String>,
     looked: Option<Instant>,
 }
@@ -433,12 +481,17 @@ impl MidiIn {
             let still = report.inputs.iter().any(|p| p.id == c.id);
             if !still {
                 diag::event("MIDI", format!("keyboard disconnected: {}", self.names[*i]));
+                let_go(keys, *i as u16);
             }
             still
         });
+        // One that another program had is tried again every few seconds: that program may have
+        // closed. (Until 2026-12-22 it stayed dead until it was unplugged.)
         self.refused.retain(|(name, _)| report.inputs.iter().any(|p| p.name == *name));
+        let again = self.tried.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
         for p in &report.inputs {
-            if self.open.iter().any(|(_, c)| c.id == p.id) || self.refused.iter().any(|(n, _)| *n == p.name) {
+            let refused = self.refused.iter().position(|(n, _)| *n == p.name);
+            if self.open.iter().any(|(_, c)| c.id == p.id) || (refused.is_some() && !again) {
                 continue;
             }
             let i = self.names.iter().position(|n| *n == p.name).unwrap_or_else(|| {
@@ -456,10 +509,21 @@ impl MidiIn {
                 Ok(c) => {
                     diag::event("MIDI", format!("keyboard connected: {}", p.name));
                     self.open.push((i, c));
+                    if let Some(r) = refused {
+                        self.refused.remove(r);
+                    }
                 }
                 Err(e) => {
-                    diag::warn(e.code, e.message.clone());
-                    self.refused.push((p.name.clone(), e.to_string()));
+                    self.tried = Some(Instant::now());
+                    let why = e.to_string();
+                    match refused {
+                        Some(r) if self.refused[r].1 == why => {} // said before
+                        Some(r) => self.refused[r].1 = why,
+                        None => {
+                            diag::warn(e.code, e.message.clone());
+                            self.refused.push((p.name.clone(), why));
+                        }
+                    }
                 }
             }
         }
@@ -471,13 +535,23 @@ impl MidiIn {
         }
         self.open.clear();
         self.refused.clear();
-        self.looked = None;
+        (self.looked, self.tried) = (None, None);
     }
 
     /// The place of the keyboard whose name contains `text`, among those open now.
     fn index_of(&self, text: &str) -> u16 {
         let t = text.to_lowercase();
         self.open.iter().map(|(i, _)| *i).find(|i| self.names[*i].to_lowercase().contains(&t)).map_or(u16::MAX, |i| i as u16)
+    }
+}
+
+/// A keyboard was unplugged, or lost its power: nobody can let go of what it held down, so it is
+/// done here. (Until 2026-12-22 those notes sounded for ever.)
+pub(crate) fn let_go(keys: &Keys, source: u16) {
+    for channel in 0..16 {
+        for controller in [PEDAL, ALL_OFF] {
+            keys.push(Key { track: 0, source, midi: control(channel, controller) });
+        }
     }
 }
 
@@ -505,8 +579,8 @@ pub(crate) struct Rack {
     pub(crate) probe: Option<host::ProbeCommand>,
     slots: HashMap<u32, Slot>,
     /// Settings of plugins that were taken down this session, by track and class id, so undoing
-    /// the removal brings the sound back as it was.
-    attic: HashMap<(u32, String), Vec<u8>>,
+    /// the removal brings the sound back as it was; and whether they were changed since the save.
+    attic: HashMap<(u32, String), (Vec<u8>, bool)>,
     /// The tracks the keyboards play.
     live: Vec<u32>,
     midi: MidiIn,
@@ -568,7 +642,7 @@ impl Rack {
         }
     }
 
-    fn loaded(&self, track: u32) -> Option<&host::Instance> {
+    pub(crate) fn loaded(&self, track: u32) -> Option<&host::Instance> {
         match &self.slots.get(&track)?.what {
             What::Loaded(i) => Some(i),
             _ => None,
@@ -595,10 +669,10 @@ impl Rack {
         Route { live: self.live.contains(&t.id), source: t.input.as_deref().map(|name| self.midi.index_of(name)), channel: t.input_channel }
     }
 
-    /// Whether track `t`'s loaded instrument is played by message `k`: what a recording of the
-    /// keyboards puts on that track (D-047).
-    pub(crate) fn hears(&self, t: &Track, k: &Key) -> bool {
-        self.loaded(t.id).is_some() && self.route(t).hears(t.id, k)
+    /// Which keys reach each track with a loaded instrument, now: what a recording of the
+    /// keyboards goes by (D-047).
+    pub(crate) fn routes(&self, p: &Project) -> Vec<(u32, Route)> {
+        p.tracks.iter().filter(|t| self.loaded(t.id).is_some()).map(|t| (t.id, self.route(t))).collect()
     }
 
     /// The instrument of track `t` for a mixer, if it is loaded. `export` makes one that waits
@@ -608,7 +682,7 @@ impl Rack {
         let (events, events_id) = events(p, t.id);
         let heard = self.route(t);
         let route = Route { live: !export && heard.live, ..heard };
-        Some(Box::new(InstSource { proc: inst.processor(), track: t.id, route, events, events_id, cursor: 0, next: u64::MAX, rolling: false, clip_on: 0, key_on: 0, drop_clip: false, drop_keys: false, midi: Vec::with_capacity(MIDI_ROOM), wait: export, from: None, taken: false, waited: u64::MAX }))
+        Some(Box::new(InstSource { proc: inst.processor(), track: t.id, route, events, events_id, cursor: 0, next: u64::MAX, rolling: false, clip_on: 0, key_on: [0; 16], pedal: 0, drop_clip: false, drop_keys: false, midi: Vec::with_capacity(MIDI_ROOM + 16), wait: export, from: None, taken: false, waited: u64::MAX, fresh: true }))
     }
 
     /// Tell every loaded plugin that an export begins or has ended.
@@ -630,12 +704,13 @@ impl Rack {
         let i = inst.clone();
         // Its settings are kept for this session, so undoing the removal restores the sound.
         match self.on_main(move || {
+            let changed = i.counters().touched.load(Relaxed);
             let state = i.state();
             i.unload();
-            state
+            state.map(|bytes| (bytes, changed))
         }) {
-            Ok(Ok(bytes)) => {
-                self.attic.insert((track, slot.class_id.to_lowercase()), bytes);
+            Ok(Ok(kept)) => {
+                self.attic.insert((track, slot.class_id.to_lowercase()), kept);
             }
             Ok(Err(e)) | Err(e) => diag::warn(e.code, format!("{}: its settings could not be kept: {}", inst.info().name, e.message)),
         }
@@ -652,12 +727,14 @@ impl Rack {
                 let (path, class) = (item.path.clone(), item.class_id.clone());
                 match self.on_main(move || host::Instance::load(&path, Some(&class), rate, LIVE_BLOCK)) {
                     Ok(Ok(inst)) => {
-                        let state = self.attic.remove(&(track, want.class_id.to_lowercase())).or_else(|| saved.and_then(|f| std::fs::read(&f).map_err(|e| diag::warn(Code::StateRestoreFailed, format!("{}: {e}", f.display()))).ok()));
-                        if let Some(bytes) = state {
+                        let from_file = || saved.and_then(|f| std::fs::read(&f).map_err(|e| diag::warn(Code::StateRestoreFailed, format!("{}: {e}", f.display()))).ok()).map(|bytes| (bytes, false));
+                        if let Some((bytes, changed)) = self.attic.remove(&(track, want.class_id.to_lowercase())).or_else(from_file) {
                             let i = inst.clone();
                             if let Ok(Err(e)) | Err(e) = self.on_main(move || i.set_state(&bytes)) {
                                 diag::warn(e.code, e.message);
                             }
+                            // What was not saved before it was taken down still is not.
+                            inst.counters().touched.store(changed, Relaxed);
                         }
                         What::Loaded(inst)
                     }
@@ -671,21 +748,18 @@ impl Rack {
         self.slots.insert(track, Slot { class_id: want.class_id.clone(), rate, what, told: (0, 0, 0) });
     }
 
-    /// Another project took over: what was kept of the old one's plugins is of no use now.
-    pub(crate) fn forget(&mut self) {
+    /// The program is ending, or another project takes over: every plugin goes, its window with
+    /// it, and nothing is kept. Another project's tracks have the same numbers, so until
+    /// 2026-12-22 a plugin that both used kept the first one's sound, and the next save wrote it
+    /// into the second.
+    pub(crate) fn clear(&mut self) {
+        for slot in std::mem::take(&mut self.slots).into_values() {
+            if let What::Loaded(inst) = slot.what {
+                let _ = self.on_main(move || inst.unload());
+            }
+        }
         self.attic.clear();
-    }
-
-    /// The program is ending: every plugin goes, its window with it.
-    pub(crate) fn clear(&mut self, forget: bool) {
-        let tracks: Vec<u32> = self.slots.keys().copied().collect();
-        for t in tracks {
-            self.take_down(t);
-        }
-        if forget {
-            self.attic.clear();
-            self.live.clear();
-        }
+        self.live.clear();
         self.midi.close();
         self.serviced.lock().unwrap_or_else(|p| p.into_inner()).clear();
         let _ = self.on_main(host::instance::bury);
@@ -705,7 +779,7 @@ fn state_file(e: &Engine, i: &Instrument) -> Option<PathBuf> {
 /// read. Returns true when a plugin was loaded or taken down.
 pub(crate) fn sync(e: &mut Engine) -> bool {
     let rate = e.project.sample_rate;
-    let want: Vec<(u32, Instrument)> = e.project.tracks.iter().filter(|t| t.kind == TrackKind::Instrument).filter_map(|t| Some((t.id, t.instrument.clone()?))).collect();
+    let want: Vec<(u32, Instrument)> = e.project.tracks.iter().filter_map(|t| Some((t.id, t.instrument.clone()?))).collect();
     let gone: Vec<u32> = e.rack.slots.iter().filter(|(id, s)| !want.iter().any(|(w, i)| w == *id && i.class_id.eq_ignore_ascii_case(&s.class_id) && s.rate == rate)).map(|(id, _)| *id).collect();
     let new: Vec<&(u32, Instrument)> = want.iter().filter(|(id, _)| gone.contains(id) || !e.rack.slots.contains_key(id)).collect();
     if gone.is_empty() && new.is_empty() {
@@ -745,7 +819,9 @@ pub(crate) fn sync(e: &mut Engine) -> bool {
 /// note the file in the project, for `project.save`, which then puts them inside the project's
 /// file. A plugin that is not loaded keeps the file it had; saving somewhere new takes that file
 /// along from `from`, the working folder until now. Returns what could not be saved, in words.
-pub(crate) fn save_states(e: &mut Engine, target: &Path, from: Option<&Path>) -> Vec<String> {
+/// Each with its code. The plugins written down count as unchanged from here on and go into `written`: if the save
+/// fails after all, `still_changed` takes that back.
+pub(crate) fn save_states(e: &mut Engine, target: &Path, from: Option<&Path>, written: &mut Vec<host::Instance>) -> Vec<String> {
     let mut problems = Vec::new();
     let dir = target.join(STATE_DIR);
     for i in 0..e.project.tracks.len() {
@@ -753,7 +829,9 @@ pub(crate) fn save_states(e: &mut Engine, target: &Path, from: Option<&Path>) ->
         match e.rack.loaded(id).cloned() {
             Some(loaded) => {
                 let l = loaded.clone();
-                let written = e.rack.on_main(move || l.state()).and_then(|r| r).and_then(|bytes| {
+                // Before its settings are read, so a change made meanwhile counts again.
+                let changed = loaded.counters().touched.swap(false, Relaxed);
+                let done = e.rack.on_main(move || l.state()).and_then(|r| r).and_then(|bytes| {
                     let file = format!("track-{id}.vststate");
                     let fail = |err: std::io::Error| DawError::new(Code::StateSaveFailed, format!("{}: {err}", dir.join(&file).display()));
                     std::fs::create_dir_all(&dir).map_err(fail)?;
@@ -762,16 +840,19 @@ pub(crate) fn save_states(e: &mut Engine, target: &Path, from: Option<&Path>) ->
                     std::fs::rename(&tmp, dir.join(&file)).map_err(fail)?;
                     Ok(file)
                 });
-                match written {
+                match done {
                     Ok(file) => {
                         if let Some(t) = e.project.tracks[i].instrument.as_mut() {
                             t.state = Some(file);
                         }
-                        loaded.counters().touched.store(false, Relaxed);
+                        if changed {
+                            written.push(loaded);
+                        }
                     }
                     Err(err) => {
+                        loaded.counters().touched.fetch_or(changed, Relaxed);
                         diag::error(err.code, err.message.clone());
-                        problems.push(format!("{}'s settings were not saved: {err}", inst.name));
+                        problems.push(format!("{}: {}'s settings were not saved: {}", err.code.id(), inst.name, err.message));
                     }
                 }
             }
@@ -780,12 +861,19 @@ pub(crate) fn save_states(e: &mut Engine, target: &Path, from: Option<&Path>) ->
                     && from.join(STATE_DIR).join(file).is_file()
                     && let Err(err) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::copy(from.join(STATE_DIR).join(file), dir.join(file)))
                 {
-                    problems.push(format!("{}'s saved settings could not be copied: {err}", inst.name));
+                    problems.push(format!("{}: {}'s saved settings could not be copied: {err}", Code::StateSaveFailed.id(), inst.name));
                 }
             }
         }
     }
     problems
+}
+
+/// The save that `save_states` was for failed: what it wrote down is not in the project's file.
+pub(crate) fn still_changed(written: &[host::Instance]) {
+    for i in written {
+        i.counters().touched.store(true, Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------- commands
@@ -822,8 +910,10 @@ fn plugin_list(_: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 }
 
 /// `plugin.scan`, without an engine: a front end may run it while the engine does other things.
-pub fn scan(probe: &host::ProbeCommand, all: bool, timeout: Option<u64>) -> Result<Reply, DawError> {
-    let (cat, done) = catalog::scan(probe, Duration::from_secs(timeout.unwrap_or(PROBE_SECONDS).max(1)), all, &mut |i, n, b| diag::info(format!("plugin scan: {} of {n}: asking {}", i + 1, b.display())))?;
+/// `all`: ask every plugin again; `retry`: those that could not be read.
+pub fn scan(probe: &host::ProbeCommand, all: bool, retry: bool, timeout: Option<u64>) -> Result<Reply, DawError> {
+    let ask = if all { catalog::Ask::All } else if retry { catalog::Ask::Failed } else { catalog::Ask::New };
+    let (cat, done) = catalog::scan(probe, Duration::from_secs(timeout.unwrap_or(PROBE_SECONDS).max(1)), ask, &mut |i, n, b| diag::info(format!("plugin scan: {} of {n}: asking {}", i + 1, b.display())))?;
     let head = format!(
         "Looked in {}: {} plugin file(s), {} asked, {} already known, {} could not be read, in {:.1} s. Instruments:",
         cat.folders.iter().map(|(f, there)| format!("{}{}", f.display(), if *there { "" } else { " (not there)" })).collect::<Vec<_>>().join("; "),
@@ -841,7 +931,7 @@ pub fn scan(probe: &host::ProbeCommand, all: bool, timeout: Option<u64>) -> Resu
 /// `plugin.folder`, without an engine, like `scan`.
 pub fn add_folder(probe: &host::ProbeCommand, folder: &Path) -> Result<Reply, DawError> {
     catalog::add_place(&bundle_of(folder))?;
-    scan(probe, false, None)
+    scan(probe, false, true, None)
 }
 
 fn plugin_folder(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -859,16 +949,12 @@ fn no_probe() -> DawError {
 }
 
 fn plugin_scan(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
-    scan(e.rack.probe.as_ref().ok_or_else(no_probe)?, a.flag("all") == Some(true), a.int("timeout").map(|t| t.max(1) as u64))
+    scan(e.rack.probe.as_ref().ok_or_else(no_probe)?, a.flag("all") == Some(true), a.flag("retry") == Some(true), a.int("timeout").map(|t| t.max(1) as u64))
 }
 
 fn instrument_track(e: &Engine, a: &Args) -> Result<usize, DawError> {
-    let i = e.track_at(a, "track")?;
-    let t = &e.project.tracks[i];
-    if t.kind != TrackKind::Instrument {
-        return Err(DawError::new(Code::BadArgument, format!("'{}' is an audio track; instruments go on instrument tracks (track.add --kind instrument)", t.name)));
-    }
-    Ok(i)
+    // Any track takes an instrument (D-060).
+    e.track_at(a, "track")
 }
 
 fn instrument_set(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -886,6 +972,10 @@ fn instrument_set(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     // The settings file on record belongs to the plugin that was there before.
     let state = e.project.tracks[i].instrument.as_ref().filter(|old| old.class_id.eq_ignore_ascii_case(&item.class_id)).and_then(|old| old.state.clone());
     e.project.tracks[i].instrument = Some(Instrument { class_id: item.class_id.clone(), name: item.name.clone(), vendor: item.vendor.clone(), version: item.version.clone(), state });
+    // One that was missing or would not load is tried again: it may have been installed since.
+    if e.rack.slots.get(&id).is_some_and(|s| !matches!(s.what, What::Loaded(_))) {
+        e.rack.slots.remove(&id);
+    }
     sync(e);
     match e.rack.slots.get(&id).map(|s| &s.what) {
         Some(What::Loaded(inst)) => {
@@ -986,19 +1076,20 @@ fn instrument_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let crate::play::LiveLevels { tracks: meters, master, output } = crate::play::live_levels(e);
     let mut text = String::new();
     let mut list = Vec::new();
-    for t in e.project.tracks.iter().filter(|t| t.kind == TrackKind::Instrument) {
+    for t in e.project.tracks.iter().filter(|t| t.instrument.is_some()) {
         let live = e.rack.live.contains(&t.id);
         let peak = meters.iter().find(|m| m.0 == t.id).map(|m| [db(m.1), db(m.2)]);
         let (state, why, extra) = match (e.rack.slots.get(&t.id).map(|s| &s.what), &t.instrument) {
             (Some(What::Loaded(i)), _) => {
                 let c = i.counters();
-                ("loaded", None, json!({ "plugin": i.info(), "editor": open.get(&t.id).copied().unwrap_or(false), "busy_blocks": c.busy.load(Relaxed), "failed_blocks": c.failed.load(Relaxed), "lost_midi": c.lost_midi.load(Relaxed), "bad_samples": c.bad.load(Relaxed), "blocks": c.blocks.load(Relaxed), "unsaved": c.touched.load(Relaxed) }))
+                ("loaded", None, json!({ "plugin": i.info(), "editor": open.get(&t.id).copied().unwrap_or(false), "busy_blocks": c.busy.load(Relaxed), "failed_blocks": c.failed.load(Relaxed), "lost_midi": c.lost_midi.load(Relaxed), "bad_samples": c.bad.load(Relaxed), "blocks": c.blocks.load(Relaxed), "unsaved": c.touched.load(Relaxed), "sound": i.sound() }))
             }
             (Some(What::Missing(w)), _) => ("missing", Some(w.clone()), json!({})),
             (Some(What::Failed(w)), _) => ("failed", Some(w.clone()), json!({})),
             (None, _) => ("none", None, json!({})),
         };
-        text.push_str(&format!("{}: {}{}{}\n", t.name, t.instrument.as_ref().map_or("no instrument".to_string(), |i| format!("{} by {}", i.name, i.vendor)), match state { "loaded" => if live { ", played by the keyboards" } else { "" }, "missing" => ", NOT INSTALLED", "failed" => ", DID NOT LOAD", _ => "" }, why.as_ref().map(|w| format!(" ({w})")).unwrap_or_default()));
+        let sound = extra["sound"].as_str().map(|s| format!(", sound '{s}'")).unwrap_or_default();
+        text.push_str(&format!("{}: {}{sound}{}{}\n", t.name, t.instrument.as_ref().map_or("no instrument".to_string(), |i| format!("{} by {}", i.name, i.vendor)), match state { "loaded" => if live { ", played by the keyboards" } else { "" }, "missing" => ", NOT INSTALLED", "failed" => ", DID NOT LOAD", _ => "" }, why.as_ref().map(|w| format!(" ({w})")).unwrap_or_default()));
         let mut j = json!({ "track": t.id, "state": state, "why": why, "live": live, "peak": peak, "input": t.input, "channel": t.input_channel });
         if let (Some(a), Some(b)) = (j.as_object_mut(), extra.as_object()) {
             a.extend(b.clone());
@@ -1036,8 +1127,19 @@ fn instrument_note(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     let off = a.flag("off") == Some(true);
     let midi = if off { host::Midi::note_off(0, 0, pitch as u8) } else { host::Midi::note_on(0, 0, pitch as u8, velocity as u8) };
-    if !e.rack.keys.push(Key { track: e.project.tracks[i].id, source: 0, midi }) {
+    let track = e.project.tracks[i].id;
+    let keys = crate::play::keys_to(e, track);
+    if !keys.push(Key { track, source: 0, midi }) {
         return Err(DawError::new(Code::StreamStartFailed, e.rack.silent.clone().unwrap_or_else(|| "no audio device is taking notes".to_string())));
+    }
+    // Released from here, not by a second command: that one may wait behind something slow. If the
+    // instrument has changed hands by then, who has it now has let go already (`InstSource::fresh`).
+    if let Some(s) = a.number("seconds").filter(|_| !off) {
+        let after = Duration::from_secs_f64(s.clamp(0.01, 60.0));
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            keys.push(Key { track, source: 0, midi: host::Midi::note_off(0, 0, pitch as u8) });
+        });
     }
     Ok(Reply::text(format!("Key {pitch} {} on '{}'", if off { "released" } else { "pressed" }, e.project.tracks[i].name)))
 }
@@ -1078,7 +1180,7 @@ fn track_input(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 pub(crate) fn test_synth() -> &'static str {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("crucible-engine-synth-{}", std::process::id()));
+        let dir = crucible_diagnostics::test_folder("engine-synth");
         let _ = std::fs::remove_dir_all(&dir);
         let bundle = crucible_test_synth::bundle_into(&dir).expect("the test plugin");
         // SAFETY: set once, and every test that reads the plugin list comes through here first.
@@ -1110,6 +1212,39 @@ mod tests {
             assert_eq!((k.track, k.source, k.midi), (n % 7, (n % 5) as u16, host::Midi::note_on(0, (n % 16) as u8, (n % 128) as u8, 100)));
         }
         assert!(q.pop().is_none());
+    }
+
+    /// An instrument that was missing, or would not load, when the project was opened is tried again
+    /// when it is chosen (which the window does after a scan that found it), with the settings the
+    /// project has for it.
+    #[test]
+    fn an_instrument_found_later_loads_with_its_settings() {
+        let dir = crucible_diagnostics::test_folder("rack-later");
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = |e: &mut Engine, line: &str| {
+            for tokens in crate::command::split_statements(line).unwrap() {
+                e.execute(&tokens).unwrap_or_else(|err| panic!("{line}: {err}"));
+            }
+        };
+        let mut e = Engine::new();
+        run(&mut e, &format!("track.add Keys; instrument.set Keys \"{}\"", test_synth()));
+        let i = test_instance(&e, 1);
+        let mut state = i.state().unwrap();
+        let at = state.windows(8).position(|w| w == 1.0f64.to_le_bytes()).unwrap();
+        state[at..at + 8].copy_from_slice(&0.5f64.to_le_bytes());
+        i.set_state(&state).unwrap();
+        run(&mut e, &format!("project.save \"{}\"", dir.join("Song").display()));
+        for what in [What::Missing("not here".into()), What::Failed("no licence".into())] {
+            e.rack.slots.get_mut(&1).unwrap().what = what;
+            e.rack.attic.clear();
+            assert!(e.rack.loaded(1).is_none());
+            let class = e.project().tracks[0].instrument.as_ref().unwrap().class_id.clone();
+            run(&mut e, &format!("instrument.set #1 {class}"));
+            assert_eq!(test_instance(&e, 1).state().unwrap(), state);
+            assert!(!e.is_dirty(), "the project is as it was saved");
+        }
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -152,17 +152,17 @@ codes! {
     UnsavedChanges = "E5006", "The project has unsaved changes",
         "Save with `project.save`, or repeat the command with --discard to drop the changes.";
     ProjectReadFailed = "E5007", "The project could not be opened",
-        "Check that the folder holds a project.json written by Crucible. The message says what was wrong with it.";
+        "Check that it is a .crucible file (or, from before 0.0.6, a folder with a project.json). The message says what was wrong with it.";
     ProjectTooNew = "E5008", "The project was saved by a newer version of Crucible",
         "Update Crucible on this machine to the version used on the other machine.";
     ProjectSaveFailed = "E5009", "The project could not be saved",
         "Check free disk space and that you may write to the folder. OneDrive folders can lock files while syncing. The previous save is untouched.";
-    RecoveryIncomplete = "W5010", "Crash recovery could not replay every unsaved change",
-        "The project opened with the changes up to the one named. The full journal was kept beside the project.";
+    RecoveryIncomplete = "W5010", "Crash recovery could not bring back every unsaved change",
+        "The project opened with the changes up to the one named. If the project's file was saved since, for example on another computer, none were put into it, so that nothing saved there is lost. The full list is kept; the message names the file.";
     ClipNotFound = "E5011", "No clip matches",
         "Refer to clips by id: #4, or several as #4,#7. `clip.list` shows them.";
     ClipEditRefused = "E5012", "That clip edit is not possible",
-        "The message says why, for example a clip would start before bar 1, end before it starts, or land on a track of the wrong kind.";
+        "The message says why, for example a clip would start before bar 1, end before it starts, or run past the end of its audio.";
     ClipboardEmpty = "E5013", "Nothing has been copied",
         "Copy or cut clips first with `edit.copy` or `edit.cut`.";
     NoteNotFound = "E5014", "No note matches",
@@ -170,7 +170,7 @@ codes! {
     ProjectNotSaved = "E5015", "The project needs a folder first",
         "Save the project once (`project.save <folder>`), then try again. Not raised for audio since D-049: imported files are used where they are, saved or not.";
     AudioFileUnreadable = "E5016", "The audio file could not be read",
-        "Crucible reads WAV (16, 24 or 32-bit integer, or 32-bit float), MP3 and FLAC, mono or stereo. The message gives the file and the reason.";
+        "Crucible reads WAV (8 to 32-bit integer, 32 or 64-bit float), MP3 and FLAC, mono or stereo. The message gives the file and the reason.";
     SampleRateMismatch = "E5017", "The audio is at another sample rate than the project",
         "The message names both rates. Convert it (the window asks; with commands, add --convert): the file is kept as it is and converted while it plays. Or set the project to the file's rate with project.rate.";
     AudioMissing = "E5018", "An audio file the project uses is missing",
@@ -188,11 +188,19 @@ codes! {
     JournalOff = "W5024", "Saved, but crash recovery is off until the next save",
         "The project itself is saved. Its crash journal (journal.log beside it) could not be written, so changes made from here are lost if Crucible crashes before you save again. The message gives the reason: usually the folder is read-only, or another program holds the file.";
     NothingToRecord = "E5026", "There is nothing to record into",
-        "Record takes what the MIDI keyboards play on an instrument track. Add an instrument track, choose its instrument (the track's instrument button), make sure the keyboard button on that track is lit, then press Record. Recording sound from an input is not built yet.";
+        "Record takes what the MIDI keyboards play on a track with an instrument. Give a track one (+ Instrument, or the track's wrench), make sure the keyboard button on it is lit, then press Record. Recording sound from an input is not built yet.";
     AudioNotTheSame = "E5027", "That file is not the recording the project is missing",
         "A file chosen for a missing one must be the same recording: same length and sample rate. The message gives both. Choose the original file, or import the new one and place it yourself.";
     AudioChanged = "E5028", "A file the project uses has changed since it was placed",
         "Audio is used where it is (D-049), so another program can change the file. This one now has another sample rate, or is shorter than the part the clip plays; Crucible will not convert or cut it silently. The message gives what it was and what it is. Put the original back, or delete the clip and place the file again.";
+    FileExists = "E5029", "A file with that name is already there",
+        "Crucible does not write over a file unless told to. In the window, choose Replace, or another name. In the console, add --replace.";
+    WhileRecording = "E5030", "Not while recording",
+        "The take is timed by the song's position, tempo and sample rate, and belongs to this project, so none of them can change under it; and an export would take the instruments away from the keyboards. Press Stop first: the notes played so far become clips. Then do this again.";
+    ProjectInUse = "E5031", "The project is open in another Crucible window",
+        "Two windows on one project would save over each other and mix up its crash recovery. Use the window that has it, or close it there first. To work on a copy, save it there under another name. Another computer that has it open is not noticed here, but when you save (E5032).";
+    ProjectChanged = "E5032", "Somebody else has saved this project since it was opened here",
+        "Another computer, or another program, wrote the project's file. Saving would replace what was done there. Save under another name to keep both. To save over it all the same, choose Replace; in the console, project.save --replace.";
     ExportRingCut = "W5025", "The export stopped while an instrument was still sounding",
         "A whole-song export lets an instrument ring out until it is silent, for 60 seconds at most. This one was still sounding then (an endless pad, a noisy patch), so the file stops there. To choose where it ends, drag the song's end tab on the ruler, or mark the part to export.";
 
@@ -346,8 +354,9 @@ mod tests {
     fn every_code_is_documented() {
         let doc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/11-error-codes.md");
         let text = std::fs::read_to_string(&doc).expect("docs/11-error-codes.md exists");
-        for c in Code::ALL {
-            assert!(text.contains(&format!("`{}`", c.id())), "{} missing from {}. Regenerate with `crucible codes --markdown`.", c.id(), doc.display());
+        // Each row whole: until 2026-12-23 only the number was looked for, and six had old texts.
+        for row in markdown_table().lines() {
+            assert!(text.contains(row), "not in {}: {row}\nRegenerate the table with `crucible codes --markdown`.", doc.display());
         }
     }
 }

@@ -54,7 +54,9 @@ use std::sync::Arc;
 /// 9: audio files are paths, used where they are (D-049); before, names in an `audio` folder.
 /// 10: ticks are 10,000 times finer ([`PPQ`], D-050), and an IR Reverb records its file's rate
 /// (`rate`, D2 of the 2026-12-03 review). An older file's ticks are scaled up when it is read.
-pub const FORMAT: u32 = 10;
+/// 11: a track is a track (D-060): no `kind`; any track holds audio and MIDI clips, an input and an
+/// instrument. An older file's `kind` is ignored when it is read; an older build cannot read this one.
+pub const FORMAT: u32 = 11;
 /// A project file's extension.
 pub const EXTENSION: &str = "crucible";
 /// Folder for plugin settings as loose files, one per instrument: in the working folder
@@ -202,10 +204,12 @@ impl Clip {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A track (D-060, Dzyan 2026-12-05: "A track is a track, adjustable"): any track holds audio and
+/// MIDI clips, may hear one of the interface's inputs and may have an instrument. Before format 11
+/// a track was either an audio track or an instrument track (`kind`, now ignored when read).
 pub struct Track {
     pub id: u32,
     pub name: String,
-    pub kind: TrackKind,
     pub gain_db: f64,
     /// -1.0 is full left, 0.0 centre, 1.0 full right.
     pub pan: f64,
@@ -214,7 +218,7 @@ pub struct Track {
     /// Insert effects, processed in order before the track's gain and pan.
     #[serde(default)]
     pub effects: Vec<Effect>,
-    /// The plugin that makes an instrument track's sound (D-044). `None`: none chosen yet.
+    /// The plugin that plays this track's notes (D-044). `None`: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<Instrument>,
     /// Which MIDI keyboard may play this track: `None` is any of them, else text that the
@@ -225,7 +229,7 @@ pub struct Track {
     /// The MIDI channel the track listens to: 0 is all, else 1 to 16.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub input_channel: u8,
-    /// Which of the audio interface's inputs an audio track hears live and will record (D-057),
+    /// Which of the audio interface's inputs this track hears live and will record (D-057),
     /// numbered from 1: one (a guitar or a microphone, heard in the middle) or two (left and right).
     /// Empty: none, the track plays its clips only. Older builds ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -237,7 +241,7 @@ fn is_zero(v: &u8) -> bool {
 }
 
 impl Track {
-    /// The inputs an audio track hears (D-057), numbered from 1, as (left, right): the same one twice
+    /// The inputs this track hears (D-057), numbered from 1, as (left, right): the same one twice
     /// for a single input, which is heard in the middle. `None`: no input.
     pub fn sound_inputs(&self) -> Option<(u16, u16)> {
         match self.sound_in.as_slice() {
@@ -257,7 +261,7 @@ impl Track {
     }
 }
 
-/// A plugin on an instrument track. The class id is the plugin's identity on every machine; the
+/// A track's instrument plugin. The class id is the plugin's identity on every machine; the
 /// name, vendor and version are kept so a machine that lacks the plugin can say what is missing.
 /// Never a path: each machine finds the plugin through its own scan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -297,22 +301,6 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrackKind {
-    Audio,
-    Instrument,
-}
-
-impl TrackKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TrackKind::Audio => "audio",
-            TrackKind::Instrument => "instrument",
-        }
-    }
-}
-
 impl Default for Project {
     fn default() -> Self {
         Project {
@@ -334,10 +322,10 @@ impl Default for Project {
 
 impl Project {
     /// Add a track at the end and return its id.
-    pub fn add_track(&mut self, name: String, kind: TrackKind) -> u32 {
+    pub fn add_track(&mut self, name: String) -> u32 {
         let id = self.next_track_id;
         self.next_track_id += 1;
-        self.tracks.push(Track { id, name, kind, gain_db: 0.0, pan: 0.0, mute: false, solo: false, effects: Vec::new(), instrument: None, input: None, input_channel: 0, sound_in: Vec::new() });
+        self.tracks.push(Track { id, name, gain_db: 0.0, pan: 0.0, mute: false, solo: false, effects: Vec::new(), instrument: None, input: None, input_channel: 0, sound_in: Vec::new() });
         id
     }
 
@@ -391,12 +379,8 @@ impl Project {
 
     /// Why a clip would break the model, if it would. Used by every clip command and by `validate`.
     pub fn check_clip(&self, c: &Clip) -> Result<(), String> {
-        let Some(t) = self.track_index(c.track).map(|i| &self.tracks[i]) else {
+        if self.track_index(c.track).is_none() {
             return Err(format!("clip #{} is on track #{}, which does not exist", c.id, c.track));
-        };
-        if c.is_audio() != (t.kind == TrackKind::Audio) {
-            let what = if c.is_audio() { "an audio clip" } else { "a MIDI clip" };
-            return Err(format!("{what} cannot go on the {} track '{}'", t.kind.as_str(), t.name));
         }
         if c.start < 0 {
             return Err(format!("clip #{} would start before bar 1", c.id));
@@ -454,14 +438,11 @@ impl Project {
             if !t.gain_db.is_finite() || !(-1.0..=1.0).contains(&t.pan) {
                 return Err(format!("track {} has an invalid gain or pan", t.id));
             }
-            if t.instrument.is_some() && t.kind != TrackKind::Instrument {
-                return Err(format!("track {} is an audio track but has an instrument", t.id));
-            }
             if t.input_channel > 16 {
                 return Err(format!("track {} listens to MIDI channel {}, which does not exist", t.id, t.input_channel));
             }
             if let Some(f) = t.instrument.as_ref().and_then(|i| i.state.as_ref())
-                && (f.is_empty() || f.contains(['/', '\\', ':']) || f.starts_with('.'))
+                && !is_plain_name(f)
             {
                 return Err(format!("track {} keeps its instrument's settings in '{f}', which is not a plain file name", t.id));
             }
@@ -496,10 +477,49 @@ pub struct Loaded {
     pub states: States,
     /// Read from the layout before format 8 (`project.json` and loose files in the folder).
     pub old_layout: bool,
+    /// The file as it was read.
+    pub stamp: Stamp,
+}
+
+/// How a file looks from outside: its bytes and when it was last written. `None`: it is not there.
+pub type Look = Option<(u64, u64)>;
+
+pub fn look(path: &Path) -> Look {
+    let m = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let written = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    Some((m.len(), written.map_or(0, |d| d.as_nanos() as u64)))
+}
+
+/// A number for what a file holds: FNV-1a, written out, so it never changes between versions of
+/// Rust or of Crucible.
+pub fn print_of(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// The version of a project's file that was read or written last. Somebody else may save the same
+/// file meanwhile: another computer on a network share, which no lock of ours can notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub look: Look,
+    pub print: u64,
+}
+
+impl Stamp {
+    /// Whether `file` holds something else by now. It is read only if it looks different, and one
+    /// that is gone, or only has another time on it, does not count.
+    pub fn outdated(&self, file: &Path) -> bool {
+        let now = look(file);
+        now.is_some() && now != self.look && std::fs::read(file).is_ok_and(|b| print_of(b) != self.print)
+    }
 }
 
 /// Plugin settings by name (`track-3.vststate`): each plugin's own bytes, never looked into.
 pub type States = std::collections::BTreeMap<String, Vec<u8>>;
+
+/// Whether a name out of a project file can only mean a file in the folder it is put in.
+fn is_plain_name(f: &str) -> bool {
+    !f.starts_with('.') && name_problem(f).is_none()
+}
 
 fn is_project_file(p: &Path) -> bool {
     p.extension().is_some_and(|x| x.eq_ignore_ascii_case(EXTENSION))
@@ -507,7 +527,10 @@ fn is_project_file(p: &Path) -> bool {
 
 /// The project files (`*.crucible`) in a folder.
 fn project_files(folder: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && is_project_file(p)).collect();
+    let mut found: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path())
+        // The name first: asking the disk about each of 27,000 files took 8.6 s (2026-12-23).
+        .filter(|p| is_project_file(p) && p.is_file())
+        .collect();
     found.sort();
     found
 }
@@ -537,19 +560,36 @@ pub fn project_folder(path: &Path) -> PathBuf {
     if path.is_dir() { path.to_path_buf() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() }
 }
 
-/// Where a project's file goes in a folder: `<name>.crucible`.
+/// Where a project's file goes in a folder: `<name>.crucible`. Check the name with
+/// [`name_problem`] first: one with a `/` in it would land in another folder.
 pub fn file_in(folder: &Path, name: &str) -> PathBuf {
     folder.join(format!("{name}.{EXTENSION}"))
 }
 
-/// A number naming a path, the same for `C:\A` and `c:/a`: FNV-1a, written out, so it never
-/// changes between versions of Rust or of Crucible. Names working folders and cache files.
+/// Why no file or folder can have this name, or `None` if one can. The strictest system's rules,
+/// on every system, because a project has to open on all of them. Windows is the strict one: a
+/// `:` there writes into a hidden part of another file, and a dot or space at the end is dropped
+/// without a word.
+pub fn name_problem(name: &str) -> Option<String> {
+    let device = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let numbered = device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| c.is_ascii_digit());
+    let why = if name.trim().is_empty() {
+        "it is empty".to_string()
+    } else if name.chars().any(|c| r#"\/:*?"<>|"#.contains(c) || c.is_control()) {
+        r#"it cannot contain \ / : * ? " < > |"#.to_string()
+    } else if name.ends_with(['.', ' ']) {
+        "it cannot end in a dot or a space".to_string()
+    } else if numbered || matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        format!("Windows keeps the name {device} for itself")
+    } else {
+        return None;
+    };
+    Some(format!("'{name}' cannot be used as a file name: {why}"))
+}
+
+/// A number naming a path, the same for `C:\A` and `c:/a`. Names working folders and cache files.
 pub fn path_key(path: &Path) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in path.to_string_lossy().to_lowercase().replace('\\', "/").bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    print_of(path.to_string_lossy().to_lowercase().replace('\\', "/").bytes())
 }
 
 /// How an audio file's full path is written into a project's file in `folder` (D-049): relative,
@@ -625,7 +665,9 @@ pub fn side_dir(file: &Path) -> Option<PathBuf> {
 pub fn load(path: &Path) -> Result<Loaded, DawError> {
     let file = find(path)?;
     let fail = |why: String| DawError::new(Code::ProjectReadFailed, format!("{}: {why}", file.display()));
+    let look = look(&file); // before it is read: a change in between is found by its print
     let text = std::fs::read_to_string(&file).map_err(|e| fail(e.to_string()))?;
+    let stamp = Stamp { look, print: print_of(text.bytes()) };
     let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| fail(format!("not valid JSON ({e})")))?;
     let format = value.get("format").and_then(|f| f.as_u64()).ok_or_else(|| fail("no format number".into()))?;
     if format > u64::from(FORMAT) {
@@ -638,6 +680,11 @@ pub fn load(path: &Path) -> Result<Loaded, DawError> {
     let mut states = States::new();
     if let Some(serde_json::Value::Object(inside)) = value.as_object_mut().and_then(|o| o.remove(STATES_KEY)) {
         for (name, text) in inside {
+            // They are set out as files under these names: a name like `..\..\x` would let a
+            // project file somebody sent write anywhere.
+            if !is_plain_name(&name) {
+                return Err(fail(format!("it keeps plugin settings under '{name}', which is not a plain file name")));
+            }
             let bytes = text.as_str().and_then(base64::decode).ok_or_else(|| fail(format!("the plugin settings '{name}' are damaged")))?;
             states.insert(name, bytes);
         }
@@ -669,7 +716,7 @@ pub fn load(path: &Path) -> Result<Loaded, DawError> {
         // The file is the project: renaming it in the file manager renames the project.
         project.name = stem;
     }
-    Ok(Loaded { project, file, states, old_layout })
+    Ok(Loaded { project, file, states, old_layout, stamp })
 }
 
 /// Save atomically as `<name>.crucible` in `folder`, creating it if needed. Refuses a non-empty
@@ -701,7 +748,7 @@ pub fn check_target(folder: &Path) -> Result<(), DawError> {
 
 /// Write the project file atomically, creating its folder if needed: the model as readable JSON,
 /// then the plugins' settings as base64 under `plugin_states`. [`check_target`] first.
-pub fn write(project: &Project, file: &Path, states: &States) -> Result<(), DawError> {
+pub fn write(project: &Project, file: &Path, states: &States) -> Result<Stamp, DawError> {
     let fail = |why: String| DawError::new(Code::ProjectSaveFailed, format!("{}: {why}", file.display()));
     let folder = project_folder(file);
     std::fs::create_dir_all(&folder).map_err(|e| fail(format!("creating the folder: {e}")))?;
@@ -715,18 +762,20 @@ pub fn write(project: &Project, file: &Path, states: &States) -> Result<(), DawE
         let inside: serde_json::Map<String, serde_json::Value> = states.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(base64::encode(v)))).collect();
         o.insert(STATES_KEY.into(), serde_json::Value::Object(inside));
     }
-    let json = serde_json::to_string_pretty(&value).map_err(|e| fail(e.to_string()))?;
+    let mut json = serde_json::to_string_pretty(&value).map_err(|e| fail(e.to_string()))?;
+    json.push('\n');
     let tmp = folder.join(format!("{}.tmp", file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     let write = || -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(json.as_bytes())?;
-        f.write_all(b"\n")?;
         f.sync_all()?;
         Ok(())
     };
-    write().map_err(|e| fail(format!("writing {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, file).map_err(|e| fail(format!("replacing the project file: {e}")))?;
-    Ok(())
+    let done = write().map_err(|e| fail(format!("writing {}: {e}", tmp.display()))).and_then(|()| std::fs::rename(&tmp, file).map_err(|e| fail(format!("replacing the project file: {e}"))));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.map(|()| Stamp { look: look(file), print: print_of(json.bytes()) })
 }
 
 /// After a project from the old layout was saved as one file: move what the old layout left in
@@ -799,29 +848,28 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn open(folder: &Path) -> Result<Journal, DawError> {
+    /// The journal as it is, to go on with; `print`: the version of the project's file that the
+    /// changes in it were made on ([`Stamp`]).
+    pub fn open(folder: &Path, print: u64) -> Result<Journal, DawError> {
         let path = folder.join(JOURNAL_FILE);
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map(|file| Journal { file })
-            .map_err(|e| DawError::new(Code::ProjectSaveFailed, format!("opening {}: {e}", path.display())))
+        let file = OpenOptions::new().create(true).append(true).open(&path);
+        let mut j = file.map(|file| Journal { file }).map_err(|e| DawError::new(Code::ProjectSaveFailed, format!("opening {}: {e}", path.display())))?;
+        if journal_is_for(folder).is_none() {
+            j.append(&format!("{FOR}{print:016x}"))?;
+        }
+        Ok(j)
     }
 
     /// An empty journal, after a save. The file is emptied in place, never deleted and made again:
     /// on a network share a deleted file stays "delete pending" while any handle holds it, and
     /// making it again is refused with Access is denied (os error 5). 0.0.4 did that, and every
     /// save after the first on a share failed (Dzyan, 2026-11-28).
-    pub fn start(folder: &Path) -> Result<Journal, DawError> {
+    pub fn start(folder: &Path, print: u64) -> Result<Journal, DawError> {
         let path = folder.join(JOURNAL_FILE);
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .map(|file| Journal { file })
-            .map_err(|e| DawError::new(Code::JournalOff, format!("starting {}: {e}", path.display())))
+        let file = OpenOptions::new().create(true).write(true).truncate(true).open(&path);
+        let mut j = file.map(|file| Journal { file }).map_err(|e| DawError::new(Code::JournalOff, format!("starting {}: {e}", path.display())))?;
+        j.append(&format!("{FOR}{print:016x}"))?;
+        Ok(j)
     }
 
     pub fn append(&mut self, command: &str) -> Result<(), DawError> {
@@ -831,11 +879,67 @@ impl Journal {
     }
 }
 
+/// How a line begins that says what the project became, not which command made it so.
+const CHANGE: &str = "!change ";
+/// How the line begins that names the version of the project's file a journal belongs to. Until
+/// 2026-12-23 there was none: a journal left by a crash was replayed on whatever the file held by
+/// then, and its `!change` lines took out what another computer had saved into it since.
+const FOR: &str = "!for ";
+
+/// See [`change_line`].
+#[derive(Serialize, Deserialize)]
+struct Change {
+    /// The command that did it, if it is an undo step of its own.
+    step: Option<String>,
+    /// The project now, with only the clips that are new or changed.
+    project: Project,
+    /// Every clip's id, in order.
+    order: Vec<u32>,
+}
+
+/// A journal line for a change that running its command again might not repeat: an undo of
+/// something done before the journal began, a paste of something copied before it, a command that
+/// reads a file or loads a plugin (either may be gone by then). It holds the result: `project`,
+/// with the clips that differ from `before`'s. `step` is the command, unless it was an undo.
+/// (Until 2026-12-22 the bare command was written, and recovery went wrong or stopped there.)
+pub fn change_line(before: &Project, project: &Project, step: Option<&str>) -> String {
+    // A changed clip always has a new address ("Cheap copies"), and `before` keeps the old alive.
+    let had: std::collections::HashSet<*const Clip> = before.clips.iter().map(Arc::as_ptr).collect();
+    let clips = project.clips.iter().filter(|c| !had.contains(&Arc::as_ptr(c))).cloned().collect();
+    let order = project.clips.iter().map(|c| c.id).collect();
+    let change = Change { step: step.map(String::from), project: Project { clips, ..project.clone() }, order };
+    format!("{CHANGE}{}", serde_json::to_string(&change).unwrap_or_default())
+}
+
+/// What [`change_line`] wrote, applied to the project as it was then: the command, if it is an
+/// undo step, and the project after it. `None` if the line is a command.
+pub fn read_change(line: &str, before: &Project) -> Option<Result<(Option<String>, Project), String>> {
+    let text = line.strip_prefix(CHANGE)?;
+    let read = || {
+        let Change { step, mut project, order } = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut clips: std::collections::HashMap<u32, Arc<Clip>> = before.clips.iter().map(|c| (c.id, c.clone())).collect();
+        clips.extend(project.clips.drain(..).map(|c| (c.id, c)));
+        for id in order {
+            project.clips.push(clips.remove(&id).ok_or_else(|| format!("clip #{id} is not known here"))?);
+        }
+        project.validate()?;
+        Ok((step, project))
+    };
+    Some(read())
+}
+
 /// Commands left in the journal by a session that did not save. Empty if there are none.
 pub fn pending_journal(folder: &Path) -> Vec<String> {
     std::fs::read_to_string(folder.join(JOURNAL_FILE))
-        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(FOR)).map(String::from).collect())
         .unwrap_or_default()
+}
+
+/// The version of the project's file ([`Stamp`]) the journal's changes were made on. `None`: it
+/// does not say, as before 2026-12-23.
+pub fn journal_is_for(folder: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(folder.join(JOURNAL_FILE)).ok()?;
+    text.lines().find_map(|l| l.strip_prefix(FOR)).and_then(|n| u64::from_str_radix(n.trim(), 16).ok())
 }
 
 /// Empty a journal, in place (see [`Journal::start`]). A folder with no journal is left alone.
@@ -867,16 +971,32 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("crucible-project-test-{name}-{}", std::process::id()));
+        let d = crucible_diagnostics::test_folder(&format!("project-test-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// D-060: a track from before format 11 says what kind it was; that is read and forgotten, and
+    /// an instrument with an audio clip on one track is a valid project.
+    #[test]
+    fn an_old_track_kind_is_ignored() {
+        let old = r#"{"id":1,"name":"Keys","kind":"instrument","gain_db":0.0,"pan":0.0,"mute":false,"solo":false}"#;
+        let t: Track = serde_json::from_str(old).unwrap();
+        assert_eq!((t.id, t.name.as_str()), (1, "Keys"));
+        assert!(!serde_json::to_string(&t).unwrap().contains("kind"), "not written again");
+        let mut p = Project::default();
+        let id = p.add_track("Keys".into());
+        p.tracks[0].instrument = Some(Instrument { class_id: "ABCD".into(), name: "Synth".into(), vendor: "Me".into(), version: String::new(), state: None });
+        p.add_clip(Clip { id: p.next_clip_id, track: id, name: "Gtr".into(), start: 0, length: PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Audio { source: "C:/a.wav".into(), source_length: PPQ, frames: 0, rate: 0 } });
+        p.add_clip(Clip { id: p.next_clip_id, track: id, name: "Notes".into(), start: 0, length: PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes: Vec::new() } });
+        p.validate().unwrap();
     }
 
     #[test]
     fn save_and_load_round_trip() {
         let dir = temp("roundtrip");
         let mut p = Project { name: "Song".into(), ..Default::default() };
-        p.add_track("Piano".into(), TrackKind::Instrument);
+        p.add_track("Piano".into());
         p.tracks[0].pan = -0.5;
         let file = save(&p, &dir, &States::new()).unwrap();
         assert_eq!(file, dir.join("Song.crucible"));
@@ -894,7 +1014,7 @@ mod tests {
     fn one_file_holds_the_project_and_its_plugin_settings() {
         let dir = temp("onefile");
         let mut p = Project { name: "Song".into(), ..Default::default() };
-        p.add_track("Keys".into(), TrackKind::Instrument);
+        p.add_track("Keys".into());
         let mut states = States::new();
         states.insert("track-1.vststate".into(), (0..=255u8).chain([0, 255, 7]).collect());
         states.insert("track-2.vststate".into(), Vec::new());
@@ -923,6 +1043,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The settings inside a project's file are written out under the names it gives them. Such a
+    /// name may not lead anywhere else: a project from someone else could have put its own bytes
+    /// anywhere on the disk, just by being opened.
+    #[test]
+    fn settings_under_a_path_are_refused() {
+        let dir = temp("sneaky");
+        let mut p = Project { name: "Song".into(), ..Default::default() };
+        p.add_track("Keys".into());
+        let states: States = [("track-1.vststate".to_string(), vec![1u8, 2, 3])].into();
+        let file = save(&p, &dir, &states).unwrap();
+        let good = std::fs::read_to_string(&file).unwrap();
+        for name in [r"..\\..\\x.dll", "../x", "C:/x.exe", r"C:\\x", "/etc/x", "..", ".", "", "a/b", "NUL"] {
+            std::fs::write(&file, good.replace("track-1.vststate", name)).unwrap();
+            assert!(load(&file).is_err(), "'{name}' was taken");
+        }
+        std::fs::write(&file, &good).unwrap();
+        assert_eq!(load(&file).unwrap().states, states);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// D-046: a folder from before format 8 still opens, settings and all, and its old files are
     /// moved aside, not deleted, once it has been saved as one file.
     #[test]
@@ -932,7 +1072,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("cache").join("peaks")).unwrap();
         std::fs::create_dir_all(dir.join("audio")).unwrap();
         let mut p = Project { name: "Old".into(), format: 7, ..Default::default() };
-        p.add_track("Keys".into(), TrackKind::Instrument);
+        p.add_track("Keys".into());
         p.tracks[0].instrument = Some(Instrument { class_id: "AB".into(), name: "Synth".into(), vendor: "V".into(), version: String::new(), state: Some("track-1.vststate".into()) });
         std::fs::write(dir.join(PROJECT_FILE), serde_json::to_string_pretty(&p).unwrap()).unwrap();
         std::fs::write(dir.join(STATE_DIR).join("track-1.vststate"), [9u8, 8, 7]).unwrap();
@@ -965,7 +1105,7 @@ mod tests {
         let outside = std::path::absolute(temp("linked-elsewhere")).unwrap().join("drums.wav");
         let inside = dir.join("takes").join("take 1.wav");
         let mut p = Project { name: "Song".into(), ..Default::default() };
-        let t = p.add_track("Audio".into(), TrackKind::Audio);
+        let t = p.add_track("Audio".into());
         for (n, f) in [&inside, &outside].iter().enumerate() {
             let content = Content::Audio { source: f.to_string_lossy().into_owned(), source_length: 10, frames: 480, rate: 48_000 };
             p.add_clip(Clip { id: 0, track: t, name: format!("c{n}"), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content });
@@ -1001,7 +1141,7 @@ mod tests {
     fn clips_round_trip_and_format_1_still_opens() {
         let dir = temp("clips");
         let mut p = Project::default();
-        let t = p.add_track("Keys".into(), TrackKind::Instrument);
+        let t = p.add_track("Keys".into());
         let notes = vec![Note { pitch: 60, start: 0, length: PPQ, velocity: 100 }];
         let clip = Clip { id: 0, track: t, name: "A".into(), start: 4 * PPQ, length: 8 * PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes } };
         p.check_clip(&clip).unwrap();
@@ -1009,10 +1149,11 @@ mod tests {
         save(&p, &dir, &States::new()).unwrap();
         assert_eq!(load(&dir).unwrap().project, p);
 
-        // An audio clip may not go on an instrument track.
+        // An audio clip may go on the same track (D-060); one on a track that is not there may not.
         let audio = Content::Audio { source: "x.wav".into(), source_length: 10, frames: 0, rate: 0 };
         let bad = Clip { id: 9, track: t, name: "x".into(), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: audio };
-        assert!(p.check_clip(&bad).unwrap_err().contains("audio clip"));
+        p.check_clip(&bad).unwrap();
+        assert!(p.check_clip(&Clip { track: t + 1, ..bad }).unwrap_err().contains("does not exist"));
 
         let old_dir = temp("format1");
         std::fs::create_dir_all(&old_dir).unwrap();
@@ -1030,7 +1171,7 @@ mod tests {
     fn a_format_9_file_opens_with_everything_where_it_was() {
         let dir = temp("format9");
         let mut p = Project::default();
-        let (keys, gtr) = (p.add_track("Keys".into(), TrackKind::Instrument), p.add_track("Gtr".into(), TrackKind::Audio));
+        let (keys, gtr) = (p.add_track("Keys".into()), p.add_track("Gtr".into()));
         let notes = vec![Note { pitch: 60, start: 240, length: 960, velocity: 100 }];
         p.add_clip(Clip { id: 0, track: keys, name: "A".into(), start: 3_840, length: 7_680, offset: 480, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes } });
         let audio = Content::Audio { source: "x.wav".into(), source_length: 1_920, frames: 48_000, rate: 48_000 };
@@ -1077,7 +1218,7 @@ mod tests {
         assert_eq!(load(&dir).unwrap_err().code, Code::ProjectReadFailed);
 
         let mut bad = Project::default();
-        bad.add_track("A".into(), TrackKind::Audio);
+        bad.add_track("A".into());
         bad.next_track_id = 1;
         std::fs::write(&file, serde_json::to_string(&bad).unwrap()).unwrap();
         let e = load(&dir).unwrap_err();
@@ -1091,20 +1232,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Another computer saved the same file on a network share: told by what the file holds, not
+    /// by a new time on it (a backup or a sync program does that).
+    #[test]
+    fn a_file_saved_by_somebody_else_is_noticed() {
+        let dir = temp("stamp");
+        let p = Project { name: "Song".into(), ..Default::default() };
+        let file = save(&p, &dir, &States::new()).unwrap();
+        let mine = load(&file).unwrap().stamp;
+        assert_eq!(write(&p, &file, &States::new()).unwrap().print, mine.print, "the same project gives the same print");
+        assert!(!mine.outdated(&file), "written again as it was");
+        write(&Project { tempo_bpm: 90.0, ..p }, &file, &States::new()).unwrap();
+        assert!(mine.outdated(&file) && !load(&file).unwrap().stamp.outdated(&file));
+        std::fs::remove_file(&file).unwrap();
+        assert!(!mine.outdated(&file), "one that is gone is nobody's work");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn journal_appends_clears_and_sets_aside() {
         let dir = temp("journal");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut j = Journal::open(&dir).unwrap();
+        let mut j = Journal::open(&dir, 7).unwrap();
         j.append("track.add --name A").unwrap();
         j.append("track.gain --track #1 --db -6").unwrap();
         drop(j);
-        assert_eq!(pending_journal(&dir).len(), 2);
+        assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (2, Some(7)));
+        drop(Journal::open(&dir, 8).unwrap());
+        assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (2, Some(7)), "gone on with, it still belongs to the version it began on");
         let aside = set_journal_aside(&dir).unwrap();
-        assert!(aside.exists() && pending_journal(&dir).is_empty());
-        Journal::open(&dir).unwrap().append("x").unwrap();
+        assert!(aside.exists() && pending_journal(&dir).is_empty() && journal_is_for(&dir).is_none());
+        Journal::open(&dir, 9).unwrap().append("x").unwrap();
         clear_journal(&dir).unwrap();
         assert!(pending_journal(&dir).is_empty());
+        std::fs::write(dir.join(JOURNAL_FILE), "track.add --name B\n").unwrap();
+        assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (1, None), "one from before 2026-12-23 does not say");
+        drop(Journal::open(&dir, 10).unwrap());
+        assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (1, Some(10)));
+        drop(Journal::start(&dir, 11).unwrap());
+        assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (0, Some(11)));
         clear_journal(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

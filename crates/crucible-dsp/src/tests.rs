@@ -169,6 +169,20 @@ fn finite_bounded_and_silent_after_the_tail() {
     assert!(peak < 2.0, "tape echo at 110% stays under +6 dBFS (peak {peak})");
 }
 
+/// An echo of a second with much feedback is loud for longer than half a minute: its tail is all of
+/// it. (Until 2026-12-23 it was cut at 30 s, in an export too.) One that never ends is cut there.
+#[test]
+fn a_long_echo_rings_out() {
+    let mut e = make("echo", &[("time", 1000.0), ("sync", 0.0), ("feedback", 90.0), ("mix", 100.0)], RATE, None);
+    let (tail, quiet) = (e.tail() as usize, 10f32.powf(-90.0 / 20.0));
+    let mut x = vec![0.0; tail + RATE as usize];
+    x[0] = 1.0;
+    let (l, r) = run(e.as_mut(), x.clone(), x, 512);
+    let last = l.iter().zip(&r).rposition(|(a, b)| a.abs().max(b.abs()) > quiet).unwrap();
+    assert!(last > 30 * RATE as usize && last <= tail, "heard until {last}, the tail is {tail}");
+    assert_eq!(make("echo", &[("feedback", 110.0)], RATE, None).tail(), 30 * RATE as u64);
+}
+
 #[test]
 fn same_output_whatever_the_block_size() {
     // A burst, then long enough silence for every effect to go idle: the moment an effect
@@ -307,6 +321,22 @@ fn delay_lands_on_the_sample_and_repeats_fall_by_the_feedback() {
         let step = 20.0 * (w[1] / w[0]).log10();
         let want = 20.0 * fb.log10();
         assert!((step - want).abs() < 0.15, "repeat falls {step:.2} dB, feedback says {want:.2}");
+    }
+}
+
+/// A note value is as long as the tempo makes it, also past the two seconds the Time control goes
+/// to: until 2026-12-22 a whole note under 120 BPM came back after two seconds, off the beat.
+#[test]
+fn a_long_note_value_stays_on_the_beat() {
+    // (choice, beats per minute, frames at 48 kHz)
+    for (sync, tempo, at) in [(1.0, 100.0, 115_200), (1.0, 20.0, 576_000), (2.0, 40.0, 144_000), (3.0, 100.0, 28_800)] {
+        for kind in ["delay", "echo"] {
+            let set = [("mix", 100.0), ("sync", sync), ("feedback", 0.0), ("wear", 0.0)];
+            let mut e = build(super::kind(kind).unwrap(), &values(kind, &set), RATE, tempo, None).unwrap();
+            let (l, _) = run(e.as_mut(), impulse(at + 100), vec![0.0; at + 100], 512);
+            let first = l.iter().position(|v| v.abs() > 0.1).unwrap_or(0);
+            assert!(first.abs_diff(at) <= 1, "{kind}, choice {sync} at {tempo} BPM: {first} instead of {at}");
+        }
     }
 }
 

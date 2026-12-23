@@ -45,6 +45,8 @@ pub struct Capture {
     together: AtomicBool,
     /// Samples the input brought that found no room: the reader was not taking them.
     lost: AtomicU64,
+    /// The stream ended by itself: unplugged, or taken by another program.
+    gone: AtomicBool,
     /// Loudest sample per input channel since last read (f32 bits of the absolute value), for the
     /// input meter.
     peaks: Vec<AtomicU32>,
@@ -64,6 +66,8 @@ pub struct InputInfo {
     pub format: String,
     /// "asio" or "shared".
     pub driver: String,
+    /// What the driver calls each input, in order; empty if it does not say (only ASIO does).
+    pub names: Vec<String>,
 }
 
 impl Capture {
@@ -77,8 +81,19 @@ impl Capture {
             period: AtomicUsize::new(0),
             together: AtomicBool::new(false),
             lost: AtomicU64::new(0),
+            gone: AtomicBool::new(false),
             peaks: (0..MAX_CHANNELS).map(|_| AtomicU32::new(0)).collect(),
         })
+    }
+
+    /// Whether the stream ended by itself. Until 2026-12-22 nothing noticed: the track was silent.
+    pub fn gone(&self) -> bool {
+        self.gone.load(Relaxed)
+    }
+
+    /// The driver says the stream is over (the input's error callback, or a test).
+    pub fn lose(&self) {
+        self.gone.store(true, Relaxed);
     }
 
     /// The device's input channels; 0 while no input is open.
@@ -143,6 +158,7 @@ impl Capture {
         let t = self.tail.load(Relaxed);
         self.head.store(t, Release);
         self.period.store(0, Relaxed);
+        self.gone.store(false, Relaxed);
         self.together.store(together, Relaxed);
         self.channels.store(channels, Release);
     }
@@ -185,6 +201,12 @@ impl Drop for InputStream {
     }
 }
 
+/// Whether a stream carries on after its error callback was given this: a gap in the sound, a
+/// thread that got no priority, a default device that moved. Everything else is its end.
+pub(crate) fn goes_on(kind: cpal::ErrorKind) -> bool {
+    matches!(kind, cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged)
+}
+
 /// Open `device`'s inputs at `rate` and start writing them into `capture`. `together`: the
 /// output is the same ASIO driver, opened right after this, so this callback runs first in each
 /// driver call. Call on the thread that keeps the stream.
@@ -219,7 +241,7 @@ pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: O
                 if offers.is_empty() { "nothing".to_string() } else { offers.join(", ") },
                 // Shared mode takes the rate Windows set for the device; Crucible never converts silently.
                 if what == "shared" {
-                    format!(" Windows runs this input at another rate. Use the interface's ASIO driver (Settings, Audio: other programs go quiet while Crucible plays), or set this input to {rate} Hz in Windows: Sound settings, More sound settings, Recording, {name}, Properties, Advanced")
+                    format!(" Windows runs this input at another rate. Use the interface's ASIO driver (Settings, Audio, Mode: Exclusive), or set this input to {rate} Hz in Windows: Sound settings, More sound settings, Recording, {name}, Properties, Advanced")
                 } else {
                     String::new()
                 }
@@ -234,7 +256,7 @@ pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: O
     let bps = fmt.bytes_per_sample();
     let mut scratch = vec![0.0f32; STEP * ch];
     let mut marked = false;
-    let cap = capture.clone();
+    let (cap, end) = (capture.clone(), capture.clone());
     capture.open_as(ch, together);
     let stream = device
         .build_input_stream_raw(
@@ -254,9 +276,12 @@ pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: O
                     cap.push(s, ch);
                 }
             },
-            |_e: cpal::Error| {
-                // An input overrun or the stream ending: the reader sees the queue run short and
-                // says so; the output's own error path reports a device that went away.
+            move |e: cpal::Error| {
+                // After an overrun the reader sees the queue run short and says so. The end of the
+                // stream is noted here; with ASIO the output's own error path reports it too.
+                if !goes_on(e.kind()) {
+                    end.lose();
+                }
             },
             None,
         )
@@ -268,9 +293,13 @@ pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: O
         capture.close();
         driver_err(e)
     })?;
+    #[cfg(all(windows, feature = "asio"))]
+    let names = if what == "asio" { crate::asio_names::input_names(ch) } else { Vec::new() };
+    #[cfg(not(all(windows, feature = "asio")))]
+    let names = Vec::new();
     Ok((
         InputStream { _stream: stream, capture: capture.clone() },
-        InputInfo { device: name, channels: ch as u16, format: fmt.label().to_string(), driver: what.to_string() },
+        InputInfo { device: name, channels: ch as u16, format: fmt.label().to_string(), driver: what.to_string(), names },
     ))
 }
 

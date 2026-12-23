@@ -62,7 +62,10 @@ crucible/
                                 reports through it. Native crash capture is its only OS code.
                                 See 11-error-codes.md.
   app/                          the window (crucible-app.exe)
-    src-tauri/                  Tauri 2 shell. One `exec` command into the engine. Adapter only.
+    src-tauri/                  Tauri 2 shell. Adapter only: `exec` runs commands on the engine;
+                                `ask` runs beside it what waits for a person or other programs
+                                (pickers, plugin scans, the device probe, a report, F9's mark);
+                                `progress` reads and stops an export without the engine's lock.
     src/                        TypeScript UI, no framework. Canvas for timeline, piano roll, meters.
                                 Nothing is shown that the engine cannot do (D-038). transport.ts is
                                 the transport, devices.ts the audio devices, trail.ts the log trail.
@@ -120,14 +123,16 @@ engineering cost of choosing Tauri, so what crosses and how often is fixed here.
 | Project state: tracks, clips, plugin lists | Engine to UI | After every command | Whole state once, then only changed clips, by revision number (D-032) |
 | Meters | Engine to UI | At most 60 per second | Small binary payload, all meters in one message |
 | Playhead | Engine to UI | About 30 per second | Position plus timestamp. The UI interpolates every frame. |
-| Waveform peaks | Engine to UI | Once per file per session | `audio.peaks`: loudest sample per 256 frames, one byte each, base64. Computed at import, cached in `cache/peaks/`. One resolution is enough so far (0.4 s and 150 KB for 10 minutes) |
+| Waveform peaks | Engine to UI | Once per file, and again when the file changed on disk or the project or its rate is another | `audio.peaks`: loudest sample per 256 frames, one byte each, base64. Computed at import, cached in `cache/peaks/`. One resolution is enough so far (0.4 s and 150 KB for 10 minutes) |
 | Audio samples | Never crosses | | Audio stays in the engine |
 
 Rules:
 
 - The engine is the single source of truth. The UI holds a read-only mirror.
 - Commands go one at a time, in the order issued (`app/src/engine.ts`). The window runs them off
-  its main thread, so a slow command never freezes painting.
+  its main thread, so a slow command never freezes painting. Beside that queue go only the system's
+  pickers, `plugin.scan` and `plugin.folder`, `audio.devices --probe`, `report` and `mark` (`ask`),
+  and an export's progress and Cancel (`progress`): none of them may wait for the command before.
 - Undo and redo live in the engine, as a command history over the project model.
 - Command and event types are defined once in Rust and the TypeScript types are generated from
   them, so the two sides cannot drift. **(unverified: the exact tooling)**
@@ -248,7 +253,7 @@ Record the outcome in `08-decisions.md`.
 | VST3 hosting | `vst3-host`, then `vst3` | See above. |
 | Lock-free queues | `rtrb` | For audio-thread messaging. |
 | Allocation detector | `assert_no_alloc` | Debug builds only. |
-| WAV read and write | `hound` | Already used in `..\music-editor`. **(unverified: files larger than 4 GB)** |
+| WAV write | `hound` | Stops at 4 GB per file (T7). Reading is Crucible's own since D-061: `crucible-engine/src/wav.rs` |
 | Decoding other formats | `symphonia` | For import. |
 | FLAC encoding | `flacenc` or a libFLAC binding | **(unverified: which is better maintained)** |
 | Sample-rate conversion | `rubato` | `..\music-editor` uses soxr instead. Compare quality before choosing. |

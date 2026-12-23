@@ -124,6 +124,17 @@ fn outcome(result: &Result<Reply, DawError>, d: Duration, max_lines: usize) -> S
 }
 
 fn mark(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let now = play::where_now(e, a.number("ago").unwrap_or(0.0).clamp(0.0, 3600.0));
+    write_mark(a, &now)
+}
+
+/// `mark`, for a window whose engine is busy with an export or a big instrument: the moment counts, so
+/// it does not wait for it. `doing` says with what, in place of the song's position.
+pub fn mark_meanwhile(tokens: &[crate::command::Token], doing: &str) -> Result<Reply, DawError> {
+    write_mark(&crate::command::parse(&SPECS[0], &tokens[1..])?, doing)
+}
+
+fn write_mark(a: &Args, now: &str) -> Result<Reply, DawError> {
     let note = a.text("note").map(str::trim).filter(|n| !n.is_empty());
     let ago = a.number("ago").unwrap_or(0.0).clamp(0.0, 3600.0);
     let said = note.map_or("(no note)".to_string(), |n| format!("\"{n}\""));
@@ -131,7 +142,7 @@ fn mark(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if ago >= 0.05 {
         line.push_str(&format!(" | noticed {ago:.1} s before this line, at {}", diag::clock_before(ago)));
     }
-    line.push_str(&format!(" | {}", play::where_now(e, ago)));
+    line.push_str(&format!(" | {now}"));
     diag::event("MARK", &line);
     Ok(Reply::new(format!("Marked in the log: {said}"), json!({ "log": diag::log_path(), "line": line })).logged())
 }
@@ -218,6 +229,9 @@ mod tests {
         let r = run(&mut e, "mark \"two words\" --ago 2.5").unwrap();
         assert!(r.text.contains("\"two words\"") && r.data["line"].as_str().unwrap().contains("noticed 2.5 s before this line"), "{}", r.data);
         assert!(run(&mut e, "mark").unwrap().text.contains("(no note)"));
+        let r = mark_meanwhile(&command::split_statements("mark odd --ago 1").unwrap()[0], "busy with: project.export").unwrap();
+        let line = r.data["line"].as_str().unwrap();
+        assert!(line.starts_with("\"odd\"") && line.contains("noticed 1.0 s") && line.ends_with("| busy with: project.export"), "{line}");
         // Marks, window lines and snapshots are not edits: no undo step, nothing unsaved.
         run(&mut e, "log.ui did click button \"Export\"; log.snapshot").unwrap();
         assert!(e.undo.is_empty() && e.history.is_empty() && !e.is_dirty());

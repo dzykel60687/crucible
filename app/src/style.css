@@ -165,8 +165,9 @@ svg { display: block; }
 .knob-num:hover { color: var(--text); background: var(--surface-4); }
 .knob-num.pan { min-width: 44px; }
 .add-track { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px; }
-.add-track .btn { flex: 1 1 auto; min-width: fit-content; padding: 0 8px; gap: 4px; border: 1px dashed var(--line-strong); color: var(--text-faint); height: 34px; }
+.add-track .btn { flex: 1 1 auto; min-width: fit-content; padding: 0 6px; gap: 3px; border: 1px dashed var(--line-strong); color: var(--text-faint); height: 28px; font-size: 12px; }
 .add-track .btn:hover { color: var(--text); border-color: var(--text-faint); }
+.add-track .btn svg { width: 14px; height: 14px; }
 
 /* ------------------------------------------------------------------ bottom panel */
 #panel { display: grid; grid-template-rows: var(--tabs-h) auto; background: var(--surface); border-top: 1px solid var(--line); position: relative; }
@@ -287,13 +288,13 @@ svg { display: block; }
 #layer > * { pointer-events: auto; }
 .scrim { position: fixed; inset: 0; background: #05070acc; animation: fade var(--t) var(--ease); }
 @keyframes fade { from { opacity: 0; } }
-.menu { position: fixed; min-width: 220px; padding: 6px; border-radius: var(--r); background: var(--surface-3); border: 1px solid var(--line-strong); box-shadow: 0 8px 24px #0008; animation: pop var(--t) var(--ease); transform-origin: top left; }
+.menu { position: fixed; min-width: 190px; padding: 4px; font-size: 12px; border-radius: var(--r); background: var(--surface-3); border: 1px solid var(--line-strong); box-shadow: 0 8px 24px #0008; animation: pop var(--t) var(--ease); transform-origin: top left; }
 @keyframes pop { from { opacity: 0; transform: scale(.97) translateY(-4px); } }
-.menu button { display: flex; align-items: center; justify-content: space-between; gap: 18px; width: 100%; height: 32px; padding: 0 10px; border: 0; border-radius: 5px; background: transparent; text-align: left; cursor: pointer; }
+.menu button { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; height: 24px; padding: 0 8px; border: 0; border-radius: 4px; background: transparent; text-align: left; cursor: pointer; }
 .menu button:hover { background: var(--surface-4); }
 .menu button[disabled] { opacity: .4; pointer-events: none; }
-.menu button kbd, .menu button small { font: 11px var(--mono); color: var(--text-faint); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.menu hr { border: 0; border-top: 1px solid var(--line-strong); margin: 5px 4px; }
+.menu button kbd, .menu button small { font: 10.5px var(--mono); color: var(--text-faint); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu hr { border: 0; border-top: 1px solid var(--line-strong); margin: 3px 4px; }
 .menu .danger { color: var(--rec); }
 
 .dialog { position: fixed; left: 50%; top: 50%; width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 80px); display: flex; flex-direction: column; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line-strong); box-shadow: 0 24px 64px #000a; transform: translate(-50%, -50%); animation: dialog var(--t) var(--ease); }
@@ -312,7 +313,7 @@ svg { display: block; }
 
 .settings { display: grid; grid-template-columns: 180px minmax(0, 1fr); min-height: 0; flex: 1; }
 .settings nav { display: flex; flex-direction: column; gap: 2px; padding: 4px 10px 16px; border-right: 1px solid var(--line); }
-.settings nav button { height: 34px; padding: 0 12px; border: 0; border-radius: var(--r-s); background: transparent; color: var(--text-dim); text-align: left; cursor: pointer; }
+.settings nav button { height: 28px; padding: 0 12px; border: 0; border-radius: var(--r-s); background: transparent; color: var(--text-dim); text-align: left; cursor: pointer; }
 .settings nav button:hover { color: var(--text); background: var(--surface-3); }
 .settings nav button.on { color: var(--text); background: var(--surface-3); }
 .settings .pane { overflow: auto; padding: 4px 22px 22px; display: flex; flex-direction: column; gap: 14px; }
@@ -389,7 +390,9 @@ svg { display: block; }
 :root[data-layout="touch"] .fader { width: 36px; }
 :root[data-layout="touch"] .fader .cap { width: 36px; height: 20px; margin-top: -10px; }
 :root[data-layout="touch"] .fader .rail { left: 16px; }
-:root[data-layout="touch"] .menu button { height: 42px; }
+:root[data-layout="touch"] .menu { font-size: 14px; }
+:root[data-layout="touch"] .menu button, :root[data-layout="touch"] .settings nav button { height: 42px; }
+:root[data-layout="touch"] .menu .head { padding: 8px 10px 3px; font-size: 11px; }
 
 :root[data-layout="side"] { --side-w: 480px; }
 :root[data-layout="side"] #app { grid-template-columns: minmax(0, 1fr) var(--side-w); grid-template-rows: var(--top-row) minmax(0, 1fr); grid-template-areas: "top top" "arrange panel"; }
@@ -413,3 +416,36 @@ svg { display: block; }
 .layout-cards button.on { border-color: var(--accent); color: var(--text); }
 .layout-cards b { color: var(--text); font-size: 13px; }
 .layout-cards small { font-size: var(--fs-xs); line-height: 1.35; }
+
+/* D-060: a track's options (its wrench), headed groups in menus, the current choice ticked. */
+.tbtn.opt { flex: none; display: grid; place-items: center; width: 24px; height: 22px; background: transparent; color: var(--text-faint); }
+.tbtn.opt:hover { background: var(--surface-3); color: var(--text); }
+.tbtn.opt svg { width: 14px; height: 14px; }
+.track .tname { min-width: 36px; }
+.tinst.in.on.bad { color: var(--rec); border-color: var(--rec); }
+.menu { max-height: calc(100vh - 16px); overflow-y: auto; }
+.menu .head { padding: 5px 8px 1px; font: 600 9.5px var(--font); letter-spacing: .04em; text-transform: uppercase; color: var(--text-faint); }
+.menu button.on { color: var(--accent); }
+.menu button.on > span::after { content: ' \2713'; }
+/* Problems put in the console behind the scenes, counted on its tab (2026-12-05). */
+.tab .badge { display: inline-grid; place-items: center; min-width: 16px; height: 16px; margin-left: 5px; padding: 0 4px; border-radius: 8px; background: var(--rec); color: #fff; font: 700 10px/1 var(--font); vertical-align: 1px; }
+
+/* An export under way (2026-12-22): how far it is, and Cancel; the rest of the dialog waits. */
+.dialog.running .content { opacity: .45; }
+.dialog.running header [data-close] { visibility: hidden; }
+.dialog footer .bar { flex: 1; height: 4px; border-radius: 2px; background: var(--surface-4); overflow: hidden; }
+.dialog footer .bar i { display: block; height: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left; }
+.dialog footer .pct { min-width: 128px; color: var(--text-dim); font-size: var(--fs-s); text-align: right; font-variant-numeric: tabular-nums; }
+.row .sub.bad { color: var(--rec); }
+
+/* 2026-12-22: Windows' own parts (scroll bars, lists) dark too; the pointer says when the engine is
+   busy; an instrument's sound after its name; how loud each input is, in its menu. */
+:root { color-scheme: dark; }
+:root.busy #app, :root.busy #app * { cursor: progress !important; }
+/* The sound is what one looks for, so where there is no room for both the plugin's name gives way. */
+.tinst.inst { display: inline-flex; align-items: center; gap: 6px; }
+.tinst.inst span, .tinst em { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
+.tinst.inst span:not(:last-child) { flex: 0 1 auto; min-width: 26px; }
+.tinst em { flex: none; max-width: calc(100% - 32px); font-style: normal; font-weight: 400; color: var(--text-dim); }
+.menu .lvl { flex: none; width: 40px; height: 3px; margin-left: auto; border-radius: 2px; background: var(--surface-4); overflow: hidden; }
+.menu .lvl i { display: block; height: 100%; background: var(--ok); transform: scaleX(0); transform-origin: left; }

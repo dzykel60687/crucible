@@ -1,7 +1,7 @@
 //! Hearing the interface's inputs through a track (D-057): a guitar or a microphone, live,
 //! through the track's effects, fader and pan, in both ears.
 //!
-//! `track.source` chooses which input an audio track hears, or none (saved with the project).
+//! `track.source` chooses which input a track hears, or none (saved with the project).
 //! A track with an input is heard: there is no separate switch (his word, 2026-12-05: "I
 //! shouldn't have to click a headphone button ... DAW should just detect input if you select it").
 //! The sound is mixed in the device's own callback, as the instruments played live are: with
@@ -12,27 +12,22 @@
 use crate::command::{Args, Kind, Reply, Spec, req};
 use crate::{Effect, Engine};
 use crucible_diagnostics::{Code, DawError};
-use crucible_project::TrackKind;
 use serde_json::json;
 
 pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "track.source",
         args: &[crate::TRACK, req("input", Kind::Text, "the interface's input: 1, 2, ... (one, heard in both ears), a pair such as 1-2 (1 left, 2 right), or none")],
-        help: "Choose which of the audio interface's inputs an audio track hears live, through its effects, fader and pan. Opens the interface's inputs.",
+        help: "Choose which of the audio interface's inputs a track hears live, through its effects, fader and pan. Opens the interface's inputs.",
         effect: Effect::Edit,
         run: track_source,
     },
     Spec { name: "input.status", args: &[], help: "The interface's inputs: whether they are open, each one's level, and the tracks that hear them.", effect: Effect::Read, run: input_status },
 ];
 
+/// Any track can hear an input (D-060).
 fn audio_track(e: &Engine, a: &Args) -> Result<usize, DawError> {
-    let i = e.track_at(a, "track")?;
-    let t = &e.project.tracks[i];
-    if t.kind != TrackKind::Audio {
-        return Err(DawError::new(Code::BadArgument, format!("'{}' is an instrument track; an input is heard on an audio track (track.add --kind audio)", t.name)));
-    }
-    Ok(i)
+    e.track_at(a, "track")
 }
 
 /// "1", "2", "1-2", "3 4": one input or a pair, numbered from 1.
@@ -52,6 +47,9 @@ fn track_source(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if inputs.len() == 2 && inputs[0] == inputs[1] {
         inputs.pop();
     }
+    // Chosen just now: whichever interface is there, and tried again even if it was refused before.
+    e.inputs_on = None;
+    e.again.soon();
     let t = &mut e.project.tracks[i];
     t.sound_in = inputs;
     let text = if t.sound_in.is_empty() { format!("'{}' hears no input", t.name) } else { format!("'{}' hears {} of the interface", t.name, t.sound_in_text()) };
@@ -79,13 +77,16 @@ fn input_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     for l in &listening {
         text.push_str(&format!("\n'{}' hears {}", l["name"].as_str().unwrap_or(""), l["hears"].as_str().unwrap_or("")));
     }
+    if !s.names.is_empty() {
+        text.push_str(&format!("\nThe driver calls its inputs: {}", s.names.join("; ")));
+    }
     if s.short + s.trimmed > 0 {
         text.push_str(&format!("\nThe inputs ran short {} time(s) and were trimmed {} time(s)", s.short, s.trimmed));
     }
     Ok(Reply::new(
         text,
         json!({
-            "listening": listening, "open": s.device.is_some(), "device": s.device, "channels": s.inputs.len(), "trouble": s.trouble,
+            "listening": listening, "open": s.device.is_some(), "device": s.device, "channels": s.inputs.len(), "names": s.names, "trouble": s.trouble,
             "levels": s.inputs.iter().map(|p| db(*p)).collect::<Vec<_>>(), "short": s.short, "trimmed": s.trimmed,
             "lost": s.lost, "master": s.master.map(|p| [db(f32::from_bits(p[0])), db(f32::from_bits(p[1]))]), "playing": e.player.is_some(),
         }),

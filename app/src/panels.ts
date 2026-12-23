@@ -1,9 +1,10 @@
 // Bottom panel: Mixer, Piano roll, Clip editor, Console. One shown at a time.
-import { tp } from './transport'
+import { followPointer } from './drag'
+import { pickUp, tp } from './transport'
 import { clipPeaks, levelAt } from './wave'
 import { icon } from './icons'
 import { effectMenu, fxLabel, openEffectEditor, openEffectPicker } from './effects'
-import { bpb, changed, clip, dbToPos, dragNumber, esc, faderDrag, fmtDb, fmtPan, inlineEdit, liveDrag, run, state, toggleMute, toggleSolo, ui, type Tab } from './store'
+import { bpb, changed, clip, dbToPos, dragNumber, esc, faderDrag, fmtDb, fmtPan, inlineEdit, liveDrag, onProject, run, state, toggleMute, toggleSolo, ui, type Tab } from './store'
 import { trackColor } from './timeline'
 import { beats, PPQ, q, type Clip, type Track } from './engine'
 
@@ -25,7 +26,10 @@ export function selectTab(t: Tab) {
 }
 
 export function renderTabs() {
-  tabsEl.innerHTML = TABS.map(([k, label]) => `<button class="tab ${ui.tab === k && ui.panelOpen ? 'on' : ''}" data-tab="${k}">${label}</button>`).join('')
+  // Problems put in the console behind the scenes are counted on its tab until it is looked at.
+  if (ui.tab === 'console' && ui.panelOpen) ui.unseen = 0
+  const badge = (k: Tab) => (k === 'console' && ui.unseen ? ` <span class="badge" title="${ui.unseen} new problem${ui.unseen > 1 ? 's' : ''} in the console">${ui.unseen}</span>` : '')
+  tabsEl.innerHTML = TABS.map(([k, label]) => `<button class="tab ${ui.tab === k && ui.panelOpen ? 'on' : ''}" data-tab="${k}">${label}${badge(k)}</button>`).join('')
     + `<span class="spacer"></span><span class="hint">${hint()}</span><button class="btn icon collapse" title="Show or hide the panel (B)">${icon.chevron}</button>`
   tabsEl.querySelectorAll<HTMLButtonElement>('.tab').forEach((b) => (b.onclick = () => {
     const t = b.dataset.tab as Tab
@@ -50,15 +54,19 @@ export function renderPanel() {
   if (!ui.panelOpen) { shownTab = null; return }
   const enter = shownTab !== ui.tab
   shownTab = ui.tab
-  // Keep the console's half-typed input across redraws.
-  const typed = body.querySelector<HTMLInputElement>('.console input')?.value
+  // The console is never rebuilt while it is open: new lines are added to it, so a half-typed
+  // command, a selection and the place scrolled to all stay.
+  if (ui.tab === 'console' && !enter) return consoleLines()
+  // The mixer is, on every change: put back how far it and its effect lists were scrolled.
+  const scrolled = enter ? [] : [...body.querySelectorAll('.mixer, .inserts')].map((e) => [e.scrollLeft, e.scrollTop])
   const view = document.createElement('div')
   view.className = 'panel-view' + (enter ? ' enter' : '')
   body.replaceChildren(view)
   if (ui.tab === 'mixer') mixer(view)
   else if (ui.tab === 'piano') piano(view)
   else if (ui.tab === 'clip') clipEditor(view)
-  else consoleView(view, enter, typed)
+  else consoleView(view)
+  if (scrolled.length) view.querySelectorAll('.mixer, .inserts').forEach((e, i) => { if (scrolled[i]) [e.scrollLeft, e.scrollTop] = scrolled[i] })
 }
 
 // ------------------------------------------------------------------ mixer
@@ -122,21 +130,21 @@ function strip(t: Track | null): HTMLElement {
         <circle cx="17" cy="17" r="8.5" fill="var(--surface-4)"/><text x="17" y="20.5" text-anchor="middle" font-size="9" fill="var(--text-dim)" font-family="var(--mono)">${fmtPan(p)}</text>`
     }
     drawKnob(t.pan)
-    let p = t.pan
     knob.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return
       e.preventDefault(); e.stopPropagation()
-      try { knob.setPointerCapture(e.pointerId) } catch { /* synthetic event */ }
       const y0 = e.clientY, p0 = t.pan
-      p = p0 // a plain click must not resend a value left over from an earlier drag
+      let p = p0
       // Heard while it turns (review D10); the release is the undo step.
       const live = liveDrag((v) => `track.pan #${t.id} ${v}`)
-      const mv = (m: PointerEvent) => { p = Math.max(-1, Math.min(1, p0 + (y0 - m.clientY) / 120 * (m.shiftKey ? 0.1 : 1))); drawKnob(p); live.move(Math.round(p * 100)) }
-      const up = () => {
-        knob.removeEventListener('pointermove', mv); knob.removeEventListener('pointerup', up); knob.removeEventListener('pointercancel', up)
-        if (Math.round(p * 100) !== Math.round(p0 * 100) || live.moved()) void live.end(Math.round(p * 100))
-      }
-      knob.addEventListener('pointermove', mv); knob.addEventListener('pointerup', up); knob.addEventListener('pointercancel', up)
+      followPointer(e, {
+        move: (m) => { p = Math.max(-1, Math.min(1, p0 + (y0 - m.clientY) / 120 * (m.shiftKey ? 0.1 : 1))); drawKnob(p); live.move(Math.round(p * 100)) },
+        end: (kept) => {
+          if (!kept) drawKnob(p = p0)
+          // Whole percents, but taken back it is what it was, to the last digit.
+          if (Math.round(p * 100) !== Math.round(p0 * 100) || live.moved()) void live.end(kept ? Math.round(p * 100) : +(p0 * 100).toFixed(6))
+        },
+      })
     })
     knob.addEventListener('dblclick', () => run(`track.pan #${t.id} 0`))
     el.querySelector<HTMLButtonElement>('.m')!.onclick = (e) => { e.stopPropagation(); toggleMute(t.id) }
@@ -196,6 +204,7 @@ let pianoGrid = 0.25
 let selNote: { clip: number; pitch: number; start: number } | null = null
 /** Highest pitch shown in each clip's piano roll, once the wheel has scrolled it. */
 const pitchTop = new Map<number, number>()
+onProject(() => { selNote = null; pitchTop.clear() })
 const GRIDS: [string, number][] = [['1/16', 0.25], ['1/8', 0.5], ['1/4', 1], ['Off', 0]]
 
 function midiClip(): Clip | undefined {
@@ -226,7 +235,7 @@ function piano(view: HTMLElement) {
       <button class="btn solid quant" ${c ? '' : 'disabled'}>Quantize</button>
       <span class="muted">${c ? `${notes.length} notes · ${+(c.length / PPQ / bpb()).toFixed(2)} bars · drag to move, drag the end to resize, double-click to delete, wheel scrolls pitch` : ''}</span>
     </div>
-    ${c ? '<canvas tabindex="0"></canvas>' : '<div class="empty-note">No MIDI clip selected.<br>Double-click a MIDI clip in the timeline, or double-click empty space on an instrument track to make one.</div>'}
+    ${c ? '<canvas tabindex="0"></canvas>' : '<div class="empty-note">No MIDI clip selected.<br>Double-click a MIDI clip in the timeline, or double-click empty space on a track with an instrument to make one.</div>'}
   </div>`
   view.querySelectorAll<HTMLButtonElement>('[data-t]').forEach((b) => (b.onclick = () => { pianoTool = b.dataset.t as typeof pianoTool; renderPanel() }))
   view.querySelectorAll<HTMLButtonElement>('[data-g]').forEach((b) => (b.onclick = () => { pianoGrid = +b.dataset.g!; renderPanel() }))
@@ -323,8 +332,7 @@ function piano(view: HTMLElement) {
   cv.addEventListener('pointerdown', (e) => {
     ui.focus = 'piano'
     if (e.button !== 0 || e.offsetX < KEYS) return
-    const { h, rowH, ppb } = g()
-    try { cv.setPointerCapture(e.pointerId) } catch { /* pointer already gone */ }
+    const { h, rowH, ppb } = g(), box = cv.getBoundingClientRect()
     // velocity lane: drag the nearest stem
     if (e.offsetY > h - VEL) {
       const tick = off + ((e.offsetX - KEYS) / ppb) * PPQ
@@ -334,16 +342,15 @@ function piano(view: HTMLElement) {
       previewOf = { pitch: n.pitch, start: n.start }
       const setV = (py: number) => { preview = { ...n, velocity: Math.max(1, Math.min(127, Math.round(((h - 4 - py) / (VEL - 10)) * 127))) }; drawRoll() }
       setV(e.offsetY)
-      const mv = (m: PointerEvent) => setV(m.offsetY)
-      const end = (commit: boolean) => {
-        cv.removeEventListener('pointermove', mv); cv.removeEventListener('pointerup', up); cv.removeEventListener('pointercancel', cancel)
-        const v = preview?.velocity
-        preview = previewOf = null
-        if (commit && v && v !== n.velocity) run(`note.edit #${c.id} ${n.pitch} ${rel(n.start)} --velocity ${v}`)
-        else drawRoll()
-      }
-      const up = () => end(true), cancel = () => end(false)
-      cv.addEventListener('pointermove', mv); cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', cancel)
+      followPointer(e, {
+        move: (m) => setV(m.clientY - box.top),
+        end: (kept) => {
+          const v = preview?.velocity
+          preview = previewOf = null
+          if (kept && v && v !== n.velocity) run(`note.edit #${c.id} ${n.pitch} ${rel(n.start)} --velocity ${v}`)
+          else drawRoll()
+        },
+      })
       return
     }
     if (e.offsetY < RUL) return
@@ -351,10 +358,14 @@ function piano(view: HTMLElement) {
     if (!hitN) {
       selNote = null
       if (pianoTool === 'draw') {
-        const b = snapB((e.offsetX - KEYS) / ppb, e.altKey), pitch = hi - Math.floor((e.offsetY - RUL) / rowH)
-        const l = pianoGrid || 0.25
-        selNote = { clip: c.id, pitch, start: off + Math.round(b * PPQ) }
-        run(`note.add #${c.id} ${pitch} ${b} ${l}`)
+        // The cell under the pointer, not the nearest line: a click in a cell's right half used to
+        // put the note into the next one, or past the clip's end.
+        const raw = (e.offsetX - KEYS) / ppb, pitch = hi - Math.floor((e.offsetY - RUL) / rowH)
+        const b = e.altKey || !pianoGrid ? snapB(raw, true) : Math.floor(raw / pianoGrid) * pianoGrid
+        const start = off + Math.round(Math.max(0, Math.min(b, len / PPQ - 1 / 64)) * PPQ)
+        selNote = { clip: c.id, pitch, start }
+        if (notes.some((n) => n.pitch === pitch && n.start === start)) drawRoll()
+        else run(`note.add #${c.id} ${pitch} ${beats(start - off)} ${pianoGrid || 0.25}`)
       } else drawRoll()
       return
     }
@@ -363,24 +374,24 @@ function piano(view: HTMLElement) {
     previewOf = { pitch: n.pitch, start: n.start }
     const x0 = e.offsetX, y0 = e.offsetY
     let moved = false
-    const mv = (m: PointerEvent) => {
-      if (!moved && Math.hypot(m.offsetX - x0, m.offsetY - y0) < 3) return
+    const move = (m: PointerEvent) => {
+      const dx = m.clientX - box.left - x0, dy = m.clientY - box.top - y0
+      if (!moved && Math.hypot(dx, dy) < 3) return
       moved = true
       if (hitN.edge) {
-        const end = snapB((n.start + n.length - off) / PPQ + (m.offsetX - x0) / ppb, m.altKey)
+        const end = snapB((n.start + n.length - off) / PPQ + dx / ppb, m.altKey)
         preview = { ...n, length: Math.max(PPQ / 64, Math.round((end - (n.start - off) / PPQ) * PPQ)) }
       } else {
-        const s = snapB((n.start - off) / PPQ + (m.offsetX - x0) / ppb, m.altKey)
-        const dp = -Math.round((m.offsetY - y0) / rowH)
+        const s = snapB((n.start - off) / PPQ + dx / ppb, m.altKey)
+        const dp = -Math.round(dy / rowH)
         preview = { ...n, start: off + Math.max(-off, Math.round(s * PPQ)), pitch: Math.max(0, Math.min(127, n.pitch + dp)) }
       }
       drawRoll()
     }
-    const end = (commit: boolean) => {
-      cv.removeEventListener('pointermove', mv); cv.removeEventListener('pointerup', up); cv.removeEventListener('pointercancel', cancel)
+    const end = (kept: boolean) => {
       const p = preview
       preview = previewOf = null
-      if (!commit || !moved || !p) { drawRoll(); return }
+      if (!kept || !moved || !p) { drawRoll(); return }
       const args: string[] = []
       if (p.pitch !== n.pitch) args.push(`--to-pitch ${p.pitch}`)
       if (p.start !== n.start) args.push(`--to-start ${rel(p.start)}`)
@@ -389,8 +400,7 @@ function piano(view: HTMLElement) {
       selNote = { clip: c.id, pitch: p.pitch, start: p.start }
       run(`note.edit #${c.id} ${n.pitch} ${rel(n.start)} ${args.join(' ')}`)
     }
-    const up = () => end(true), cancel = () => end(false)
-    cv.addEventListener('pointermove', mv); cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', cancel)
+    followPointer(e, { move, end })
   })
   cv.addEventListener('dblclick', (e) => {
     const hitN = noteAt(e.offsetX, e.offsetY)
@@ -404,8 +414,13 @@ function piano(view: HTMLElement) {
 }
 
 // ------------------------------------------------------------------ clip editor
+/** A clip was deleted here: show none until one is chosen. The next one on the track used to take
+ *  its place, so a second click on Delete took that away too. */
+let emptied = false
 function clipEditor(view: HTMLElement) {
-  const c = state.project.clips.find((x) => x.id === ui.selClip && x.content.kind === 'audio') ?? state.project.clips.find((x) => x.track === ui.selTrack && x.content.kind === 'audio')
+  const chosen = state.project.clips.find((x) => x.id === ui.selClip && x.content.kind === 'audio')
+  if (chosen) emptied = false
+  const c = chosen ?? (emptied ? undefined : state.project.clips.find((x) => x.track === ui.selTrack && x.content.kind === 'audio'))
   const per = bpb()
   const pos = (t: number) => { const b = t / PPQ; return `${Math.floor(b / per) + 1}.${Math.floor(b % per) + 1}.${Math.floor((b % 1) * 4) + 1}` }
   const src = c?.content.kind === 'audio' ? c.content : null
@@ -425,17 +440,10 @@ function clipEditor(view: HTMLElement) {
   </div>`
   if (!c || !src) return
   view.querySelector<HTMLButtonElement>('[data-split]')!.onclick = () => run(`clip.split #${c.id} ${beats(Math.round(tp.pos * PPQ))}`)
-  view.querySelector<HTMLButtonElement>('[data-del]')!.onclick = () => run(`clip.remove #${c.id}`)
+  view.querySelector<HTMLButtonElement>('[data-del]')!.onclick = () => { emptied = true; run(`clip.remove #${c.id}`) }
   const nameEl = view.querySelector<HTMLElement>('.name-edit')!
   nameEl.style.cursor = 'text'
-  nameEl.onclick = () => {
-    const input = document.createElement('input')
-    input.className = 'input'; input.value = c.name; input.style.height = '26px'
-    nameEl.replaceChildren(input); input.focus(); input.select()
-    const done = (ok: boolean) => { if (ok && input.value.trim() && input.value.trim() !== c.name) run(`clip.rename #${c.id} ${q(input.value.trim())}`); else renderPanel() }
-    input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false) }
-    input.onblur = () => done(true)
-  }
+  nameEl.onclick = () => inlineEdit(nameEl, c.name, (v) => run(`clip.rename #${c.id} ${q(v)}`), true)
   const gainEl = view.querySelector<HTMLElement>('[data-gain]')!
   dragNumber(gainEl, () => c.gain_db, { min: -60, max: 24, perPx: 0.25, step: 0.1, reset: 0, preview: (v) => { gainEl.textContent = `${fmtDb(v)} dB`; drawWave(v) }, commit: (v) => run(`clip.gain #${c.id} ${+v.toFixed(1)}`) })
   const cv = view.querySelector('canvas')!
@@ -468,22 +476,41 @@ function clipEditor(view: HTMLElement) {
 // ------------------------------------------------------------------ console
 const history: string[] = []
 let hIndex = 0
+/** What is typed but not sent, kept while another tab is looked at. */
+let draft = ''
+/** The last line on screen: what the log holds after it is still to be added. */
+let shownTo: (typeof ui.log)[number] | null = null
 
-function consoleView(view: HTMLElement, enter: boolean, typed?: string) {
-  view.innerHTML = `<div class="console"><div class="out"></div><form><span>›</span><input spellcheck="false" autocomplete="off" placeholder="type a command, e.g. track.add Strings --kind instrument  ·  help  ·  Tab completes"></form></div>`
-  const out = view.querySelector<HTMLElement>('.out')!
-  out.innerHTML = ui.log.map((l) => `<div class="${l.kind}">${l.kind === 'cmd' ? '› ' : ''}${esc(l.text)}</div>`).join('')
-  out.scrollTop = out.scrollHeight
+/** Add the lines that are new. Someone reading further up is left there. */
+function consoleLines(jump = false) {
+  const out = body.querySelector<HTMLElement>('.console .out')
+  if (!out) return
+  const atEnd = jump || out.scrollHeight - out.scrollTop - out.clientHeight < 24
+  const fresh = ui.log.slice(shownTo ? ui.log.indexOf(shownTo) + 1 : 0)
+  if (fresh.length) {
+    out.insertAdjacentHTML('beforeend', fresh.map((l) => `<div class="${l.kind}">${l.kind === 'cmd' ? '› ' : ''}${esc(l.text)}</div>`).join(''))
+    shownTo = ui.log.at(-1)!
+  }
+  while (out.childElementCount > ui.log.length) out.firstElementChild!.remove()
+  if (atEnd) out.scrollTop = out.scrollHeight
+}
+
+function consoleView(view: HTMLElement) {
+  view.innerHTML = `<div class="console"><div class="out"></div><form><span>›</span><input spellcheck="false" autocomplete="off" placeholder="type a command, e.g. track.add Strings  ·  help  ·  Tab completes"></form></div>`
+  shownTo = null
+  consoleLines(true)
   const input = view.querySelector('input')!
-  if (typed) input.value = typed
-  if (enter || typed !== undefined) input.focus()
+  input.value = draft
+  input.oninput = () => { draft = input.value }
+  input.focus()
   view.querySelector('form')!.onsubmit = (e) => {
     e.preventDefault()
     const line = input.value.trim()
     if (!line) return
     history.push(line); hIndex = history.length
-    input.value = ''
-    run(line)
+    input.value = draft = ''
+    // A line can start playback too: the window follows.
+    run(line).then(() => { consoleLines(true); void pickUp() })
   }
   input.onkeydown = (e) => {
     if (e.key === 'ArrowUp' && hIndex > 0) { input.value = history[--hIndex]; e.preventDefault() }
@@ -493,8 +520,9 @@ function consoleView(view: HTMLElement, enter: boolean, typed?: string) {
       const word = input.value.split(' ')[0]
       const m = commandNames.filter((n) => n.startsWith(word))
       if (m.length === 1) input.value = m[0] + ' '
-      else if (m.length > 1) { ui.log.push({ kind: 'help', text: m.join('   ') }); renderPanel() }
+      else if (m.length > 1) { ui.log.push({ kind: 'help', text: m.join('   ') }); consoleLines(true) }
     }
+    draft = input.value
     e.stopPropagation()
   }
 }

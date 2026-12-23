@@ -10,6 +10,8 @@ publish.workspace = true
 # LLVM on the build machine, see .cargo/config.toml. PLATFORM: only does anything on Windows.
 default = ["asio"]
 asio = ["cpal/asio"]
+# A device that is not there, for tests (src/stand_in.rs). Never part of the program.
+stand-in = []
 
 [dependencies]
 cpal = { workspace = true }

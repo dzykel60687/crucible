@@ -1154,7 +1154,8 @@ copy it again to an internal folder." Every import was copied into the project's
 - **A missing file does not stop anything.** Opening says which files are missing (E5018); their
   clips are red with "File missing: name. Double-click to find it."; playback plays the rest;
   an export refuses and names the file. Each file is looked for once per opening, so a network
-  share that is down stalls the engine once, not on every redraw.
+  share that is down stalls the engine once, not on every redraw. (Since D-061 also at Play, export
+  and import, so a file changed outside Crucible is followed.)
 - **Finding it:** a double-click on the red clip (or its right-click menu) opens the picker;
   `audio.locate` points the project at the new place, as one undo step. It must be the same
   recording, same length and rate (E5027 otherwise). The other missing files are then looked for
@@ -1417,6 +1418,7 @@ at the rate Windows set). The line under it names the ASIO driver it will use. T
 stay in the console (`audio.output --driver asio|exclusive|shared|auto`) for diagnosing; a choice
 of ASIO or Exclusive made there shows as "Quiet". His machine had Shared saved, which is why his
 first test needed 96 kHz.
+- **Changed 2026-12-05 (his word: "too on the nose. just add nice tooltips when hovering over the modes"):** the row is "Mode" with **Exclusive** and **Shared**; what each means is in its tooltip. The line under it names the ASIO driver only when Exclusive will use one.
 
 ## D-059. Frames you can resize and hide; "Browse" on audio tracks. *Asked for by Dzyan 2026-12-05 ("You should be able to resize top navbar, and left sidebar, and bottom with mouse, and also hide them. And Audio shouldn't have 'No input' it should just have 'Browse'. And also, when clicking +Audio, the first thing it should do is open up browse window. Subsequent browse selections on that track should always put the file in front of the previous."); the details are Claude's.*
 
@@ -1436,6 +1438,134 @@ first test needed 96 kHz.
   "Instrument" (seen in his screenshot).
 - Tests: the window test drags each grip, hides and shows each frame, and checks "+ Audio" and
   Browse place two files end to end (154 checks).
+- **Changed by D-060 the same day:** the header's Browse button and the lane's "Add audio" are gone; Browse is in every track's options (its wrench and right-click menu).
+
+
+## D-060. A track is a track. *Decided by Dzyan 2026-12-05 ("I think we should revise this. Any 'Track' should be able to be Audio, Input, Instrument, etc. Don't need to be weird categories, unless you think this will create bugs. A track is a track, adjustable."); the details are Claude's.*
+
+There are no audio tracks and instrument tracks any more, as in REAPER. Any track holds audio
+clips and MIDI clips, may hear one of the interface's inputs (D-057) and may have an instrument
+(D-044), all at once if wanted.
+
+- **Project format 11**: a track has no `kind`. An older file's `kind` is read and forgotten;
+  0.0.13 and older cannot open a format 11 file. The checks that refused audio on an instrument
+  track, MIDI on an audio track, an instrument or an input on the wrong kind are gone.
+  `track.add --kind` still works but only names the track; `clip.add` always makes a MIDI clip.
+  Which tracks the keyboards play, record into and load plugins for is decided by whether the
+  track has an instrument.
+- **The track's options**: a wrench on every track, and the same lines in its right-click menu
+  (one level, headed groups, no submenus: 05-gui-design-brief.md): Browse for audio (after the
+  last clip), Input (each input, each pair; the current one ticked), Remove input, Instrument (the
+  instruments this PC has, last used first, up to eight; the track's own ticked, a click opens its
+  window), More instruments (the picker: all, search, scan, add a folder), a test note, keyboard
+  and channel, Remove instrument. The header shows only what the track has: its input button,
+  its instrument and keyboard buttons, then the wrench.
+- **The instruments list is remembered**: the engine's plugin list (kept between runs, D-044)
+  is read when the window starts; the first time a track's options open in a run, a scan looks
+  for instruments installed since (only new files are probed). The first scan of a PC is never
+  started from the menu: it can take minutes, so "More instruments" does it, saying so.
+- **No "No input"** in the input lists (his word: "No input should not be option. Can mute.").
+  The options have "Remove input" for a track that should stop being an input track.
+- **Gone**: the lane's "+ Add audio" (his word: "We can forget the 'Add audio' on staff") and
+  the header's Browse button. The project menu's "Import audio" is now "Browse for audio"
+  (Ctrl+I): onto the selected track after its last clip, or a new track. A double-click on an
+  empty lane starts a MIDI clip on a track with an instrument. A clip may be dragged to any track.
+- **The three add buttons stay** as shortcuts: + Audio (a track, then the file browser), + Input
+  (a track hearing input 1), + Instrument (a track, then the picker). They make the same track.
+- **Errors found behind the scenes go into the console** (his word: "These errors should go
+  into the Console"): an input or instrument that cannot be heard is a red console line, a count
+  on the Console tab until it is looked at, and a red input button whose tooltip says why. No
+  message over the window. What his own clicks run still answers with a message.
+- **Known limit, not new**: a track whose input or keyboard is heard live and that also plays
+  audio clips runs its effects as two copies (one in the device's callback, one in the feeder),
+  as an input track with clips already did under D-057. EQ, reverb and delay sound the same;
+  a saturating effect would not. Fixed when the whole track can be mixed in the callback (Q26).
+- Tests: engine `a_track_is_a_track` (an audio clip, a MIDI clip and an input on one track, saved,
+  opened, exported), project `an_old_track_kind_is_ignored`; the window test opens the wrench,
+  browses from it, loads an instrument from its list onto an input track, removes the input,
+  checks the input menu has no "No input", the Settings modes and their tooltips, and that an
+  input that cannot be heard goes to the console (158 checks).
+
+## D-061. Made to be broken: what random use changed; names for inputs and sounds; smaller menus. *Asked for by Dzyan 2026-12-22 ("Sizing of some menu items as a little large ... make sure ... all 'pic location/file name' allows tapping into windows file explorer ... try to break stuff, like exporting/importing, dragging stuff around whilst clicking play, stop. Try to create chaos and see how it handles it. And can the program cleanly reasonably detect the physical input name on an input, and potentially the selected sample on Omnisphere/Keyscape? Needs to be hardware and VST agnostic"); the details are Claude's.*
+
+**Menus.** A line is 24 px high instead of 32, its text 12 px; the list of pages in Settings and the
+three add buttons under the tracks are 28 instead of 34. The Touch layout keeps its large ones.
+
+**Files and folders.** Save as, Open, Export, import, impulse responses, a missing file and plugin
+folders all have Browse, which opens Windows' own window (`ui.pick_*`). Export was the one that did not.
+
+**What random use changed.** Everything found was fixed; these are the ones that decide something:
+
+- **Nothing is written over silently.** An export, and a project saved somewhere new, refuse a name
+  that is taken (E5029) unless told `--replace`. The window asks, or Windows' own window already has.
+- **A project is open in one Crucible at a time** (E5031). A second window on the same file used to
+  recover the first one's work as its own and save over it. The command-line program counts as well.
+  That lock holds on one computer, for one spelling of the path. Another computer on a share is
+  noticed when it has saved: Save then asks before it replaces that version (E5032), and a crash
+  journal begun on the older version is not replayed into the newer one (W5010; it is kept aside).
+- **A take holds the song still.** Jumping, another tempo or sample rate, another project and an
+  export are refused while recording (E5030): the take is timed by the song's position.
+- **A file that cannot be used silences its own clip, not the song.** The window says which one.
+- **Audio files are looked at again** at Play, export and import, missing ones included: one changed,
+  removed or put back outside Crucible is drawn and played as it is now. Play waits 400 ms at most for
+  the looks (a slow share answers at the next one); an export waits up to a minute, as it reads every
+  file anyway. Only edits and redraws go by the last look (D-049).
+- **Another tempo keeps the beat** the song is at. It kept the second, so the song jumped to another bar.
+- **An export says how far it is and can be stopped**; nothing is left behind then. Play stops first,
+  as the export takes the instruments.
+- **Import never piles files up.** Several lots run one after the other; a track that is gone or
+  taken gets a new one beside it; what could not be imported is named with the reason.
+- **Any drag is taken back with Escape**, and ends however the button comes up (`drag.ts`). What
+  was selected, marked and in view before the press is back too, and a level to the last digit. A
+  playhead dragged while the song plays has already sent the song there: it plays on from where it was
+  before the press.
+- **A held key acts once** (Space, R, M, S, Delete). Undo, redo, the arrows and zoom repeat, one at a time.
+- **Delete in the piano roll means the note**, never the clip that holds it.
+- **What is behind a dialog is out of reach**, for the keyboard too; the web view's own keys and
+  menu (F5, Ctrl+R, print, back) are off.
+- **WAV files are read by Crucible's own reader** (`wav.rs`; `hound` still writes them): files cut
+  short, odd-sized chunks, 24-bit in 32-bit containers, RF64, and headers that lie about their length.
+- **Delay's note values are not cut at 2 s**: up to 12, a whole note at 20 BPM. Its tail, which an
+  export plays out, is no longer cut at 30 s: an echo that dies away gets up to five minutes, one that
+  feeds back at 100 % or more (it never stops) 30 s.
+- **Another project waits for nothing of the last one.** While it opens the page is out of reach, and
+  a key, an edit, a question or an instrument still on its way for the old project is dropped.
+- **An audio device that goes away and comes back** (pulled out, switched off, its driver reset in its
+  own panel) is opened again by itself while the song is stopped: at once when Windows reports the
+  change, in a second when it does not. Inputs that would not open (taken by another program, another
+  rate) are tried again the same way, and at Play. Keys, pedals and a clip's notes that were down are
+  let go on the instrument then; they sounded for ever before.
+- **Inputs are heard only from the interface they were chosen on.** With the system's default output,
+  pulling the interface out leaves the laptop's speakers playing, but its microphone is not opened in
+  the interface's place: beside the speakers it howls. Choosing the input again hears it. When the
+  interface is back, so is everything.
+- **Everything playback has to do without is named**, each file once, in the console, with one message.
+- **An export begins with the song**: what an instrument still sounded of before it rings out unheard.
+- **F9 marks the moment** also while an export or a big instrument keeps the engine busy; the mark
+  then says with what. Closing the window gives up after a few seconds on a plugin or driver that hangs.
+
+**Names, without opening anything.** Only what the driver or the plugin itself publishes, by its
+standard: nothing is made for one interface or one plugin.
+
+- **Inputs:** an ASIO driver's own name for each input stands beside it in the input menu, with a
+  small bar for how loud it is just now, which shows where the guitar is. Windows' own drivers have
+  no names for single inputs, and nothing can tell what is plugged in.
+- **Sounds:** the text of the plugin's program parameter (VST3's `kIsProgramChange`) stands after
+  the instrument's name on its track. A plugin without one, or whose text says nothing ("Program 1"),
+  shows its name only. Keyscape and Omnisphere most likely say nothing this way: to be seen on his PC.
+  What is left to try for those is in Q28 and Q29.
+
+**Tests.** `chaos.rs` runs random commands on the engine, at rest and while it plays and records:
+after each the project must make sense and the window's copy of it be right; at the end undoing all
+of it, a crash, and saving and opening must each give the same project. `tools/gui-chaos.ts` is a
+random hand on the real window: clicks, drags with keys pressed on the way, dropped files good and
+broken, play, record, stop, export, save, open and window sizes, by a seed. Each act takes its dice
+from the seed and its own number, so a run with the same seed chooses the same acts; what they find on
+the screen can still differ, so the log, which lists every act, is what tells a run.
+After every act nothing may have failed in the page; every so often what the window holds must equal
+what the engine holds. What it finds becomes a check in `gui-test.ts`. The engine's tests no longer
+open the sound device of the machine they run on. A review by agents of the whole change (2026-12-23:
+56 findings, all real) was fixed in the same change, each GUI one with a check in `gui-test.ts`.
 
 ## Facts that decisions rest on, with dates
 

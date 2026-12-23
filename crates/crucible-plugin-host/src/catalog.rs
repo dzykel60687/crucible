@@ -139,9 +139,31 @@ fn items(s: &crate::PluginSummary, stamp: (u64, u64)) -> Vec<Item> {
     out
 }
 
-/// Look for plugins and ask each new or changed one what it is. `all` asks every one again.
+/// Which plugins a scan asks what they are; the others it knows from last time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// The new and the changed ones.
+    New,
+    /// Those, and the ones that could not be read: what kept them from it may be gone (a licence
+    /// installed since, a busy disk).
+    Failed,
+    All,
+}
+
+impl Ask {
+    /// Whether to ask one that is `known` from last time, could not be read then (`bad`), or neither.
+    fn asks(self, known: bool, bad: bool) -> bool {
+        match self {
+            Ask::New => !known && !bad,
+            Ask::Failed => !known,
+            Ask::All => true,
+        }
+    }
+}
+
+/// Look for plugins and ask them what they are.
 /// `progress(done, total, bundle)` is called before each bundle is asked.
-pub fn scan(probe: &ProbeCommand, timeout: Duration, all: bool, progress: &mut dyn FnMut(usize, usize, &Path)) -> Result<(Catalog, Scanned), DawError> {
+pub fn scan(probe: &ProbeCommand, timeout: Duration, ask: Ask, progress: &mut dyn FnMut(usize, usize, &Path)) -> Result<(Catalog, Scanned), DawError> {
     let t0 = Instant::now();
     let old = load();
     let is_bundle = |p: &PathBuf| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("vst3"));
@@ -157,14 +179,13 @@ pub fn scan(probe: &ProbeCommand, timeout: Duration, all: bool, progress: &mut d
         let st = stamp(b);
         let known: Vec<Item> = old.plugins.iter().filter(|p| p.path == *b && p.stamp == st).cloned().collect();
         let known_bad = old.failed.iter().find(|f| f.path == *b && f.stamp == st);
-        if !all && !known.is_empty() {
+        if !ask.asks(!known.is_empty(), known_bad.is_some()) {
+            if known.is_empty() {
+                new.failed.extend(known_bad.cloned());
+                done.failed += 1;
+            }
             done.kept += known.len();
             new.plugins.extend(known);
-            continue;
-        }
-        if !all && let Some(f) = known_bad {
-            new.failed.push(f.clone());
-            done.failed += 1;
             continue;
         }
         progress(i, bundles.len(), b);
@@ -249,5 +270,19 @@ impl Catalog {
             [] => Err(DawError::new(Code::PluginNotFound, format!("'{what}' is not among the {} plugins found on this machine{}", self.plugins.len(), if self.scanned.is_none() { " (it has not been scanned yet: plugin.scan)" } else { "" }))),
             many => Err(DawError::new(Code::PluginAmbiguous, format!("'{what}' matches: {}", many.iter().take(8).map(|p| format!("{} by {}", p.name, p.vendor)).collect::<Vec<_>>().join("; ")))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ask;
+
+    /// Known from last time, could not be read then, new: who is asked again.
+    #[test]
+    fn a_scan_asks_only_whom_it_must() {
+        let asked = |a: Ask| [(true, false), (false, true), (false, false)].map(|(known, bad)| a.asks(known, bad));
+        assert_eq!(asked(Ask::New), [false, false, true]);
+        assert_eq!(asked(Ask::Failed), [false, true, true], "\"Scan again\": what failed may work now");
+        assert_eq!(asked(Ask::All), [true, true, true]);
     }
 }

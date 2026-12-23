@@ -11,7 +11,7 @@ use super::{Engine, clean_name, db, range};
 use crate::command::{Args, Kind, Reply, Spec, opt, req};
 use crate::Effect;
 use crucible_diagnostics::{Code, DawError};
-use crucible_project::{self as store, Clip, Content, Note, PPQ, TrackKind};
+use crucible_project::{self as store, Clip, Content, Note, PPQ, Project};
 use serde_json::json;
 
 const MAX_NOTES: usize = 100_000;
@@ -31,7 +31,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             req("length", Kind::Number, "length in beats"),
             opt("name", Kind::Text, "clip name"),
         ],
-        help: "Add an empty clip: MIDI on an instrument track, audio (placeholder until import exists) on an audio track.",
+        help: "Add an empty MIDI clip. Any track takes one; the track's instrument plays it.",
         effect: Effect::Edit,
         run: clip_add,
     },
@@ -111,8 +111,9 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             req("notes", Kind::Text, "the notes as pitch:start:length:velocity in ticks from the clip's start, separated by commas"),
             opt("ppq", Kind::Int, "ticks per beat the notes are counted in (Stop writes it); without it 960, as in a crash journal from before format 10"),
             opt("name", Kind::Text, "clip name (default: Take and a number)"),
+            opt("join", Kind::Bool, "make it part of the undo step before it (Stop: the same take on another track)"),
         ],
-        help: "Put a recorded take on an instrument track as one MIDI clip. Stop writes this after Record (D-047); one undo step.",
+        help: "Put a recorded take on a track as one MIDI clip. Stop writes this after Record (D-047); one undo step, however many tracks heard it.",
         effect: Effect::Edit,
         run: clip_take,
     },
@@ -127,7 +128,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "clip.quantize",
         args: &[CLIP, opt("grid", Kind::Number, "grid in beats (default 0.25 = sixteenths)")],
-        help: "Snap a MIDI clip's note starts to the grid.",
+        help: "Snap a MIDI clip's note starts to the grid. Notes outside the clip's edges are left alone, and none is moved out of it.",
         effect: Effect::Edit,
         run: clip_quantize,
     },
@@ -184,8 +185,12 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec { name: "edit.cut", args: &[CLIPS], help: "Copy clips to the clipboard and remove them.", effect: Effect::Edit, run: edit_cut },
     Spec {
         name: "edit.paste",
-        args: &[TRACK, req("at", Kind::Number, "beats from the song start for the earliest clip")],
-        help: "Paste the clipboard. Clips keep their spacing in time and across tracks.",
+        args: &[
+            TRACK,
+            req("at", Kind::Number, "beats from the song start for the earliest clip"),
+            opt("convert", Kind::Bool, "convert audio copied in a project at another sample rate while it plays (without this such a paste is refused; the files are never changed)"),
+        ],
+        help: "Paste the clipboard. Clips keep their spacing in time and across tracks, and audio keeps its length whatever the tempo is now.",
         effect: Effect::Edit,
         run: edit_paste,
     },
@@ -202,7 +207,12 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
 /// relative to the topmost one.
 #[derive(Clone, Default)]
 pub(crate) struct Clipboard {
-    items: Vec<(i64, i64, Clip)>,
+    pub(super) items: Vec<(i64, i64, Clip)>,
+    /// The project's tempo and rate then: an audio clip is so many beats long at that tempo.
+    tempo: f64,
+    rate: u32,
+    /// The journal (`Engine::journal_no`) that holds the copy.
+    pub(crate) journal: u64,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -255,7 +265,7 @@ fn track_id(e: &Engine, a: &Args) -> Result<u32, DawError> {
 /// Track id `n` tracks below (or above, if negative) the track holding clip `i`.
 fn shifted_track(e: &Engine, track: u32, n: i64) -> Result<u32, DawError> {
     let from = e.project.track_index(track).unwrap_or(0) as i64;
-    let to = from + n;
+    let to = from.saturating_add(n);
     e.project.tracks.get(usize::try_from(to).unwrap_or(usize::MAX)).map(|t| t.id).ok_or_else(|| refuse(format!("there is no track {} places from track {}", n, from + 1)))
 }
 
@@ -289,21 +299,36 @@ fn delta(e: &Engine, a: &Args, idx: &[usize], default: i64) -> Result<i64, DawEr
     }
 }
 
+/// An audio clip where the tempo is another one: it stays on its beat and keeps its real length,
+/// so its window into the file (offset, length, fades) and the file's own length become other
+/// numbers of ticks. They go through whole frames (D-050): a frame is many ticks, so each value
+/// is read back as the exact frame count it stood for, and nothing is lost however often the
+/// tempo changes. `old` and `new` are frames per tick, both at the project's `rate`.
+pub(crate) fn retime(c: &mut Clip, old: f64, new: f64, rate: u32) {
+    let to_ticks = |t: i64| ((t as f64 * old).round() / new).round() as i64;
+    let (from, len, fade_in, fade_out) = (to_ticks(c.offset), to_ticks(c.length), to_ticks(c.fade_in), to_ticks(c.fade_out));
+    if let Content::Audio { source_length, frames, rate: file_rate, .. } = &mut c.content {
+        // The file's length as it plays, at the project's rate (converted if it is at another).
+        *source_length = (store::frames_at(*frames, *file_rate, rate) as f64 / new).ceil().max(1.0) as i64;
+        c.offset = from.min(*source_length - 1);
+        c.length = len.clamp(1, *source_length - c.offset);
+    }
+    (c.fade_in, c.fade_out) = (fade_in, fade_out);
+    c.fit_fades();
+}
+
 // ---------------------------------------------------------------- clip commands
 
 fn clip_add(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let track = track_id(e, a)?;
-    let kind = e.project.tracks[e.project.track_index(track).unwrap_or(0)].kind;
     let (start, length) = (ticks(a.need_number("start")?)?, ticks(a.need_number("length")?)?);
     let n = e.project.clips.iter().filter(|c| c.track == track).count() + 1;
     let name = match a.text("name") {
         Some(n) => clean_name(n)?,
-        None => format!("{} {n}", if kind == TrackKind::Audio { "Audio" } else { "MIDI" }),
+        None => format!("MIDI {n}"),
     };
-    let content = match kind {
-        TrackKind::Audio => Content::Audio { source: format!("{name}.wav"), source_length: length, frames: 0, rate: 0 },
-        TrackKind::Instrument => Content::Midi { notes: Vec::new() },
-    };
+    // Any track takes a MIDI clip (D-060); its instrument, once it has one, plays it.
+    let content = Content::Midi { notes: Vec::new() };
     let clip = Clip { id: e.project.next_clip_id, track, name, start, length, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content };
     e.project.check_clip(&clip).map_err(refuse)?;
     let id = e.project.add_clip(clip);
@@ -618,14 +643,17 @@ fn clip_quantize(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let grid = ticks(range("grid", a.number("grid").unwrap_or(0.25), 1.0 / 64.0, 16.0, " beats")?)?.max(1);
     let c = e.project.clip_mut(i);
     let origin = c.start - c.offset; // timeline tick of content tick 0
+    // The first and last grid lines inside the clip: a note snapped to its end would neither be
+    // seen nor heard (until 2026-12-22 the last notes of a take went that way).
+    let (first, last) = ((c.start + grid - 1).div_euclid(grid) * grid, (c.end() - 1).div_euclid(grid) * grid);
+    let (from, to) = (c.start, c.end());
     let Content::Midi { notes } = &mut c.content else {
         return Err(refuse("only MIDI clips can be quantized"));
     };
     let mut moved = 0;
-    for n in notes.iter_mut() {
-        let abs = origin + n.start;
-        let snapped = ((abs as f64 / grid as f64).round() as i64) * grid;
-        let new = (snapped - origin).max(0);
+    for n in notes.iter_mut().filter(|n| first <= last && (from..to).contains(&(origin + n.start))) {
+        let snapped = (((origin + n.start) as f64 / grid as f64).round() as i64) * grid;
+        let new = snapped.clamp(first, last) - origin;
         if new != n.start {
             n.start = new;
             moved += 1;
@@ -755,13 +783,14 @@ fn note_edit(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 fn fill_clipboard(e: &mut Engine, idx: &[usize]) {
     let first = idx.iter().map(|&i| e.project.clips[i].start).min().unwrap_or(0);
     let top = idx.iter().filter_map(|&i| e.project.track_index(e.project.clips[i].track)).min().unwrap_or(0) as i64;
-    e.clipboard.items = idx
+    let items = idx
         .iter()
         .map(|&i| {
             let c = &e.project.clips[i];
             (c.start - first, e.project.track_index(c.track).unwrap_or(0) as i64 - top, Clip::clone(c))
         })
         .collect();
+    e.clipboard = Clipboard { items, tempo: e.project.tempo_bpm, rate: e.project.sample_rate, journal: e.journal_no };
 }
 
 fn edit_copy(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -785,11 +814,28 @@ fn edit_paste(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     let base_track = e.track_at(a, "track")? as i64;
     let at = ticks(a.need_number("at")?)?;
+    let Clipboard { items, tempo, rate: copied_at, .. } = e.clipboard.clone();
+    let (new, rate) = (e.project.frames_per_tick(), e.project.sample_rate);
+    let old = Project { tempo_bpm: tempo, sample_rate: rate, ..Default::default() }.frames_per_tick();
+    // Copied at another rate (another project, or this one before its rate changed): a file that
+    // is not at this project's rate needs the same yes as an import. No silent resampling.
+    if copied_at != rate
+        && a.flag("convert") != Some(true)
+        && let Some((source, file_rate, frames)) = items.iter().find_map(|(_, _, c)| match &c.content {
+            Content::Audio { source, rate: r, frames, .. } if c.has_audio_file() && *r != rate => Some((source, *r, *frames)),
+            _ => None,
+        })
+    {
+        return Err(crate::audio::rate_refused(source, file_rate, rate, frames as f64 / f64::from(file_rate)));
+    }
     let mut created = Vec::new();
-    for (dt, dtrack, clip) in e.clipboard.items.clone() {
+    for (dt, dtrack, clip) in items {
         let ti = usize::try_from(base_track + dtrack).ok().filter(|&t| t < e.project.tracks.len());
         let Some(ti) = ti else { return Err(refuse("the pasted clips would run past the last track")) };
-        let c = Clip { track: e.project.tracks[ti].id, start: at + dt, ..clip };
+        let mut c = Clip { track: e.project.tracks[ti].id, start: at + dt, ..clip };
+        if c.has_audio_file() && (old != new || copied_at != rate) {
+            retime(&mut c, old, new, rate);
+        }
         e.project.check_clip(&c).map_err(refuse)?;
         created.push(e.project.add_clip(c));
     }
@@ -813,18 +859,18 @@ fn project_demo(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         seed = seed * 16807 % 2_147_483_647;
         seed as f64 / 2_147_483_647.0
     };
-    let add_track = |p: &mut crucible_project::Project, name: &str, kind: TrackKind, gain: f64, pan: f64| {
-        let id = p.add_track(name.into(), kind);
+    let add_track = |p: &mut crucible_project::Project, name: &str, gain: f64, pan: f64| {
+        let id = p.add_track(name.into());
         let t = p.tracks.last_mut().expect("just added");
         t.gain_db = gain;
         t.pan = pan;
         id
     };
-    let drums = add_track(p, "Drums", TrackKind::Audio, 0.0, 0.0);
-    let bass = add_track(p, "Bass", TrackKind::Instrument, 0.0, 0.0);
-    let keys = add_track(p, "Keys", TrackKind::Instrument, 0.0, -0.2);
-    let pad = add_track(p, "Pad", TrackKind::Instrument, -4.5, 0.0);
-    let vox = add_track(p, "Vox", TrackKind::Audio, -2.0, 0.0);
+    let drums = add_track(p, "Drums", 0.0, 0.0);
+    let bass = add_track(p, "Bass", 0.0, 0.0);
+    let keys = add_track(p, "Keys", 0.0, -0.2);
+    let pad = add_track(p, "Pad", -4.5, 0.0);
+    let vox = add_track(p, "Vox", -2.0, 0.0);
 
     // Audio clips show 2 beats into their source with 2 spare beats at the end, so both edges trim.
     let audio = |track: u32, name: &str, start: i64, len: i64| Clip {

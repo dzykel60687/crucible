@@ -19,9 +19,10 @@
 //! Portability: no OS-specific code.
 
 use crate::Engine;
-use crate::rack::Key;
+use crate::rack::{self, Key, Route};
 use crucible_diagnostics::{self as diag, Code, DawError};
-use crucible_project::{Note, PPQ, TrackKind};
+use crucible_plugin_host::Midi;
+use crucible_project::{Note, PPQ};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -74,21 +75,36 @@ impl Tap {
     }
 }
 
-/// A take in progress: where in the song it began and the keys so far.
+
+/// A take in progress: where in the song it began and what each track heard since.
 pub(crate) struct Take {
     pub from: u64,
-    events: Vec<(u64, Key)>,
+    /// By track id, each message with its frame. A key belongs to the tracks that heard it when
+    /// it was played: until 2026-12-22 that was decided at Stop, so moving the keyboards to
+    /// another track mid-take moved all of the take there.
+    heard: Vec<(u32, Vec<(u64, Midi)>)>,
+    /// What the keyboards played at the last visit.
+    routes: Vec<(u32, Route)>,
+    presses: usize,
+    last: u64,
 }
 
 impl Take {
     /// The latest place in the song a key was noted at, or where the take began.
     pub(crate) fn last(&self) -> u64 {
-        self.events.iter().map(|(f, _)| *f).max().unwrap_or(self.from).max(self.from)
+        self.last
     }
 
     /// Keys pressed so far.
     pub(crate) fn presses(&self) -> usize {
-        self.events.iter().filter(|(_, k)| k.midi.status & 0xF0 == 0x90 && k.midi.b > 0).count()
+        self.presses
+    }
+
+    fn note(&mut self, track: u32, frame: u64, m: Midi) {
+        match self.heard.iter_mut().find(|(id, _)| *id == track) {
+            Some((_, events)) => events.push((frame, m)),
+            None => self.heard.push((track, vec![(frame, m)])),
+        }
     }
 }
 
@@ -96,29 +112,52 @@ impl Take {
 /// nothing to hear the keys and no track to put them on.
 pub(crate) fn begin(e: &mut Engine, tap: &Tap, from: u64) -> Result<(), DawError> {
     if !e.rack.any_loaded() {
-        return Err(DawError::new(Code::NothingToRecord, "no instrument is loaded. Add an instrument track and choose its instrument; then Record takes what the keyboards play on it."));
+        return Err(DawError::new(Code::NothingToRecord, "no instrument is loaded. Give a track an instrument; then Record takes what the keyboards play on it."));
     }
     let mut old = Vec::new();
     tap.drain(&mut old); // nothing from before this take
     tap.lost.store(0, Relaxed);
-    e.take = Some(Take { from, events: Vec::with_capacity(4096) });
+    e.take = Some(Take { from, heard: Vec::new(), routes: e.rack.routes(&e.project), presses: 0, last: from });
     tap.on.store(true, Relaxed);
     diag::event("RECORD", format!("did: started recording the keyboards at frame {from}"));
     Ok(())
 }
 
-/// Collect the keys that have arrived since the last visit.
-pub(crate) fn poll(e: &mut Engine, tap: &Tap) {
-    if let Some(t) = &mut e.take {
-        tap.drain(&mut t.events);
+/// Collect the keys that have arrived since the last visit, and give each to the tracks that
+/// heard it. `now` is where the song is. Called on every `transport.status` and after every
+/// command, so a key and a change of who hears it stay in order.
+pub(crate) fn poll(e: &mut Engine, tap: &Tap, now: u64) {
+    let Some(t) = &mut e.take else { return };
+    let mut fresh = Vec::new();
+    tap.drain(&mut fresh);
+    let now = fresh.last().map_or(now, |(f, _)| now.max(*f));
+    for (frame, k) in fresh {
+        t.presses += usize::from(k.midi.status & 0xF0 == 0x90 && k.midi.b > 0);
+        t.last = t.last.max(frame);
+        for i in 0..t.routes.len() {
+            let (id, route) = t.routes[i];
+            if route.hears(id, &k) {
+                t.note(id, frame, k.midi);
+            }
+        }
+    }
+    let routes = e.rack.routes(&e.project);
+    if routes != t.routes {
+        for (id, was) in std::mem::replace(&mut t.routes, routes) {
+            if !t.routes.contains(&(id, was)) {
+                // Its instrument lets go of the keys and the pedal there (`InstSource::release_keys`).
+                t.note(id, now, rack::control(0, rack::PEDAL));
+                t.note(id, now, rack::control(0, rack::ALL_OFF));
+            }
+        }
     }
 }
 
 /// The audio thread stops noting keys; what it noted is collected. The take itself stays in the
 /// engine until `finish`.
-pub(crate) fn close(e: &mut Engine, tap: &Tap) -> u64 {
+pub(crate) fn close(e: &mut Engine, tap: &Tap, now: u64) -> u64 {
     tap.on.store(false, Relaxed);
-    poll(e, tap);
+    poll(e, tap, now);
     tap.lost.swap(0, Relaxed)
 }
 
@@ -132,7 +171,7 @@ struct Heard {
 
 /// Turn messages into notes. `events` holds (tick from the clip's start, message) in the order
 /// they arrived; `end` is the tick at which the take stopped.
-fn notes(events: &[(i64, crucible_plugin_host::Midi)], end: i64) -> Heard {
+fn notes(events: &[(i64, Midi)], end: i64) -> Heard {
     let mut h = Heard::default();
     // Per key: when it went down and how hard; and whether only the pedal still holds it.
     let mut down: [Option<(i64, u8)>; 128] = [None; 128];
@@ -159,7 +198,7 @@ fn notes(events: &[(i64, crucible_plugin_host::Midi)], end: i64) -> Heard {
                 }
             }
             // The sustain pedal: keys let go while it is down last until it comes up.
-            0xB0 if m.a == 64 => {
+            0xB0 if m.a == rack::PEDAL => {
                 pedal = value >= 64;
                 if !pedal {
                     for p in 0..128 {
@@ -168,6 +207,17 @@ fn notes(events: &[(i64, crucible_plugin_host::Midi)], end: i64) -> Heard {
                         {
                             close(&mut h, p, was, *at);
                         }
+                    }
+                }
+            }
+            // All notes off: every key goes up; what the pedal holds goes on. Some keyboards send
+            // it whenever the last key is let go.
+            0xB0 if m.a == rack::ALL_OFF => {
+                for (p, key) in down.iter_mut().enumerate() {
+                    if pedal {
+                        by_pedal[p] = key.is_some();
+                    } else if let Some(was) = key.take() {
+                        close(&mut h, p, was, *at);
                     }
                 }
             }
@@ -183,17 +233,20 @@ fn notes(events: &[(i64, crucible_plugin_host::Midi)], end: i64) -> Heard {
     h
 }
 
-/// What each instrument track heard of a take, as notes in ticks from the take's start tick.
-/// Keys still down end at `at`. Tracks that heard nothing are left out.
+/// What each track heard of a take, as notes in ticks from the take's start tick. Keys still down
+/// end at `at`. Tracks that heard nothing are left out, and one that was removed meanwhile (undo
+/// brings it back, and what it heard with it).
 fn heard(e: &Engine, take: &Take, at: u64) -> (i64, i64, Vec<(crucible_project::Track, Heard)>) {
     let fpt = e.project.frames_per_tick();
     let tick = |frame: u64| (frame as f64 / fpt).round() as i64;
     let (start, end) = ((take.from as f64 / fpt).floor() as i64, tick(at.max(take.from)));
     let mut out = Vec::new();
-    for t in e.project.tracks.iter().filter(|t| t.kind == TrackKind::Instrument) {
-        let mine: Vec<(i64, crucible_plugin_host::Midi)> = take.events.iter().filter(|(_, k)| e.rack.hears(t, k)).map(|(f, k)| ((tick(*f) - start).max(0), k.midi)).collect();
-        if !mine.is_empty() {
-            out.push((t.clone(), notes(&mine, (end - start).max(1))));
+    for t in &e.project.tracks {
+        let Some((_, events)) = take.heard.iter().find(|(id, _)| *id == t.id) else { continue };
+        let mine: Vec<(i64, Midi)> = events.iter().map(|(f, m)| ((tick(*f) - start).max(0), *m)).collect();
+        let h = notes(&mine, (end - start).max(1));
+        if !h.notes.is_empty() || h.left_out > 0 {
+            out.push((t.clone(), h));
         }
     }
     (start, end, out)
@@ -212,13 +265,13 @@ pub(crate) fn so_far(e: &Engine, at: u64) -> serde_json::Value {
     }).collect::<Vec<_>>())
 }
 
-/// End the take at timeline frame `at`: one new MIDI clip on every instrument track that heard
+/// End the take at timeline frame `at`: one new MIDI clip on every track whose instrument heard
 /// notes, each through `clip.take`. Returns what to tell the person and the reply's data, or
 /// `None` when no take was running.
 pub(crate) fn finish(e: &mut Engine, at: u64, lost: u64) -> Option<(String, serde_json::Value)> {
     let take = e.take.take()?;
     let (start, end, tracks) = heard(e, &take, at);
-    let (mut made, mut said, mut left_out) = (Vec::new(), Vec::new(), 0);
+    let (mut made, mut said, mut left_out): (Vec<serde_json::Value>, _, _) = (Vec::new(), Vec::new(), 0);
     for (t, heard) in &tracks {
         left_out += heard.left_out;
         if heard.notes.is_empty() {
@@ -229,7 +282,9 @@ pub(crate) fn finish(e: &mut Engine, at: u64, lost: u64) -> Option<(String, serd
         let text: Vec<String> = heard.notes.iter().map(|n| format!("{}:{}:{}:{}", n.pitch, n.start, n.length, n.velocity)).collect();
         // `--ppq` says what the notes' ticks are, so the crash journal replays them right even
         // if a later build counts ticks differently (format 10 did, D-050).
-        let tokens = ["clip.take".to_string(), format!("#{}", t.id), crate::clips::beats(start).to_string(), crate::clips::beats(length).to_string(), text.join(","), "--ppq".to_string(), PPQ.to_string()].map(crate::command::Token::from);
+        // `--join`: however many tracks heard it, a take is one undo step.
+        let join = if made.is_empty() { "off" } else { "on" };
+        let tokens = ["clip.take".to_string(), format!("#{}", t.id), crate::clips::beats(start).to_string(), crate::clips::beats(length).to_string(), text.join(","), "--ppq".to_string(), PPQ.to_string(), "--join".to_string(), join.to_string()].map(crate::command::Token::from);
         match e.execute(&tokens) {
             Ok(r) => {
                 said.push(format!("{} on {}", crate::clips::plural(heard.notes.len(), "note"), t.name));
@@ -256,7 +311,6 @@ pub(crate) fn finish(e: &mut Engine, at: u64, lost: u64) -> Option<(String, serd
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crucible_plugin_host::Midi;
 
     fn m(status: u8, a: u8, b: u8) -> Midi {
         Midi { offset: 0, status, a, b }
@@ -284,6 +338,14 @@ mod tests {
         assert_eq!(got, [(60, 0, 480, 100), (64, 480, 120, 90), (64, 600, 100, 80), (67, 900, 600, 70), (72, 1600, 400, 60)]);
         assert_eq!(h.left_out, 1);
         assert!(notes(&[], 100).notes.is_empty());
+        // The keyboards leave the track: every key ends there, the pedal's too.
+        let off = m(0xB0, rack::ALL_OFF, 0);
+        let ends = |ev: &[(i64, Midi)]| -> Vec<(u8, i64, i64)> { notes(ev, 2000).notes.iter().map(|n| (n.pitch, n.start, n.length)).collect() };
+        let ev = [(0, m(0xB0, 64, 127)), (10, m(0x90, 60, 100)), (20, m(0x80, 60, 0)), (30, m(0x90, 62, 90)), (50, m(0xB0, 64, 0)), (50, off), (70, m(0x80, 62, 0)), (80, m(0x90, 65, 60)), (90, m(0x80, 65, 0))];
+        assert_eq!(ends(&ev), [(60, 10, 40), (62, 30, 20), (65, 80, 10)]);
+        // A keyboard's own "all notes off" lets go of its keys and leaves the pedal down.
+        let ev = [(0, m(0xB0, 64, 127)), (10, m(0x90, 60, 100)), (50, off), (90, m(0xB0, 64, 0))];
+        assert_eq!(ends(&ev), [(60, 10, 80)]);
     }
 
     #[test]

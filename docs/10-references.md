@@ -64,7 +64,7 @@ decision depends on before relying on it.
 
 | Crate | Licence | Used for |
 |---|---|---|
-| `hound` 3.5 | Apache-2.0 | WAV read and write in `crucible-engine` (import, export, peaks). 4 GiB limit (T7) |
+| `hound` 3.5 | Apache-2.0 | WAV write in `crucible-engine` (exports). 4 GiB limit (T7). Reading: `wav.rs`, Crucible's own (D-061) |
 | `symphonia` 0.6 (mp3, flac only) | MPL-2.0 | Decoding MP3 and FLAC once at import |
 | `mp3lame-encoder` 0.3 and `mp3lame-sys` 0.2 (LAME's C source inside, built by `cc`) | LGPL-3.0; LAME itself LGPL | MP3 export (D-045). Outside the licence rule's list; LGPL is GPLv3-compatible; approved by Dzyan 2026-11-28 ("Sure, as long as MP3 exporter is very high quality") |
 | `realfft` 3.5 (pulls in `rustfft`) | MIT; rustfft MIT or Apache-2.0 | FFTs for IR Reverb's partitioned convolution (`crucible-dsp`) |

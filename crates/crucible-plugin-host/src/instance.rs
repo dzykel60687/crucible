@@ -30,6 +30,9 @@ use vst3_host::{AudioBuffers, MidiChannel, MidiEvent, Plugin, PluginWindow, Proc
 /// How long the audio half keeps trying for the plugin before it gives the block up.
 const SPIN: Duration = Duration::from_micros(150);
 
+/// The controller number of the sustain pedal.
+pub const PEDAL: u8 = 64;
+
 /// One MIDI message for a plugin: the three bytes a keyboard sends, and the sample inside the
 /// block where it lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,6 +106,60 @@ pub struct Counters {
 
 type Shared = Arc<Mutex<Plugin>>;
 
+/// The keys and sustain pedals a plugin has down, by what it was sent. Whoever plays it may be gone
+/// before they let go of them: the audio device pulled out, the song started in the middle of a
+/// note (2026-12-23). Touched only by whoever holds the plugin.
+#[derive(Default)]
+struct Down {
+    keys: [[AtomicU64; 2]; 16],
+    pedals: AtomicU64,
+}
+
+impl Down {
+    fn note(&self, m: &Midi) {
+        let set = |word: &AtomicU64, bit: u32, down: bool| {
+            if down { word.fetch_or(1 << bit, Relaxed) } else { word.fetch_and(!(1 << bit), Relaxed) };
+        };
+        let (kind, channel) = (m.status & 0xF0, m.channel());
+        match kind {
+            0x80 | 0x90 => set(&self.keys[usize::from(channel)][usize::from(m.a >> 6 & 1)], u32::from(m.a & 63), kind == 0x90 && m.b > 0),
+            0xB0 if m.a == PEDAL => set(&self.pedals, u32::from(channel), m.b >= 64),
+            _ => {}
+        }
+    }
+
+    fn keys(&self, channel: u8) -> u128 {
+        let [low, high] = &self.keys[usize::from(channel)];
+        u128::from(low.load(Relaxed)) | u128::from(high.load(Relaxed)) << 64
+    }
+}
+
+/// Which of its sounds a plugin has chosen, as far as it says (Dzyan, 2026-12-22: "what item in
+/// the VST's library is playing", for any plugin). VST3 has one standard place for that: the
+/// parameter a plugin marks as its program, whose text is the program's name. One that keeps its
+/// library to itself marks none, or has only numbers there, and then nothing is known.
+#[derive(Default)]
+struct Sound {
+    /// The parameter it marks.
+    program: Option<u32>,
+    name: Option<String>,
+    /// To be asked again at the next look-in.
+    stale: bool,
+}
+
+/// `ParameterInfo::kIsProgramChange`.
+const IS_PROGRAM: u32 = 1 << 15;
+
+/// What a plugin's program text says about its sound: nothing, if it is a number, its own name, or
+/// words that would fit any other as well ("Program 1").
+fn sound_name(text: &str, plugin: &str) -> Option<String> {
+    const EMPTY: [&str; 10] = ["program", "prog", "preset", "patch", "slot", "bank", "midi", "channel", "default", "empty"];
+    let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let own = words(plugin);
+    let says = words(text).iter().any(|w| !EMPTY.contains(&w.as_str()) && !own.contains(w));
+    says.then(|| text.trim().chars().take(200).collect())
+}
+
 thread_local! {
     /// Open editor windows, by instance. They hold native window handles, which belong to the
     /// thread that made them: the control thread.
@@ -143,6 +200,8 @@ pub struct Instance {
     plugin: Shared,
     info: Arc<Loaded>,
     counters: Arc<Counters>,
+    down: Arc<Down>,
+    sound: Arc<Mutex<Sound>>,
     /// The largest block the plugin was told to expect.
     block: usize,
 }
@@ -180,7 +239,37 @@ impl Instance {
             load_seconds: t0.elapsed().as_secs_f64(),
         };
         diag::info(format!("loaded {} by {} v{} in {:.2} s (class {}, {} output channels, editor: {})", info.name, info.vendor, info.version, info.load_seconds, info.class_id, plugin.output_channel_count(), info.has_editor));
-        Ok(Instance { id: NEXT_ID.fetch_add(1, Relaxed), plugin: Arc::new(Mutex::new(plugin)), info: Arc::new(info), counters: Arc::new(Counters::default()), block })
+        let new = Instance { id: NEXT_ID.fetch_add(1, Relaxed), plugin: Arc::new(Mutex::new(plugin)), info: Arc::new(info), counters: Arc::default(), down: Arc::default(), sound: Arc::default(), block };
+        new.ask_sound(&lock(&new.plugin), true);
+        if new.sound_now().program.is_none() {
+            diag::event("PLUGIN", format!("{}: it has no program parameter, so it does not say which sound is chosen", new.info.name));
+        }
+        Ok(new)
+    }
+
+    fn sound_now(&self) -> MutexGuard<'_, Sound> {
+        self.sound.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The name of the sound the plugin has chosen, if it says. From any thread.
+    pub fn sound(&self) -> Option<String> {
+        self.sound_now().name.clone()
+    }
+
+    /// Ask it: two short calls. To `look` for the parameter first takes two for each it has, so
+    /// that is done only at the start and when it says its list has changed.
+    fn ask_sound(&self, p: &Plugin, look: bool) {
+        let mut s = self.sound_now();
+        if look {
+            s.program = p.get_parameters().ok().and_then(|all| all.iter().find(|x| x.flags & IS_PROGRAM != 0).map(|x| x.id));
+        }
+        s.stale = false;
+        let said = s.program.and_then(|id| p.format_parameter(id, p.get_parameter(id).ok()?).ok());
+        let name = said.as_deref().and_then(|t| sound_name(t, &self.info.name));
+        if name != s.name || (look && said.is_some()) {
+            diag::event("PLUGIN", format!("{}: its sound is {} (it says '{}')", self.info.name, name.as_deref().unwrap_or("not named"), said.as_deref().unwrap_or_default().trim()));
+        }
+        s.name = name;
     }
 
     pub fn info(&self) -> &Loaded {
@@ -193,7 +282,7 @@ impl Instance {
 
     /// An audio half for this plugin. Allocates its buffers here, so `process` never does.
     pub fn processor(&self) -> Processor {
-        Processor { plugin: self.plugin.clone(), counters: self.counters.clone(), buf: AudioBuffers::new(0, 2, self.block, 48_000.0), block: self.block, pending: Vec::with_capacity(PENDING) }
+        Processor { plugin: self.plugin.clone(), counters: self.counters.clone(), down: self.down.clone(), buf: AudioBuffers::new(0, 2, self.block, 48_000.0), block: self.block, pending: Vec::with_capacity(PENDING), only: None }
     }
 
     /// The plugin's settings as it wants them saved: an opaque block of bytes.
@@ -206,7 +295,10 @@ impl Instance {
 
     pub fn set_state(&self, bytes: &[u8]) -> Result<(), DawError> {
         let t0 = Instant::now();
-        lock(&self.plugin).load_state(bytes).map_err(|e| DawError::new(Code::StateRestoreFailed, format!("{} ({} bytes): {e}", self.info.name, bytes.len())))?;
+        let mut p = lock(&self.plugin);
+        p.load_state(bytes).map_err(|e| DawError::new(Code::StateRestoreFailed, format!("{} ({} bytes): {e}", self.info.name, bytes.len())))?;
+        self.ask_sound(&p, false);
+        drop(p);
         diag::info(format!("{}: settings restored, {} bytes in {:.0} ms", self.info.name, bytes.len(), t0.elapsed().as_secs_f64() * 1000.0));
         Ok(())
     }
@@ -231,6 +323,7 @@ impl Instance {
     }
 
     pub fn hide(&self) {
+        self.sound_now().stale = true; // not every plugin says that another was chosen in there
         if WINDOWS.with_borrow_mut(|all| all.remove(&self.id)).is_some() {
             diag::info(format!("{}: window closed", self.info.name));
         }
@@ -256,6 +349,7 @@ impl Instance {
             }
         });
         if out.closed {
+            self.sound_now().stale = true;
             diag::info(format!("{}: window closed by the person", self.info.name));
         }
         let mut guard = match self.plugin.try_lock() {
@@ -266,10 +360,17 @@ impl Instance {
         if self.counters.unloaded.load(Relaxed) {
             return out;
         }
+        use vst3_host::HostNotification::{DirtyChanged, ProgramListChanged};
         let p = &mut *guard;
         let edits = p.take_parameter_edits().len();
-        let dirty = p.take_host_notifications().iter().any(|n| matches!(n, vst3_host::HostNotification::DirtyChanged(true)));
+        let said = p.take_host_notifications();
+        let dirty = said.iter().any(|n| matches!(n, DirtyChanged(true)));
         let restart = p.service_host_requests().ok().filter(|f| !f.is_empty());
+        // Another sound, perhaps: plugins say so in one of several ways, or in none.
+        if edits > 0 || !said.is_empty() || restart.is_some() || self.sound_now().stale {
+            let relisted = said.iter().any(|n| matches!(n, ProgramListChanged { .. })) || restart.is_some_and(|f| f.param_titles_changed() || f.reload_component());
+            self.ask_sound(p, relisted);
+        }
         drop(guard);
         if edits > 0 || dirty {
             self.counters.touched.store(true, Relaxed);
@@ -293,6 +394,12 @@ impl Instance {
         }
         p.reconfigure(f64::from(rate), block).map_err(|e| fail("it refused the new block size", e))?;
         p.start_processing().map_err(|e| fail("it would not start again", e))
+    }
+
+    /// For tests: turn one of the plugin's controls, as its own window would.
+    #[doc(hidden)]
+    pub fn turn_for_test(&self, id: u32, value: f64) {
+        lock(&self.plugin).set_parameter(id, value).expect("a control of the test plugin");
     }
 
     /// For tests: hold the plugin for `how_long`, as a long settings call would, saying when.
@@ -329,12 +436,15 @@ const PENDING: usize = 1024;
 pub struct Processor {
     plugin: Shared,
     counters: Arc<Counters>,
+    down: Arc<Down>,
     buf: AudioBuffers,
     block: usize,
     /// What arrived while the plugin was busy: handed over at the start of the next block that
     /// gets it. Until 2026-11-27 a busy block threw its keys away, so a released key could be
     /// lost and its note left sounding.
     pending: Vec<Midi>,
+    /// See `keep_only`: to be done before anything else.
+    only: Option<u128>,
 }
 
 /// A key coming up, or a controller (the sustain pedal among them): what must never be lost.
@@ -343,6 +453,28 @@ fn is_release(m: &Midi) -> bool {
 }
 
 impl Processor {
+    /// At the next block every key the plugin has down goes up, and so does every pedal, but for
+    /// `keys` on the first channel. For whoever begins to play a plugin that somebody else played.
+    pub fn keep_only(&mut self, keys: u128) {
+        self.only = Some(keys);
+    }
+
+    /// Play on where `old` stops: what the plugin was too busy to hear is not lost with it.
+    /// (Until 2026-12-23 it was, so a key let go during a save could sound on.)
+    pub fn follow(&mut self, old: &mut Processor) {
+        if Arc::ptr_eq(&self.plugin, &old.plugin) {
+            std::mem::swap(&mut self.pending, &mut old.pending);
+            self.only = old.only.take();
+        }
+    }
+
+    fn send(down: &Down, p: &mut Plugin, m: &Midi, at: i32) {
+        if let Some(e) = m.event() {
+            down.note(m);
+            let _ = p.send_midi_event_at(e, at);
+        }
+    }
+
     /// One block: `midi` in (sorted by offset), sound out, replacing what `l` and `r` held.
     /// False when the block is silence because the plugin was busy, gone or failed.
     ///
@@ -386,18 +518,26 @@ impl Processor {
             return false;
         }
         let p = &mut *guard;
-        for m in self.pending.drain(..) {
-            if let Some(e) = m.event() {
-                let _ = p.send_midi_event_at(e, 0);
+        if let Some(keep) = self.only.take() {
+            for channel in 0..16 {
+                let mut up = self.down.keys(channel) & !(if channel == 0 { keep } else { 0 });
+                while up != 0 {
+                    Self::send(&self.down, p, &Midi::note_off(0, channel, up.trailing_zeros() as u8), 0);
+                    up &= up - 1;
+                }
+                if self.down.pedals.load(Relaxed) & (1 << channel) != 0 {
+                    Self::send(&self.down, p, &Midi { offset: 0, status: 0xB0 | channel, a: PEDAL, b: 0 }, 0);
+                }
             }
+        }
+        for m in self.pending.drain(..) {
+            Self::send(&self.down, p, &m, 0);
         }
         let (n, mut at, mut next, mut ok) = (l.len().min(r.len()), 0usize, 0usize, true);
         while at < n {
             let k = self.block.min(n - at);
             while next < midi.len() && (midi[next].offset as usize) < at + k {
-                if let Some(e) = midi[next].event() {
-                    let _ = p.send_midi_event_at(e, (midi[next].offset as usize).saturating_sub(at) as i32);
-                }
+                Self::send(&self.down, p, &midi[next], (midi[next].offset as usize).saturating_sub(at) as i32);
                 next += 1;
             }
             for ch in &mut self.buf.outputs {
@@ -427,5 +567,22 @@ impl Processor {
             at += k;
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sound_name;
+
+    /// A name is shown only if it says something about the sound.
+    #[test]
+    fn only_a_real_name_counts_as_a_sound() {
+        let said = |t, plugin| sound_name(t, plugin).unwrap_or_default();
+        assert_eq!(said(" LA Custom C7 ", "Keyscape"), "LA Custom C7");
+        assert_eq!(said("001: Warm Pad", "Synth"), "001: Warm Pad");
+        assert_eq!(said("ピアノ 1", "Synth"), "ピアノ 1");
+        for nothing in ["", "  ", "0", "12", "Program 1", "PRESET 003", "Slot 5", "Kontakt MIDI channel 0 program 0", "Default", "-"] {
+            assert_eq!(said(nothing, "Kontakt 8"), "", "'{nothing}'");
+        }
     }
 }

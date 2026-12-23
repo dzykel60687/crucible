@@ -25,7 +25,8 @@
 //! **Recording** (D-047, `record.rs`): while a take runs, the audio callback also notes each key
 //! with the place in the song at which it sounded.
 //!
-//! Not here yet: recording sound from an input, input monitoring.
+//! **Inputs** (D-057, `listen.rs`): a track that hears the interface's input is mixed in the
+//! callback too. Not here yet: recording what comes in.
 //!
 //! Portability: none of this is OS code. Devices come from `crucible-audio-io` (seam 1).
 
@@ -74,7 +75,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             opt("device", Kind::Text, "this time only: part of the output's name"),
             opt("buffer", Kind::Int, "this time only: driver buffer in frames"),
         ],
-        help: "Play, and record what the MIDI keyboards play on the instrument tracks. Stop puts it on the timeline as a clip.",
+        help: "Play, and record what the MIDI keyboards play on the tracks with an instrument. Stop puts it on the timeline as a clip.",
         effect: Effect::System,
         run: transport_record,
     },
@@ -153,6 +154,11 @@ struct Shared {
     /// position stands for. Set by a seek.
     skip_to: AtomicUsize,
     seek_frame: AtomicU64,
+    /// The jumps the feeder has made, raised after the two above, and the ones the callback has
+    /// followed. Until 2026-12-22 the callback looked at `skip_to` alone, and did not see a jump
+    /// made while the queue was empty: right after another one, or right after Play.
+    jumps: AtomicU64,
+    seen: AtomicU64,
     /// The timeline frame handed to the driver next.
     played: AtomicU64,
     /// True while an empty queue is expected (just started, just jumped), so it is not a dropout.
@@ -171,8 +177,11 @@ struct Shared {
     paused: AtomicBool,
     /// The feeder is inside a block, plugins and all.
     in_render: AtomicBool,
-    /// Why the feeder stopped, if it did (a clip file became unreadable).
-    error: Mutex<Option<DawError>>,
+    /// Keys for one track whose instrument is the feeder's: "Play a test note" (`keys_to`).
+    keys: Arc<rack::Keys>,
+    /// What playback had to do without since Play: clips' files that could not be read, or were not
+    /// what was placed. Also why the feeder stopped, if an effect or a plugin failed under it.
+    problems: Mutex<Vec<DawError>>,
 }
 
 enum Msg {
@@ -195,6 +204,12 @@ pub(crate) struct Session {
     pub(crate) split: Option<Split>,
     /// The threads that share out the feeder's tracks (D-055), for every mixer it is given.
     crew: Option<Arc<Crew>>,
+    /// Jumps asked for so far, and where the last one goes.
+    jump: Cell<(u64, u64)>,
+    /// Frames per tick: another tempo puts every beat at another frame.
+    fpt: f64,
+    /// Problems with files already told (`tell`), so an edit does not repeat them.
+    told: Vec<String>,
     rate: u32,
     /// Where the song ends: the frame after the last sound, tails included, or further out if
     /// the person moved the end there (D-043). 0 when there is nothing to play.
@@ -216,7 +231,7 @@ impl Session {
         // mixer this session hands the feeder, and ends with the session.
         let crew = Crew::new(crew::hands(), true).map(Arc::new);
         m.crew = crew.clone();
-        let (held, end, levels) = (m.held(p), audio::song_end(p, &m), m.levels());
+        let (held, end, levels, problems) = (m.held(p), audio::song_end(p, &m), m.levels(), std::mem::take(&mut m.problems));
         let sh = Arc::new(Shared {
             ring: Ring::new(1 << 17),
             ahead: AtomicUsize::new(2 * (AHEAD_SECONDS * f64::from(p.sample_rate)) as usize),
@@ -226,6 +241,8 @@ impl Session {
             notes: Mutex::new(Vec::new()),
             skip_to: AtomicUsize::new(0),
             seek_frame: AtomicU64::new(from),
+            jumps: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
             played: AtomicU64::new(from),
             waiting: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
@@ -237,15 +254,18 @@ impl Session {
             tracks: Mutex::new(Vec::new()),
             paused: AtomicBool::new(false),
             in_render: AtomicBool::new(false),
-            error: Mutex::new(None),
+            keys: Arc::new(rack::Keys::new()),
+            problems: Mutex::new(Vec::new()),
         });
+        let mut told = Vec::new();
+        tell(problems, &mut told, Some(&sh));
         let (tx, rx) = mpsc::channel();
-        let sh_t = sh.clone();
+        let (sh_t, files) = (sh.clone(), sources.clone());
         let feeder = std::thread::Builder::new()
             .name("crucible feeder".into())
-            .spawn(move || feed(m, from, rx, &sh_t))
+            .spawn(move || feed(m, from, rx, &sh_t, &files))
             .map_err(|e| DawError::new(Code::StreamStartFailed, format!("could not start the feeder thread: {e}")))?;
-        Ok(Session { sh, tx, feeder: Some(feeder), held, levels, split, crew, rate: p.sample_rate, end })
+        Ok(Session { sh, tx, feeder: Some(feeder), held, levels, split, crew, jump: Cell::new((0, from)), fpt: p.frames_per_tick(), told, rate: p.sample_rate, end })
     }
 
     /// The audio callback for the queue alone: interleaved stereo out of it. Real-time safe.
@@ -259,17 +279,24 @@ impl Session {
         })
     }
 
-    /// The project changed: build its mixer here, hand it to the feeder.
+    /// The project changed: build its mixer here, hand it to the feeder. At another tempo the song
+    /// goes on from the same beat. (Until 2026-12-22 from the same second, so from another bar.)
     pub(crate) fn update(&mut self, p: &Project, sources: &Sources, rack: Option<&rack::Rack>) -> Result<(), DawError> {
         let mut m = audio::mixer_for(p, BLOCK, Some(&self.held), sources, Part::Tape, rack, self.split.as_ref())?;
         m.crew = self.crew.clone();
+        tell(std::mem::take(&mut m.problems), &mut self.told, Some(&self.sh));
         (self.held, self.end, self.levels) = (m.held(p), audio::song_end(p, &m), m.levels());
         let _ = self.tx.send(Msg::Mixer(Box::new(m)));
         self.wake();
+        let was = std::mem::replace(&mut self.fpt, p.frames_per_tick());
+        if was != self.fpt {
+            self.seek((self.position() as f64 / was * self.fpt).round() as u64);
+        }
         Ok(())
     }
 
     pub(crate) fn seek(&self, frame: u64) {
+        self.jump.set((self.jump.get().0 + 1, frame));
         let _ = self.tx.send(Msg::Seek(frame));
         self.wake();
     }
@@ -280,8 +307,24 @@ impl Session {
         }
     }
 
+    /// Where the song is: what the driver gets next, or where the jump goes that it is about to make.
     pub(crate) fn position(&self) -> u64 {
-        self.sh.played.load(Relaxed)
+        let (asked, to) = self.jump.get();
+        if self.sh.seen.load(Acquire) < asked { to } else { self.sh.played.load(Relaxed) }
+    }
+}
+
+/// Files a mixer had to do without: each said once, in the log and by `transport.status` for the
+/// window. (Until 2026-12-23 the window heard of the first one only.)
+fn tell(problems: Vec<DawError>, told: &mut Vec<String>, sh: Option<&Shared>) {
+    for p in problems {
+        if !told.contains(&p.message) {
+            diag::warn(p.code, format!("playback goes on without it: {}", p.message));
+            told.push(p.message.clone());
+            if let Some(sh) = sh {
+                sh.problem(p);
+            }
+        }
     }
 }
 
@@ -295,10 +338,13 @@ fn tape(sh: &Shared, buf: &mut [f32], burst: &mut (usize, Instant)) -> (u64, usi
     burst.0 = if now.duration_since(burst.1) < Duration::from_millis(1) { burst.0 + buf.len() } else { buf.len() };
     burst.1 = now;
     sh.asked.fetch_max(burst.0, Relaxed);
-    let skip = sh.skip_to.load(Acquire); // pairs with the feeder's Release: seek_frame is current
-    if sh.ring.tail.load(Relaxed) < skip {
-        sh.ring.tail.store(skip, Release);
+    let jumps = sh.jumps.load(Acquire); // pairs with the feeder's Release: the two below are current
+    if jumps != sh.seen.load(Relaxed) {
+        let to = sh.skip_to.load(Relaxed).max(sh.ring.tail.load(Relaxed));
+        sh.ring.tail.store(to, Release);
         sh.played.store(sh.seek_frame.load(Relaxed), Relaxed);
+        sh.waiting.store(true, Relaxed); // nothing is queued for a moment: not a dropout
+        sh.seen.store(jumps, Release);
     }
     sh.low.fetch_min(sh.ring.fill(), Relaxed);
     let from = sh.played.load(Relaxed);
@@ -397,6 +443,7 @@ struct Staged {
     meters: Vec<Arc<rack::Meter>>,
     live: bool,
     levels: Vec<Arc<audio::Level>>,
+    problems: Vec<DawError>,
 }
 
 /// What the device's callback and the rest of the engine share for as long as the device is open.
@@ -446,7 +493,7 @@ impl Stage {
     fn restage(&self, held: &Held, p: &Project, sources: &Sources, rack: &rack::Rack, split: Option<&Split>, crew: Option<&Arc<Crew>>) -> Result<Staged, DawError> {
         let mut m = audio::mixer_for(p, LIVE_BLOCK, Some(held), sources, Part::Live, Some(rack), split)?;
         m.crew = crew.cloned();
-        let facts = Staged { held: m.held(p), meters: m.meters(), live: !m.is_empty(), levels: m.levels() };
+        let facts = Staged { held: m.held(p), meters: m.meters(), live: !m.is_empty(), levels: m.levels(), problems: std::mem::take(&mut m.problems) };
         let mut m = Box::new(m);
         // One the audio thread has not taken yet is replaced; what it brought moves on.
         if let Some(mut waiting) = self.live.take() {
@@ -477,8 +524,10 @@ impl Stage {
         let mut clock = 0u64;
         // The inputs are being taken (D-057): enough had come in to start, and none has run short since.
         let mut primed = false;
+        let mut was_paused = false;
         Box::new(move |buf: &mut [f32]| {
             st.calls.fetch_add(1, Relaxed);
+            let paused = st.paused.load(Relaxed);
             let was = st.tape.try_take().map(|new| std::mem::replace(&mut tape_now, new));
             discard(&mut old_tapes, &st.old_tapes, was);
             let was = st.live.try_take().map(|mut new| {
@@ -497,7 +546,7 @@ impl Stage {
             // The interface's inputs (D-057). With ASIO they came in during this same driver call, just
             // before it; in shared mode a little is kept in hand. What nobody hears is not kept.
             let frames = buf.len() / 2;
-            let listening = live_now.live.listens && !st.paused.load(Relaxed);
+            let listening = live_now.live.listens && !paused;
             let mut cap = None;
             if let Some(c) = st.capture.as_deref() {
                 let ready = c.frames_ready();
@@ -516,8 +565,11 @@ impl Stage {
                     cap = Some(c);
                 }
             }
+            if std::mem::replace(&mut was_paused, paused) && !paused {
+                live_now.drop_keys(); // a key let go during the export was heard by nobody
+            }
             live_now.live.keys.clear();
-            if live_now.is_empty() || st.paused.load(Relaxed) {
+            if live_now.is_empty() || paused {
                 // Nobody to play them: keys must not pile up and sound later.
                 while st.keys.pop().is_some() {}
             } else {
@@ -529,8 +581,9 @@ impl Stage {
                 }
                 let rolling = got / 2;
                 // A take notes each key with where in the song it sounds: the start of this
-                // buffer, which is where the instruments below play it.
-                if rolling > 0 && st.tap.is_on() {
+                // buffer, which is where the instruments below play it. Also while the queue is
+                // empty for a moment: a key let go just then must not last to the end of the take.
+                if tape_now.sh.is_some() && st.tap.is_on() {
                     for k in keys.iter() {
                         st.tap.push(from, k);
                     }
@@ -579,6 +632,7 @@ impl Stage {
 /// `Engine::standby` between Stop and Play while an instrument is loaded.
 pub(crate) struct Rig {
     out: io::Output,
+    opened: Instant,
     stage: Arc<Stage>,
     choice: OutputChoice,
     rate: u32,
@@ -592,20 +646,68 @@ pub(crate) struct Rig {
     crew: Option<Arc<Crew>>,
     /// Whether the instruments' mixer the audio thread has, or will take, has any track in it.
     live: bool,
+    /// Problems with files already told (`tell`), and whether the log knows that the inputs stopped.
+    told: Vec<String>,
+    told_gone: bool,
+}
+
+/// What the audio devices were when one was last opened, or tried, and when to try again whatever
+/// they are (`heal`).
+#[derive(Default)]
+pub(crate) struct Again {
+    /// Windows' count of changes, and the devices themselves, as opening one can move the count.
+    count: u64,
+    devices: Vec<io::Endpoint>,
+    at: Option<Instant>,
+}
+
+/// How long a device must have worked to be tried again by itself, and how soon it is. One that stops
+/// right after it was opened would otherwise go round for ever.
+const LASTED: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
+const MOMENT: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(1) };
+
+impl Again {
+    /// Try at the next look.
+    pub(crate) fn soon(&mut self) {
+        self.at = Some(Instant::now());
+    }
+
+    /// The device opened then, or its inputs, stopped by themselves. Its driver may only have been
+    /// reset (another buffer size in its own panel): Windows reports nothing then, so it is tried in a
+    /// moment. Said once the device is closed, which can take a while itself.
+    fn died(&mut self, opened: Instant) {
+        if opened.elapsed() >= LASTED {
+            self.at = Some(Instant::now() + MOMENT);
+        }
+    }
 }
 
 impl Rig {
-    /// Open the output. `inputs`: read the interface's inputs too, for a track that listens (D-057).
-    fn open(choice: &OutputChoice, rate: u32, keys: &Arc<rack::Keys>, inputs: bool) -> Result<Rig, DawError> {
+    /// Open the output this machine is set to. `inputs`: read the interface's inputs too, for a
+    /// track that listens (D-057). What `heal` goes by is noted first, so that a change which comes
+    /// while the device opens is not missed.
+    fn open(e: &mut Engine, choice: &OutputChoice, inputs: bool) -> Result<Rig, DawError> {
+        let count = crate::devices::generation(e);
+        let mut devices = crate::devices::present();
+        let others = crate::devices::others_on(&devices, choice.device.as_deref());
+        devices.iter_mut().for_each(|d| d.used_by.clear());
+        e.again = Again { count, devices, at: None };
+        let rate = e.project.sample_rate;
         let capture = inputs.then(io::Capture::new);
-        let stage = Stage::new(keys.clone(), capture.clone());
-        let req = io::OutputRequest { driver: choice.driver, device: choice.device.clone(), sample_rate: rate, buffer_frames: choice.buffer, channels: 2, input: capture };
+        // Keys that nobody heard while no device was open must not sound now, all at once.
+        while e.rack.keys.pop().is_some() {}
+        let stage = Stage::new(e.rack.keys.clone(), capture.clone());
+        let req = io::OutputRequest { driver: choice.driver, device: choice.device.clone(), sample_rate: rate, buffer_frames: choice.buffer, channels: 2, input: capture, input_of: e.inputs_on.clone() };
         diag::event("AUDIO", format!("opening the output | asked for: {}", choice.text()));
-        let others = crate::devices::others_on(choice.device.as_deref());
         if !others.is_empty() {
             diag::event("AUDIO", format!("other programs with sound on this output: {}", others.join(", ")));
         }
-        let mut out = io::open_output(&req, &mut || stage.callback()).map_err(|mut e| {
+        // No test opens the machine's own device.
+        #[cfg(test)]
+        let open = io::open_stand_in;
+        #[cfg(not(test))]
+        let open = io::open_output;
+        let mut out = open(&req, &mut || stage.callback()).map_err(|mut e| {
             // "In use" is far more useful with a name beside it.
             if e.code == Code::DeviceInUse && !others.is_empty() {
                 e.message.push_str(&format!(" Programs with sound on it now: {}.", others.join(", ")));
@@ -619,20 +721,43 @@ impl Rig {
             diag::info(format!("playback: {n}"));
         }
         match (&out.input, &out.input_error) {
-            (Some(i), _) => diag::event("AUDIO", format!("inputs open | {} [{}, {} channel(s), {}]", i.device, i.driver, i.channels, i.format)),
+            (Some(i), _) => {
+                diag::event("AUDIO", format!("inputs open | {} [{}, {} channel(s), {}]{}", i.device, i.driver, i.channels, i.format, if i.names.is_empty() { String::new() } else { format!(" | the driver calls them: {}", i.names.join("; ")) }));
+                e.inputs_on = Some(i.device.clone());
+            }
             (None, Some(err)) => diag::warn(err.code, format!("the inputs cannot be heard: {}", err.message)),
             _ => {}
         }
+        e.rack.silent = None;
         let crew = if choice.spread { Crew::new(crew::hands(), true).map(Arc::new) } else { None };
         if let Some(c) = &crew {
             diag::event("AUDIO", format!("instruments played live are mixed on {} threads (audio.output --spread on)", c.size() + 1));
         }
-        Ok(Rig { out, stage, choice: choice.clone(), rate, held: Held::new(), meters: Vec::new(), levels: Vec::new(), crew, live: false })
+        Ok(Rig { out, opened: Instant::now(), stage, choice: choice.clone(), rate, held: Held::new(), meters: Vec::new(), levels: Vec::new(), crew, live: false, told: Vec::new(), told_gone: false })
+    }
+
+    /// The device's inputs stopped by themselves while its output runs on (shared mode, where they
+    /// are a stream of their own).
+    fn input_gone(&self) -> bool {
+        self.stage.capture.as_ref().is_some_and(|c| c.gone())
     }
 
     /// Whether the device was opened with its inputs (D-057), whether or not they opened.
     fn inputs(&self) -> bool {
         self.stage.capture.is_some()
+    }
+
+    /// Opened with its inputs, and they are not there: they would not open, or have stopped since.
+    fn deaf(&self) -> bool {
+        self.inputs() && (self.out.input_error.is_some() || self.input_gone())
+    }
+
+    /// It was to be the system's default output, and that is another one now. (An ASIO driver never
+    /// was: the first one installed is taken.)
+    fn moved(&self, devices: &[io::Endpoint]) -> bool {
+        self.choice.device.is_none()
+            && self.out.driver() != io::Driver::Asio
+            && devices.iter().any(|d| !d.input && d.default && !io::same_device(&d.name, &self.out.info().device))
     }
 
     fn close(self, why: &str) -> Result<(), DawError> {
@@ -648,6 +773,7 @@ impl Rig {
     fn restage(&mut self, p: &Project, sources: &Sources, rack: &rack::Rack, split: Option<&Split>) -> Result<(), DawError> {
         let s = self.stage.restage(&self.held, p, sources, rack, split, self.crew.as_ref())?;
         (self.held, self.meters, self.live, self.levels) = (s.held, s.meters, s.live, s.levels);
+        tell(s.problems, &mut self.told, None);
         Ok(())
     }
 
@@ -680,6 +806,14 @@ impl Shared {
         self.ahead.load(Relaxed).max(3 * self.asked.load(Relaxed)).min(self.ring.buf.len() - BLOCK * 4)
     }
 
+    /// Something playback has to do without, for the window. Once each.
+    fn problem(&self, p: DawError) {
+        let mut all = self.problems.lock().unwrap_or_else(|p| p.into_inner());
+        if !all.iter().any(|x| x.message == p.message) {
+            all.push(p);
+        }
+    }
+
     /// Something the feeder did, for the log. Only when the log records everything, and never
     /// waited for: the feeder must not be held up by whoever is reading the notes.
     fn note(&self, text: impl FnOnce() -> String) {
@@ -691,14 +825,16 @@ impl Shared {
     }
 }
 
-/// The feeder thread. Owns the mixer and the open clip files.
-fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
+/// The feeder thread. Owns the mixer and the open clip files. A clip whose file cannot be read is
+/// silent until the next edit or jump, and the song goes on (until 2026-12-22 all of it fell silent).
+fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared, files: &Sources) {
     let _priority = io::AudioPriority::join();
     sh.note(|| format!("the mixing thread has {} more threads for the tracks' instruments and effects", m.crew.as_ref().map_or(0, |c| c.size())));
     let mut pos = from;
     sh.note(|| format!("the mixing thread started at frame {from} with {} clips", m.voices.len()));
     let open = |m: &Mixer| -> (Vec<Option<Reader>>, Vec<(u64, Src)>) { (m.voices.iter().map(|_| None).collect(), m.voices.iter().map(|v| (v.end(), v.src().clone())).collect()) };
     let (mut readers, mut spans) = open(&m);
+    let mut mute = vec![false; spans.len()];
     let (mut l, mut r, mut sl, mut sr) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK], vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
     let mut both = vec![0.0f32; BLOCK * 2];
     let mut peaks: Vec<(u32, f32, f32)> = Vec::new();
@@ -716,6 +852,7 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
                     }
                     m = *new;
                     (readers, spans) = open(&m);
+                    mute = vec![false; spans.len()];
                     sh.swapped_at.store(pos, Relaxed);
                     sh.swaps.fetch_add(1, Relaxed);
                     sh.note(|| format!("a new mixer took over at frame {pos} ({} clips)", m.voices.len()));
@@ -723,9 +860,10 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
                 Ok(Msg::Seek(frame)) => {
                     sh.note(|| format!("jumped from frame {pos} to frame {frame}"));
                     pos = frame;
+                    mute.fill(false);
                     sh.seek_frame.store(frame, Relaxed);
-                    sh.waiting.store(true, Relaxed);
-                    sh.skip_to.store(sh.ring.head.load(Relaxed), Release); // after seek_frame (review A6)
+                    sh.skip_to.store(sh.ring.head.load(Relaxed), Relaxed);
+                    sh.jumps.fetch_add(1, Release); // after the two it goes with (review A6)
                 }
                 Ok(Msg::Quit) | Err(mpsc::TryRecvError::Disconnected) => {
                     // The callback has the instruments again after this: nothing left held.
@@ -745,18 +883,43 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared) {
         // Inside a block the feeder may be playing plugins; `pause_live` waits for it to be out.
         sh.in_render.store(true, SeqCst);
         m.live.paused = sh.paused.load(SeqCst);
+        m.live.keys.clear();
+        while m.live.keys.len() < m.live.keys.capacity()
+            && let Some(k) = sh.keys.pop()
+        {
+            m.live.keys.push(k);
+        }
         let result = audio::render(&mut m, pos, &mut l, &mut r, (&mut sl, &mut sr), |i, at, a, b| {
-            if readers[i].is_none() {
-                readers[i] = Some(Reader::open(&spans[i].1)?);
-                sh.note(|| format!("opened {}", spans[i].1.name()));
+            let mut read = || {
+                if readers[i].is_none() {
+                    readers[i] = Some(Reader::open(&spans[i].1)?);
+                    sh.note(|| format!("opened {}", spans[i].1.name()));
+                }
+                readers[i].as_mut().expect("opened above").read(at, a, b)
+            };
+            if mute[i] {
+                a.fill(0.0);
+                b.fill(0.0);
+            } else if let Err(e) = read() {
+                mute[i] = true;
+                a.fill(0.0);
+                b.fill(0.0);
+                if e.code == Code::AudioMissing
+                    && let Src::File(f) = &spans[i].1
+                {
+                    files.mark_gone(&f.to_string_lossy()); // the window shows its clips as missing
+                }
+                diag::warn(e.code, format!("playback goes on without it: {}", e.message));
+                sh.problem(e);
             }
-            readers[i].as_mut().expect("opened above").read(at, a, b)
+            Ok(())
         });
         sh.in_render.store(false, SeqCst);
         if let Err(e) = result {
-            // Silence from here on; `transport.status` reports why.
+            // A plugin or an effect failed on a mixing thread. Silence from here on;
+            // `transport.status` reports why.
             diag::error(e.code, format!("playback stopped feeding: {}", e.message));
-            *sh.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+            sh.problem(e);
             sh.waiting.store(true, Relaxed);
             failed = true;
             continue;
@@ -1092,12 +1255,12 @@ fn db(x: f32) -> Option<f64> {
     (x > 0.0).then(|| 20.0 * f64::from(x).log10())
 }
 
-/// The audio tracks that hear an input live (D-057: one is chosen on the track, `track.source`).
+/// The tracks that hear an input live (D-057: one is chosen on the track, `track.source`).
 pub(crate) fn input_tracks(p: &Project) -> impl Iterator<Item = &crucible_project::Track> {
-    p.tracks.iter().filter(|t| t.kind == crucible_project::TrackKind::Audio && !t.sound_in.is_empty())
+    p.tracks.iter().filter(|t| !t.sound_in.is_empty())
 }
 
-/// Whether some audio track hears an input live.
+/// Whether some track hears an input live.
 pub(crate) fn hears_inputs(p: &Project) -> bool {
     input_tracks(p).next().is_some()
 }
@@ -1107,10 +1270,26 @@ pub(crate) fn listening(e: &Engine) -> bool {
     hears_inputs(&e.project)
 }
 
+/// Whoever sends a key to one track's instrument (`instrument.note`): the queue of whoever plays that
+/// instrument now. While the song plays that is the feeder, for a track the keyboards do not play
+/// (D-056); until 2026-12-23 the key was lost there.
+pub(crate) fn keys_to(e: &Engine, track: u32) -> Arc<rack::Keys> {
+    match &e.player {
+        Some(pl) if pl.session.split.as_ref().is_some_and(|s| !s.live.contains(&track)) => pl.session.sh.keys.clone(),
+        _ => e.rack.keys.clone(),
+    }
+}
+
 /// Keep the device for the instruments and the inputs, or let it go when nothing needs it.
 fn park(e: &mut Engine, rig: Rig, why: &str) -> Result<(), DawError> {
     // A device that went away is never kept: `heal` opens a fresh one when it is back.
-    if rig.out.failure().is_none() && (e.rack.any_loaded() || listening(e)) {
+    if rig.out.failure().is_some() {
+        let opened = rig.opened;
+        let closed = rig.close(why);
+        e.again.died(opened);
+        return closed;
+    }
+    if e.rack.any_loaded() || listening(e) {
         diag::event("AUDIO", format!("the output stays open for the instruments or the inputs | {}", rig.device_text()));
         e.standby = Some(rig);
         // Stopped: the callback mixes every instrument again (D-056).
@@ -1118,6 +1297,13 @@ fn park(e: &mut Engine, rig: Rig, why: &str) -> Result<(), DawError> {
         Ok(())
     } else {
         rig.close(why)
+    }
+}
+
+/// `park`, where a device that will not be let go properly is worth a line in the log and no more.
+fn park_or_say(e: &mut Engine, rig: Rig, why: &str) {
+    if let Err(err) = park(e, rig, why) {
+        diag::warn(err.code, format!("releasing the audio device: {}", err.message));
     }
 }
 
@@ -1144,16 +1330,17 @@ pub(crate) fn live_update(e: &mut Engine) {
             e.rack.silent = None;
             return;
         }
-        if cfg!(test) {
-            // Tests stand in for the device themselves (`tests::Desk`); none is ever opened.
+        #[cfg(test)]
+        if !e.plugged {
+            // Most tests take the device's part themselves (`tests::Desk`).
             e.rack.silent = Some("tests have no audio device".to_string());
             return;
         }
         if e.standby.is_none() {
-            match Rig::open(&choice, rate, &e.rack.keys, inputs) {
+            match Rig::open(e, &choice, inputs) {
                 Ok(r) => {
                     diag::event("AUDIO", format!("output open for the instruments or the inputs | {}", r.device_text()));
-                    (e.standby, e.rack.silent) = (Some(r), None);
+                    e.standby = Some(r);
                 }
                 Err(err) => {
                     let why = err.to_string();
@@ -1171,6 +1358,9 @@ pub(crate) fn live_update(e: &mut Engine) {
     if let Some(pl) = &mut e.player
         && let Some(split) = &mut pl.session.split
     {
+        // An instrument taken off such a track is gone, and the one it gets next plays at once, not
+        // from the place where that one changed hands (2026-12-23: it stayed silent up to there).
+        split.handovers.retain(|(t, _)| e.rack.loaded(*t).is_some());
         let joined: Vec<u32> = e.rack.live_tracks().iter().copied().filter(|t| !split.live.contains(t)).collect();
         if !joined.is_empty() {
             for t in &joined {
@@ -1200,54 +1390,78 @@ pub(crate) fn live_update(e: &mut Engine) {
 /// The device stopped by itself: unplugged, switched off, reset by its driver (his test, 2026-12-05:
 /// the UMC pulled out while playing; until then playback stayed on the dead device, and Play
 /// reused it). Playback stops, a take keeps what was played, and the device is let go, never
-/// reused. Returns why, when the song was playing.
-fn drop_dead(e: &mut Engine) -> Option<String> {
-    let mut said = None;
+/// reused. Whether the song was playing; `Engine::stop_note` then says why it is not any more, to
+/// the next `transport.status`, whoever called this.
+fn drop_dead(e: &mut Engine) -> bool {
+    let mut stopped = false;
     if let Some(err) = e.player.as_ref().and_then(|pl| pl.rig.out.failure())
         && let Some(pl) = e.player.take()
     {
         let frame = pl.session.position();
-        let lost = crate::record::close(e, &pl.rig.stage.tap);
+        let lost = crate::record::close(e, &pl.rig.stage.tap, frame);
         let rig = pl.finish("the audio device stopped");
+        let opened = rig.opened;
         let _ = rig.close("the audio device stopped");
+        e.again.died(opened);
+        e.rack.silent = Some(err.to_string());
+        let mut why = format!("the audio device stopped: {}", err.message);
         if let Some((kept, _)) = crate::record::finish(e, frame, lost) {
-            diag::info(format!("the take was kept when the device stopped: {kept}"));
+            why.push_str(&format!("\n{kept}"));
         }
-        said = Some(err.message.clone());
+        e.stop_note = Some(why);
+        stopped = true;
     }
     if let Some(err) = e.standby.as_ref().and_then(|r| r.out.failure())
         && let Some(r) = e.standby.take()
     {
         diag::warn(err.code, format!("the audio device the instruments or inputs had stopped: {}", err.message));
+        let opened = r.opened;
         let _ = r.close("the audio device stopped");
+        e.again.died(opened);
         e.rack.silent = Some(err.to_string());
-        e.dead_at = Some(crate::devices::generation(e));
     }
-    if said.is_some() {
-        e.dead_at = Some(crate::devices::generation(e));
-    }
-    said
+    stopped
 }
 
 /// For the status commands the window asks many times a second: a device that went away is let go
-/// (`drop_dead`), and once Windows reports a device change (it is plugged back in), the
-/// instruments and inputs get it again. Returns why the song stopped, if it just did.
-pub(crate) fn heal(e: &mut Engine) -> Option<String> {
-    let said = drop_dead(e);
-    if e.player.is_none()
-        && e.standby.is_none()
-        && let Some(at) = e.dead_at
-        && crate::devices::generation(e) != at
+/// (`drop_dead`). While the song is stopped the instruments and inputs get theirs again, or the right
+/// one, once the devices are not what they were when it was last opened or tried: it was not there or
+/// would not open, its inputs were not there, or the system's default is another one now.
+pub(crate) fn heal(e: &mut Engine) {
+    drop_dead(e);
+    if let Some(r) = e.player.as_mut().map(|p| &mut p.rig).or(e.standby.as_mut())
+        && r.input_gone()
+        && !std::mem::replace(&mut r.told_gone, true)
     {
-        e.dead_at = None;
-        live_update(e);
-        if e.standby.is_none() && (e.rack.any_loaded() || listening(e)) {
-            e.dead_at = Some(crate::devices::generation(e));
-        } else if e.standby.is_some() {
-            diag::event("AUDIO", "the audio device is back: the instruments and inputs have it again");
-        }
+        diag::warn(Code::StreamStopped, "the inputs stopped by themselves while the output runs on; they are opened again when the song is stopped");
+        e.again.died(r.opened);
     }
-    said
+    if e.player.is_some() || !(e.rack.any_loaded() || listening(e)) {
+        return;
+    }
+    let (count, due) = (crate::devices::generation(e), e.again.at.is_some_and(|at| Instant::now() >= at));
+    if count == e.again.count && !due {
+        return;
+    }
+    let mut devices = crate::devices::present();
+    devices.iter_mut().for_each(|d| d.used_by.clear());
+    let news = devices != e.again.devices;
+    (e.again.count, e.again.devices) = (count, devices);
+    if due {
+        e.again.at = None;
+    } else if !news {
+        return; // a setting that does not matter here; opening a device can touch some
+    }
+    let why = match &e.standby {
+        None => "",
+        Some(r) if r.deaf() => "its inputs are not open, and are tried again",
+        Some(r) if r.moved(&e.again.devices) => "the system's default output is another one now",
+        Some(_) => return,
+    };
+    if let Some(r) = e.standby.take() {
+        let _ = r.close(why);
+    }
+    live_update(e);
 }
 
 /// The song plays on a device opened without its inputs and a track now listens (D-057): stop and
@@ -1261,7 +1475,7 @@ fn reopen_with_inputs(e: &mut Engine) {
     if let Err(err) = rig.close("opened again with its inputs") {
         diag::warn(err.code, format!("releasing the audio device: {}", err.message));
     }
-    let rig = match Rig::open(&choice, rate, &e.rack.keys, true) {
+    let rig = match Rig::open(e, &choice, true) {
         Ok(r) => r,
         Err(err) => {
             diag::warn(err.code, format!("playback stopped: the device could not be opened again with its inputs: {}", err.message));
@@ -1305,7 +1519,7 @@ pub(crate) fn pause_live(e: &Engine, on: bool) {
     }
 }
 
-/// For `instrument.status` while the song is stopped: each instrument track's level and the
+/// For `instrument.status` while the song is stopped: the level of each track with an instrument, and the
 /// output's since last asked (as f32 bits), and the device in words. While the song plays,
 /// `transport.status` reports the levels, so this leaves them alone.
 pub(crate) fn live_levels(e: &Engine) -> LiveLevels {
@@ -1325,6 +1539,7 @@ pub(crate) fn input_trouble(e: &Engine) -> Option<String> {
     match e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()) {
         None => Some(e.rack.silent.clone().unwrap_or_else(|| "the audio device is not open".to_string())),
         Some(r) if !r.inputs() => Some("the device was opened without its inputs".to_string()),
+        Some(r) if r.input_gone() => Some("the inputs stopped by themselves: unplugged, or taken by another program".to_string()),
         Some(r) => r.out.input_error.as_ref().map(|err| err.to_string()),
     }
 }
@@ -1341,8 +1556,9 @@ pub(crate) fn input_levels(e: &Engine) -> InputLevels {
     InputLevels {
         tracks: if stopped { r.meters.iter().filter(|m| input_tracks(&e.project).any(|t| t.id == m.track)).map(|m| (m.track, m.peak[0].swap(0, Relaxed), m.peak[1].swap(0, Relaxed))).collect() } else { Vec::new() },
         master: (stopped && !e.rack.any_loaded()).then(|| [r.stage.peak[0].swap(0, Relaxed), r.stage.peak[1].swap(0, Relaxed)]),
-        device: r.out.input.as_ref().map(|i| format!("{} [{}, {} channel(s), {}, buffer {} frames]", i.device, i.driver, i.channels, i.format, c.map_or(0, |c| c.period()))),
+        device: r.out.input.as_ref().filter(|_| !r.input_gone()).map(|i| format!("{} [{}, {} channel(s), {}, buffer {} frames]", i.device, i.driver, i.channels, i.format, c.map_or(0, |c| c.period()))),
         trouble: input_trouble(e),
+        names: r.out.input.as_ref().map(|i| i.names.clone()).unwrap_or_default(),
         inputs: c.map(|c| c.take_peaks()).unwrap_or_default(),
         short: r.stage.in_short.load(Relaxed),
         trimmed: r.stage.in_trimmed.load(Relaxed),
@@ -1357,6 +1573,8 @@ pub(crate) struct InputLevels {
     pub master: Option<[u32; 2]>,
     pub device: Option<String>,
     pub trouble: Option<String>,
+    /// What the driver calls each input, if it says.
+    pub names: Vec<String>,
     pub inputs: Vec<f32>,
     pub short: u64,
     pub trimmed: u64,
@@ -1387,9 +1605,20 @@ pub(crate) fn release(e: &mut Engine, why: &str) {
     }
 }
 
+/// While a take runs: collect the keys the audio thread has noted since the last visit.
+fn note_take(e: &mut Engine) {
+    if e.take.is_some()
+        && let Some(pl) = &e.player
+    {
+        let (stage, now) = (pl.rig.stage.clone(), pl.session.position());
+        crate::record::poll(e, &stage.tap, now);
+    }
+}
+
 /// Called by the engine after every command that is not a read. `plugins`: an instrument was
 /// loaded or taken down. `levels`: the command can only have moved a gain or a pan.
 pub(crate) fn after_command(e: &mut Engine, file: bool, changed: bool, plugins: bool, levels: bool) {
+    note_take(e);
     if levels && !file && !plugins {
         if changed {
             set_levels(e);
@@ -1436,11 +1665,16 @@ fn after_command_playing(e: &mut Engine, file: bool, changed: bool) {
         }
         result.err().map(|err| err.to_string())
     };
-    if let Some(why) = stop_because {
+    if let Some(mut why) = stop_because {
         if let Some(pl) = e.player.take() {
+            let frame = pl.session.position();
+            let lost = crate::record::close(e, &pl.rig.stage.tap, frame);
             let rig = pl.finish(&why);
-            if let Err(err) = park(e, rig, &why) {
-                diag::warn(err.code, format!("releasing the audio device: {}", err.message));
+            park_or_say(e, rig, &why);
+            // A take under way ends here too, and keeps what was played. (Another project: `reset`
+            // has dropped it, so it can never land in the wrong one.)
+            if let Some((kept, _)) = crate::record::finish(e, frame, lost) {
+                why.push_str(&format!("\n{kept}"));
             }
         }
         e.stop_note = Some(why);
@@ -1455,6 +1689,11 @@ pub(crate) fn alive(e: &Engine) -> Option<String> {
     t.ticked = true;
     pl.told.set(t);
     Some(pl.second())
+}
+
+/// The device that is open right now, playing or not: its driver and its name.
+pub(crate) fn open_device(e: &Engine) -> Option<(io::Driver, &str)> {
+    e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()).map(|r| (r.out.driver(), r.out.info().device.as_str()))
 }
 
 /// This machine's output choice as data, for the device list.
@@ -1473,13 +1712,31 @@ pub(crate) fn where_now(e: &Engine, ago: f64) -> String {
 
 /// This machine's output choice and the ASIO drivers installed, for the log.
 pub(crate) fn output_text(e: &mut Engine) -> String {
-    let asio = io::asio_drivers();
+    let asio = crate::devices::asio_drivers(e);
     format!("{} | ASIO drivers installed: {}", e.output().text(), if asio.is_empty() { "none".to_string() } else { asio.join("; ") })
 }
 
+/// E5030: a take is timed by the play position, so nothing may move it until Stop. Until
+/// 2026-12-22 a click on the ruler while recording piled every earlier key up at one point.
+fn refuse_move_while_recording(e: &Engine) -> Result<(), DawError> {
+    match e.take {
+        Some(_) => Err(DawError::new(Code::WhileRecording, "press Stop first; the play position cannot move during a take")),
+        None => Ok(()),
+    }
+}
+
 fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let died = drop_dead(e).then(|| e.stop_note.take()).flatten();
     let fpb = frames_per_beat(&e.project);
     let from = a.number("from").map(|b| (b.max(0.0) * fpb).round() as u64);
+    // Waiting holds the engine until the song has ended: from a window nothing would answer any
+    // more, Stop included.
+    if a.flag("wait") == Some(true) && e.rack.owner.is_some() {
+        return Err(DawError::new(Code::BadArgument, "--wait is for the command line: it holds the program until the song has ended. Without it the song plays, and Stop works"));
+    }
+    if from.is_some() || a.flag("wait") == Some(true) {
+        refuse_move_while_recording(e)?;
+    }
     if let Some(pl) = &e.player
         && a.flag("wait") != Some(true)
     {
@@ -1492,27 +1749,29 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         e.standby = Some(old.finish("starting again"));
     }
     e.stop_note = None;
+    audio::refresh_all(e);
     // The device the instruments already have open is used as it is; anything else is opened.
-    drop_dead(e);
     let (choice, rate) = (e.output().with(a), e.project.sample_rate);
     let inputs = listening(e);
-    if let Some(r) = e.standby.take_if(|r| r.choice != choice || r.rate != rate || r.inputs() != inputs) {
-        r.close("another output was asked for, or the inputs are opened or closed")?;
+    if let Some(r) = e.standby.take_if(|r| r.choice != choice || r.rate != rate || r.inputs() != inputs || r.deaf())
+        && let Err(err) = r.close("another output was asked for, or the inputs are opened or closed")
+    {
+        diag::warn(err.code, format!("releasing the audio device: {}", err.message));
     }
     let rig = match e.standby.take() {
         Some(r) => r,
-        None => Rig::open(&choice, rate, &e.rack.keys, inputs)?,
+        None => Rig::open(e, &choice, inputs)?,
     };
     let pl = match Player::start(&e.project, from.unwrap_or(0), rig, &e.sources, &e.rack) {
         Ok(pl) => pl,
         Err(failed) => {
             let (err, rig) = *failed;
-            park(e, rig, "playback could not start")?;
+            park_or_say(e, rig, "playback could not start");
             return Err(err);
         }
     };
     let mut text = format!("Playing through {}", pl.device_text());
-    for n in &pl.rig.out.notes {
+    for n in died.iter().flat_map(|w| w.lines().map(str::to_string)).collect::<Vec<_>>().iter().chain(&pl.rig.out.notes) {
         text.push_str(&format!("\nNote: {n}"));
     }
     e.player = Some(pl);
@@ -1543,12 +1802,13 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 
 /// `transport.record`: play, and note what the keyboards play (D-047).
 fn transport_record(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    drop_dead(e);
     if e.take.is_some() {
         return Ok(Reply::new("Already recording", json!({ "playing": true, "recording": true })));
     }
     if !e.rack.any_loaded() {
         // Said before the device is opened for nothing.
-        return Err(DawError::new(Code::NothingToRecord, "no instrument is loaded. Add an instrument track and choose its instrument; then Record takes what the keyboards play on it."));
+        return Err(DawError::new(Code::NothingToRecord, "no instrument is loaded. Give a track an instrument; then Record takes what the keyboards play on it."));
     }
     let started = if e.player.is_none() { Some(transport_play(e, a)?) } else { None };
     let Some(pl) = &e.player else { return Err(DawError::new(Code::StreamStartFailed, "playback did not start, so nothing is recorded")) };
@@ -1573,9 +1833,10 @@ fn transport_stop(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let fpb = frames_per_beat(&e.project);
     let (frame, summary) = (pl.session.position(), pl.summary());
     let mut data = json!({ "playing": false, "frame": frame, "beat": frame as f64 / fpb, "dropouts": pl.dropouts() });
-    let lost = crate::record::close(e, &pl.rig.stage.tap);
+    let lost = crate::record::close(e, &pl.rig.stage.tap, frame);
     let rig = pl.finish("transport.stop");
-    park(e, rig, "transport.stop")?;
+    // Whatever the device does on being let go: it has stopped, and the take is kept.
+    park_or_say(e, rig, "transport.stop");
     let mut text = format!("Stopped at beat {:.2}: {summary}", frame as f64 / fpb);
     if let Some((said, recorded)) = crate::record::finish(e, frame, lost) {
         text = format!("{said}\n{text}");
@@ -1586,6 +1847,7 @@ fn transport_stop(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
 
 fn transport_seek(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let beat = a.need_number("beat")?.max(0.0);
+    refuse_move_while_recording(e)?;
     match &e.player {
         Some(pl) => pl.session.seek((beat * frames_per_beat(&e.project)).round() as u64),
         None => return Ok(Reply::text("Not playing; transport.play --from <beat> starts there")),
@@ -1595,11 +1857,7 @@ fn transport_seek(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 
 fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let fpb = frames_per_beat(&e.project);
-    if let Some(why) = heal(e) {
-        let why = format!("the audio device stopped: {why}");
-        e.stop_note = None;
-        return Ok(Reply::new(format!("Stopped: {why}"), json!({ "playing": false, "stopped_because": why })).logged());
-    }
+    heal(e);
     // The end of the song: stop there (D-043). Before 2026-11-26 playback ran on in silence
     // until Stop. A project with nothing in it has no end and plays until stopped.
     // A take runs past the end: a recording into empty space has no end to stop at.
@@ -1609,18 +1867,18 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     {
         let (end_beat, summary) = (pl.session.end as f64 / fpb, pl.summary());
         let rig = pl.finish("the end of the song");
-        park(e, rig, "the end of the song")?;
+        park_or_say(e, rig, "the end of the song");
         return Ok(Reply::new(format!("Stopped at the end of the song, beat {end_beat:.2}: {summary}"), json!({ "playing": false, "ended": true, "beat": end_beat, "stopped_because": null })).logged());
     }
     let Some(pl) = &e.player else {
         // Said once: why playback ended by itself, if it did.
         let why = e.stop_note.take();
-        return Ok(Reply::new(why.as_ref().map_or("Stopped".to_string(), |w| format!("Stopped: {w}")), json!({ "playing": false, "stopped_because": why })));
+        let r = Reply::new(why.as_ref().map_or("Stopped".to_string(), |w| format!("Stopped: {w}")), json!({ "playing": false, "stopped_because": why }));
+        return Ok(if why.is_some() { r.logged() } else { r });
     };
     // Keys noted by the audio thread since the last visit join the take.
-    let stage = pl.rig.stage.clone();
-    crate::record::poll(e, &stage.tap);
-    let now = e.player.as_ref().map_or(0, |pl| pl.session.position());
+    let now = pl.session.position();
+    note_take(e);
     let recording = e.take.as_ref().map(|t| json!({ "from_beat": t.from as f64 / fpb, "notes": t.presses(), "tracks": crate::record::so_far(e, now) }));
     let Some(pl) = &e.player else { return Ok(Reply::text("Stopped")) };
     let sh = &pl.session.sh;
@@ -1628,14 +1886,22 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let (beat, seconds) = (frame as f64 / fpb, frame as f64 / f64::from(pl.session.rate));
     let peak = pl.take_peak();
     pl.watch(Some(peak), false);
-    let mut tracks: Vec<_> = std::mem::take(&mut *sh.tracks.lock().unwrap_or_else(|p| p.into_inner())).into_iter().map(|(id, l, r)| json!({ "id": id, "peak": [db(l), db(r)] })).collect();
-    // The instruments' levels come from the audio thread itself.
-    tracks.extend(pl.rig.meters.iter().map(|m| json!({ "id": m.track, "peak": [db(f32::from_bits(m.peak[0].swap(0, Relaxed))), db(f32::from_bits(m.peak[1].swap(0, Relaxed)))] })));
-    let error = pl.rig.out.failure().or_else(|| sh.error.lock().unwrap_or_else(|p| p.into_inner()).clone());
+    let mut levels = std::mem::take(&mut *sh.tracks.lock().unwrap_or_else(|p| p.into_inner()));
+    // The callback's come from the audio thread itself. A track can be in both: its clips are the
+    // feeder's (2026-12-23: its meter showed the callback's half alone).
+    for m in &pl.rig.meters {
+        let [l, r] = [&m.peak[0], &m.peak[1]].map(|p| f32::from_bits(p.swap(0, Relaxed)));
+        match levels.iter_mut().find(|x| x.0 == m.track) {
+            Some(x) => (x.1, x.2) = (x.1.max(l), x.2.max(r)),
+            None => levels.push((m.track, l, r)),
+        }
+    }
+    let tracks: Vec<_> = levels.into_iter().map(|(id, l, r)| json!({ "id": id, "peak": [db(l), db(r)] })).collect();
+    let problems: Vec<String> = pl.rig.out.failure().iter().chain(sh.problems.lock().unwrap_or_else(|p| p.into_inner()).iter()).map(|p| p.to_string()).collect();
     let (load, worst) = pl.load();
     let mut text = format!("Playing at beat {beat:.2} ({seconds:.1} s) through {}: {}", pl.device_text(), pl.summary());
-    if let Some(err) = &error {
-        text.push_str(&format!("\n{err}"));
+    for p in &problems {
+        text.push_str(&format!("\n{p}"));
     }
     Ok(Reply::new(
         text,
@@ -1646,8 +1912,7 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
             "dropouts": pl.dropouts(), "late_wakeups": pl.rig.out.stats().late_wakeups, "load_percent": load, "worst_step_percent": worst,
             "edits_taken_over": sh.swaps.load(Relaxed),
             "peak": [db(peak[0]), db(peak[1])], "tracks": tracks,
-            "recording": recording,
-            "error": error.map(|x| x.to_string()),
+            "recording": recording, "problems": problems,
         }),
     ))
 }
@@ -1657,10 +1922,13 @@ fn audio_output(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let changed = new != *e.output();
     if changed {
         new.save()?;
+        if new.device != e.output().device {
+            e.inputs_on = None; // this one was chosen, so its inputs are the ones to hear
+        }
         e.output = Some(new.clone());
     }
     let mut text = format!("Audio output{}: {}", if changed { " set" } else { "" }, new.text());
-    let asio = io::asio_drivers();
+    let asio = crate::devices::asio_drivers(e);
     text.push_str(&if asio.is_empty() { "\nASIO drivers installed: none".to_string() } else { format!("\nASIO drivers installed: {}", asio.join("; ")) });
     if changed && e.player.is_some() {
         text.push_str("\nPlayback keeps its current device until it is stopped and started again.");
@@ -1674,6 +1942,12 @@ impl Engine {
     pub(crate) fn output(&mut self) -> &OutputChoice {
         self.output.get_or_insert_with(OutputChoice::load)
     }
+}
+
+/// Tests elsewhere: the device that is open now, playing or not, to be pulled out.
+#[cfg(test)]
+pub(crate) fn stand_in(e: &Engine) -> Option<&io::Output> {
+    e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()).map(|r| &r.out)
 }
 
 #[cfg(test)]
@@ -1692,7 +1966,7 @@ mod tests {
 
     /// A saved project in a temp folder: two tracks of noise, a reverb and an echo.
     fn song(name: &str) -> (Engine, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("crucible-play-{name}-{}", std::process::id()));
+        let dir = crucible_diagnostics::test_folder(&format!("play-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -1723,15 +1997,26 @@ mod tests {
     }
 
     /// Stand in for the audio device: pull `frames` stereo frames through the callback in
-    /// uneven pieces, waiting for the feeder like a (very patient) driver would.
+    /// uneven pieces, waiting for the feeder like a (very patient) driver would: until it has made
+    /// every jump it was asked for, and has the sound from there.
     fn pull(s: &Session, cb: &mut io::OutputCallback, frames: usize) -> Vec<f32> {
         let mut out = Vec::with_capacity(frames * 2);
         let mut k = 0usize;
+        let ready = || {
+            let jumped = s.sh.jumps.load(Acquire) >= s.jump.get().0;
+            let tail = s.sh.ring.tail.load(Relaxed).max(s.sh.skip_to.load(Relaxed));
+            if jumped { s.sh.ring.head.load(Acquire).saturating_sub(tail) } else { 0 }
+        };
         while out.len() < frames * 2 {
             let n = ([333usize, 64, 480, 1][k % 4] * 2).min(frames * 2 - out.len());
             k += 1;
             let t0 = Instant::now();
-            while s.sh.ring.fill() < n && s.sh.ring.tail.load(Relaxed) >= s.sh.skip_to.load(Relaxed) {
+            while ready() < n {
+                // The driver comes and the jump is followed, which makes room behind it: with the
+                // queue full of what was before, the feeder has none (2026-12-23).
+                if s.sh.jumps.load(Acquire) != s.sh.seen.load(Acquire) {
+                    cb(&mut []);
+                }
                 assert!(t0.elapsed() < Duration::from_secs(10), "the feeder stopped feeding");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1870,17 +2155,95 @@ mod tests {
         let mut cb = s.callback();
         pull(&s, &mut cb, 2_000);
         s.seek(12_000);
-        let t0 = Instant::now();
-        while s.sh.skip_to.load(Relaxed) == 0 {
-            assert!(t0.elapsed() < Duration::from_secs(10));
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let mut one = vec![0.0f32; 2];
-        cb(&mut one); // the callback notices the jump and throws the queued sound away
+        assert_eq!(s.position(), 12_000, "where it goes, before the device has followed");
         let got = pull(&s, &mut cb, 1_000);
-        assert!(s.position() >= 13_000 && s.position() <= 13_001, "position {}", s.position());
+        assert_eq!(s.position(), 13_000);
         assert!(got.iter().any(|x| *x != 0.0));
+        // As a drag along the ruler sends them, one after the other: the last one counts.
+        for f in [5_000, 6_000, 7_000, 20_000] {
+            s.seek(f);
+        }
+        assert_eq!(s.position(), 20_000);
+        pull(&s, &mut cb, 500);
+        assert_eq!(s.position(), 20_500);
         assert_eq!(s.sh.underruns.load(Relaxed), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Stop the feeder where it is and empty its queue: the test queues the song itself from here on.
+    fn by_hand(s: &mut Session) {
+        let _ = s.tx.send(Msg::Quit);
+        s.wake();
+        s.feeder.take().unwrap().join().unwrap();
+        s.sh.ring.tail.store(s.sh.ring.head.load(Relaxed), Relaxed);
+    }
+
+    /// A jump made while the queue is empty (right after another one, before anything of it was
+    /// mixed) is followed too. Until 2026-12-22 the position then stayed at the first one's place
+    /// until the next jump or Stop, off by as much as the drag had moved.
+    #[test]
+    fn a_jump_with_nothing_queued_is_followed() {
+        let (e, dir) = song("close-jumps");
+        let mut s = Session::start(e.project(), 0, &e.sources).unwrap();
+        by_hand(&mut s);
+        let sh = &s.sh;
+        let (mut buf, mut burst) = ([0.0f32; 64], (0, Instant::now()));
+        for to in [1_000, 2_000, 500] {
+            sh.seek_frame.store(to, Relaxed);
+            sh.skip_to.store(sh.ring.head.load(Relaxed), Relaxed);
+            sh.jumps.fetch_add(1, Release);
+            assert_eq!(tape(sh, &mut buf, &mut burst), (to, 0));
+        }
+        assert_eq!(sh.underruns.load(Relaxed), 0, "an empty queue after a jump is no dropout");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Another tempo while the song plays: it goes on from the same beat, with the sound that is
+    /// there now. It used to go on from the same second, which is another bar.
+    #[test]
+    fn a_new_tempo_while_playing_stays_on_the_beat() {
+        let (mut e, dir) = song("tempo");
+        run(&mut e, "fx.remove One 1; fx.remove Two 1");
+        let mut s = Session::start(e.project(), 0, &e.sources).unwrap();
+        let mut cb = s.callback();
+        pull(&s, &mut cb, 9_600); // beat 0.4 at 120 BPM
+        run(&mut e, "project.tempo 60");
+        s.update(e.project(), &e.sources, None).unwrap();
+        assert_eq!(s.position(), 19_200, "beat 0.4 of a song half as fast");
+        let got = pull(&s, &mut cb, 12_000);
+        assert_eq!(s.position(), 31_200);
+        let want = export(&mut e, &dir, "slow.wav");
+        assert!(got[..] == want[2 * 19_200..2 * 31_200], "what is heard is the song from that beat on");
+        run(&mut e, "undo");
+        s.update(e.project(), &e.sources, None).unwrap();
+        assert_eq!(s.position(), 15_600, "and back with undo");
+        run(&mut e, "track.gain One -3");
+        s.update(e.project(), &e.sources, None).unwrap();
+        assert_eq!(s.jump.get().0, 2, "any other edit does not jump");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A clip's file goes away while the song plays (a stick pulled out, a share that is gone): that
+    /// clip is silent, the rest plays on, and the window learns which file it was. Until 2026-12-22
+    /// all of it fell silent.
+    #[test]
+    fn one_bad_file_silences_only_its_clip() {
+        let (mut e, dir) = song("bad-file");
+        let (two, gone) = e.project().clips.iter().find_map(|c| match &c.content {
+            Content::Audio { source, .. } if source.ends_with("b.wav") => Some((c.id, source.clone())),
+            _ => None,
+        }).unwrap();
+        let s = Session::start(e.project(), 0, &e.sources).unwrap();
+        std::fs::remove_file(dir.join("b.wav")).unwrap(); // its clip begins at frame 12,000
+        let mut cb = s.callback();
+        let got = pull(&s, &mut cb, 40_000);
+        let said = s.sh.problems.lock().unwrap().clone();
+        assert!(said.len() == 1 && said[0].code == Code::AudioMissing, "it is said, once: {said:?}");
+        assert!(!e.sources.there(&gone), "and the window will show the clip as missing");
+        assert_eq!(s.sh.underruns.load(Relaxed), 0);
+        run(&mut e, &format!("clip.remove {two}"));
+        let want = export(&mut e, &dir, "rest.wav");
+        assert!(got[..] == want[..2 * 40_000], "the rest of the song, sample for sample");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1934,7 +2297,7 @@ mod tests {
     /// A full-velocity key on the test instrument, as an RMS level.
     const KEY: f64 = 0.25 * std::f64::consts::FRAC_1_SQRT_2;
 
-    /// An engine with the test instrument on an instrument track named Keys (track id 1).
+    /// An engine with the test instrument on a track named Keys (track id 1).
     fn band() -> Engine {
         let synth = rack::test_synth();
         let mut e = Engine::new();
@@ -2043,7 +2406,7 @@ mod tests {
     #[test]
     fn an_instrument_moves_to_the_keyboards_mid_song_without_a_seam() {
         let mut e = band();
-        let dir = std::env::temp_dir().join(format!("crucible-play-handover-{}", std::process::id()));
+        let dir = crucible_diagnostics::test_folder("play-handover");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         run(&mut e, "clip.add Keys 0 4; note.add 1 60 0.25 3; note.add 1 64 0.5 0.5 --velocity 70; note.add 1 67 2.5 1 --velocity 90; track.gain Keys -3");
@@ -2118,7 +2481,7 @@ mod tests {
     }
 
     /// D-056, the setting: instruments played live mixed on several threads sound exactly as on
-    /// one. Two engines, the same keys on three instrument tracks, one callback with a crew.
+    /// one. Two engines, the same keys on three instruments, one callback with a crew.
     #[test]
     fn live_instruments_on_several_cores_sound_the_same() {
         let synth = rack::test_synth();
@@ -2162,7 +2525,7 @@ mod tests {
     #[test]
     fn clip_notes_play_as_the_export_writes_them() {
         let mut e = band();
-        let dir = std::env::temp_dir().join(format!("crucible-play-notes-{}", std::process::id()));
+        let dir = crucible_diagnostics::test_folder("play-notes");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         run(&mut e, "clip.add Keys 0.25 2; note.add 1 60 0 0.5; note.add 1 64 0.25 0.5 --velocity 64; note.add 1 67 1 0.75; track.gain Keys -3");
@@ -2214,7 +2577,7 @@ mod tests {
         assert_eq!(none.execute(&["transport.record".into()]).unwrap_err().code, Code::NothingToRecord, "nothing to record into without an instrument");
 
         let mut e = band();
-        let dir = std::env::temp_dir().join(format!("crucible-play-take-{}", std::process::id()));
+        let dir = crucible_diagnostics::test_folder("play-take");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let s = Session::start(e.project(), 0, &e.sources).unwrap();
@@ -2233,10 +2596,10 @@ mod tests {
         pull(&s, &mut d.cb, 2_400);
         run(&mut e, "instrument.note Keys 64 --velocity 80");
         pull(&s, &mut d.cb, 12_000); // still down when the take stops
-        crate::record::poll(&mut e, &d.stage.tap);
+        crate::record::poll(&mut e, &d.stage.tap, s.position());
         assert_eq!(e.take.as_ref().unwrap().presses(), 2);
         let at = s.position();
-        let lost = crate::record::close(&mut e, &d.stage.tap);
+        let lost = crate::record::close(&mut e, &d.stage.tap, at);
         let (text, data) = crate::record::finish(&mut e, at, lost).unwrap();
         assert!(text.contains("2 notes on Keys"), "{text}");
         assert_eq!(data["clips"].as_array().unwrap().len(), 1);
@@ -2267,13 +2630,540 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The keyboards move to another track in the middle of a take, and an instrument is taken
+    /// down (2026-12-22): each key stays on the track that heard it, and one held at that moment
+    /// ends there, as its sound did. Until then all of it went to whichever track the keyboards
+    /// played at Stop.
+    #[test]
+    fn a_take_stays_with_the_tracks_that_heard_it() {
+        let mut e = band();
+        run(&mut e, &format!("track.add Pad; instrument.set Pad \"{}\"; track.live Keys --only", rack::test_synth()));
+        let s = Session::start(e.project(), 0, &e.sources).unwrap();
+        let mut d = Desk::new(&e);
+        drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
+        let key = |e: &Engine, status: u8, pitch: u8| assert!(e.rack.keys.push(rack::Key { track: 0, source: 0, midi: crucible_plugin_host::Midi { offset: 0, status, a: pitch, b: 100 } }));
+        crate::record::begin(&mut e, &d.stage.tap, 0).unwrap();
+        key(&e, 0x90, 60);
+        pull(&s, &mut d.cb, 2_400);
+        // The command itself is a visit; without a device open the test makes it.
+        run(&mut e, "track.live Pad --only");
+        crate::record::poll(&mut e, &d.stage.tap, s.position());
+        d.restage(&e);
+        key(&e, 0x80, 60);
+        key(&e, 0x90, 64);
+        pull(&s, &mut d.cb, 2_400);
+        key(&e, 0x80, 64);
+        pull(&s, &mut d.cb, 2_400);
+        run(&mut e, "instrument.clear Keys");
+        let at = s.position();
+        let lost = crate::record::close(&mut e, &d.stage.tap, at);
+        assert_eq!(e.take.as_ref().unwrap().presses(), 2);
+        let (text, _) = crate::record::finish(&mut e, at, lost).unwrap();
+        let fr = |frames: i64| frames * 400; // ticks, at 120 BPM and 48 kHz
+        let mut got = Vec::new();
+        for c in &e.project().clips {
+            let Content::Midi { notes } = &c.content else { panic!("a MIDI clip") };
+            got.extend(notes.iter().map(|n| (c.track, n.pitch, n.start, n.length)));
+        }
+        assert_eq!(got, [(1, 60, 0, fr(2_400)), (2, 64, fr(2_400), fr(2_400))], "{text}");
+        // However many tracks heard it, a take is one undo step.
+        run(&mut e, "undo");
+        assert!(e.project().clips.is_empty());
+        run(&mut e, "redo");
+        assert_eq!(e.project().clips.len(), 2);
+        drop(s);
+        e.close();
+    }
+
+    /// A key let go at a moment when the mixing thread has fallen behind and the queue is empty ends
+    /// its note there. Until 2026-12-22 such a key was not noted: its note lasted to the end of the take.
+    #[test]
+    fn a_take_hears_keys_while_the_queue_is_empty() {
+        let mut e = band();
+        let mut s = Session::start(e.project(), 0, &e.sources).unwrap();
+        by_hand(&mut s);
+        let mut d = Desk::new(&e);
+        drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
+        let on = |d: &mut Desk, frames: usize| {
+            s.sh.ring.push(&vec![0.0; 2 * frames]);
+            d.hear(frames);
+        };
+        crate::record::begin(&mut e, &d.stage.tap, 0).unwrap();
+        run(&mut e, "instrument.note Keys 60 --velocity 100");
+        on(&mut d, 2_400);
+        run(&mut e, "instrument.note Keys 60 --off");
+        d.hear(480); // the queue is empty: silence from the song, the keys go on
+        on(&mut d, 4_800);
+        let at = s.position();
+        assert_eq!(at, 7_200);
+        let lost = crate::record::close(&mut e, &d.stage.tap, at);
+        crate::record::finish(&mut e, at, lost).unwrap();
+        let Content::Midi { notes } = &e.project().clips[0].content else { panic!("a MIDI clip") };
+        assert_eq!(notes.iter().map(|n| (n.start, n.length)).collect::<Vec<_>>(), [(0, 2_400 * 400)]);
+        drop(s);
+        e.close();
+    }
+
+    /// An export has the instruments to itself; keys let go meanwhile are heard by nobody, and one
+    /// that ends in the middle of a note leaves the plugin holding it. Neither rings on afterwards.
+    #[test]
+    fn nothing_rings_on_after_an_export() {
+        let mut e = band();
+        let mut d = Desk::new(&e);
+        run(&mut e, "instrument.note Keys 60");
+        assert!(rms(&d.hear(960)) > 0.01);
+        d.stage.paused.store(true, Relaxed);
+        run(&mut e, "instrument.note Keys 60 --off");
+        assert_eq!(rms(&d.hear(960)), 0.0, "silent while the export has the instrument");
+        d.stage.paused.store(false, Relaxed);
+        assert_eq!(rms(&d.hear(4_800)), 0.0, "the key is up, though nobody heard it");
+        drop(d);
+
+        let dir = crucible_diagnostics::test_folder("play-cut");
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&mut e, "clip.add Keys 0 8; note.add 1 60 0 8");
+        run(&mut e, &format!("project.export \"{}\" --end 1 --replace", dir.join("cut.wav").display().to_string().replace('\\', "/")));
+        assert_eq!(rms(&Desk::new(&e).hear(4_800)), 0.0, "the note the export was cut in");
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// However the keyboards leave an instrument, nothing sounds on: not the keys they hold, on
+    /// whatever channel, nor what their pedal holds. Until 2026-12-22 a pedal down while the
+    /// keyboards moved to another track rang for ever, and so did a key held on an unplugged one.
+    #[test]
+    fn nothing_rings_on_when_the_keyboards_go() {
+        let mut e = band();
+        let mut d = Desk::new(&e);
+        let send = |e: &Engine, status: u8, a: u8, b: u8| assert!(e.rack.keys.push(rack::Key { track: 0, source: 0, midi: crucible_plugin_host::Midi { offset: 0, status, a, b } }));
+        // A key and another under the pedal, both on channel 3.
+        let play = |e: &Engine, d: &mut Desk| {
+            send(e, 0xB2, 64, 127);
+            send(e, 0x92, 60, 127);
+            send(e, 0x92, 64, 127);
+            send(e, 0x82, 60, 0);
+            let x = rms(&d.hear(4_800));
+            assert!(x > KEY, "both sound: {x}");
+        };
+        play(&e, &mut d);
+        run(&mut e, "track.live Keys off");
+        d.restage(&e);
+        assert_eq!(rms(&d.hear(4_800)), 0.0, "taken off the track");
+        run(&mut e, "track.live Keys on");
+        d.restage(&e);
+        d.hear(64);
+        play(&e, &mut d);
+        rack::let_go(&e.rack.keys, 0);
+        assert_eq!(rms(&d.hear(4_800)), 0.0, "unplugged");
+        // The window's test note lets go of itself.
+        run(&mut e, "instrument.note Keys 72 --seconds 0.05");
+        assert!(rms(&d.hear(960)) > 0.01);
+        until("the note ends by itself", || rms(&d.hear(960)) == 0.0);
+        e.close();
+    }
+
+    /// Wait until something is so, for at most ten seconds.
+    fn until(what: &str, mut so: impl FnMut() -> bool) {
+        let t0 = Instant::now();
+        while !so() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The interface is pulled out while the song plays: it stops, and says why to whichever status
+    /// the window asks for first. (It asks for the instruments' and the inputs' as well, and until
+    /// 2026-12-22 the reason was lost when one of those came first.) A take keeps what was played.
+    #[test]
+    fn a_device_pulled_out_is_told_once_and_the_take_is_kept() {
+        for first in ["instrument.status", "input.status", "transport.status", "transport.play", "transport.stop"] {
+            let mut e = band();
+            run(&mut e, "transport.record");
+            run(&mut e, "instrument.note Keys 60 --velocity 90");
+            until("the key is heard", || {
+                run(&mut e, "transport.status");
+                e.take.as_ref().unwrap().presses() == 1
+            });
+            stand_in(&e).unwrap().pull_out();
+            let r = run(&mut e, first);
+            let said = if first.starts_with("transport") { r } else { run(&mut e, "transport.status") };
+            let told = format!("{}{}", said.text, said.data);
+            assert!(told.contains("1 note on Keys"), "{first}: {told}");
+            assert!(first == "transport.stop" || told.contains("pulled out"), "{first}: {told}");
+            assert!(e.take.is_none(), "{first}: the take has ended");
+            assert_eq!(e.project().clips.len(), 1, "{first}: and is kept");
+            run(&mut e, "transport.stop");
+            assert_eq!(run(&mut e, "transport.status").data["stopped_because"], serde_json::Value::Null, "{first}: said once");
+            e.close();
+        }
+    }
+
+    /// Between songs the instruments and inputs have the device. Pulled out, they say why they are
+    /// silent; Play says so too; plugged in again, they are back by themselves.
+    #[test]
+    fn a_device_comes_back_when_it_is_plugged_in_again() {
+        let mut e = band();
+        e.plugged = true;
+        run(&mut e, "track.source Keys 1-2");
+        assert!(e.standby.is_some());
+        let open = |e: &mut Engine| run(e, "input.status").data["trouble"].is_null();
+        assert!(open(&mut e));
+        stand_in(&e).unwrap().pull_out();
+        io::stand_in::plug(None);
+        assert!(!open(&mut e) && e.standby.is_none());
+        assert_eq!(e.execute(&["transport.play".into()]).unwrap_err().code, Code::NoOutputDevice);
+        assert!(e.player.is_none() && !open(&mut e));
+        io::stand_in::plug(Some(io::stand_in::NAME));
+        assert!(open(&mut e) && e.standby.is_some(), "back");
+        run(&mut e, "transport.play");
+        assert_eq!(run(&mut e, "transport.status").data["playing"], true);
+        run(&mut e, "transport.stop");
+        e.close();
+    }
+
+    /// When the device the instruments have was opened: another moment, another opening.
+    fn opened(e: &Engine) -> Instant {
+        e.standby.as_ref().expect("the instruments have a device").opened
+    }
+
+    /// A driver that is reset (another buffer size in its own panel) stops, is there all the time, and
+    /// Windows says nothing. And an interface switched on after the project was opened is found.
+    /// Until 2026-12-23 both stayed silent until the next Play.
+    #[test]
+    fn a_device_is_tried_again_without_being_asked() {
+        let mut e = band();
+        e.plugged = true;
+        run(&mut e, "clip.add Keys 8 1");
+        let first = opened(&e);
+        stand_in(&e).unwrap().pull_out();
+        run(&mut e, "instrument.status");
+        assert!(e.standby.is_none(), "it is let go");
+        until("it is tried again in a moment", || {
+            run(&mut e, "instrument.status");
+            e.standby.is_some()
+        });
+        assert!(opened(&e) > first);
+        // What Windows reports because a device was opened is no reason to open it again.
+        let second = opened(&e);
+        io::stand_in::stir();
+        run(&mut e, "instrument.status");
+        assert_eq!(opened(&e), second);
+        // Not there when it was wanted, and switched on later.
+        stand_in(&e).unwrap().pull_out();
+        io::stand_in::plug(None);
+        run(&mut e, "instrument.status; clip.add Keys 9 1");
+        assert!(e.standby.is_none() && e.rack.silent.is_some());
+        io::stand_in::plug(Some(io::stand_in::NAME));
+        run(&mut e, "instrument.status");
+        assert!(e.standby.is_some() && e.rack.silent.is_none());
+        e.close();
+    }
+
+    /// Inputs that would not open (another program has them, Windows runs them at another rate) are
+    /// tried again when the devices change, when the input is chosen again, and at Play. Until
+    /// 2026-12-23 never, though the message says what to set right in Windows.
+    #[test]
+    fn inputs_that_would_not_open_are_tried_again() {
+        let mut e = Engine::new();
+        e.plugged = true;
+        io::stand_in::plug(Some(io::stand_in::NO_INPUTS));
+        run(&mut e, "project.new Band --discard; track.add Guitar --input 1");
+        let status = |e: &mut Engine| run(e, "input.status").data;
+        let s = status(&mut e);
+        assert!(s["open"] == false && s["trouble"].as_str().unwrap().contains("another program"), "{s}");
+        let first = opened(&e);
+        io::stand_in::stir();
+        status(&mut e);
+        assert_eq!(opened(&e), first, "nothing has changed");
+        run(&mut e, "track.source Guitar 1");
+        status(&mut e);
+        assert!(opened(&e) > first, "chosen again");
+        io::stand_in::plug(Some(io::stand_in::NAME));
+        let s = status(&mut e);
+        assert!(s["open"] == true && s["trouble"].is_null(), "{s}");
+        e.close();
+    }
+
+    /// The interface is pulled out, and the system's default is now the laptop: its speakers play, but
+    /// its microphone is not opened in the interface's place, as that howls. Chosen by hand it is. And
+    /// when the interface is back, so is everything. (Until 2026-12-23 the microphone was opened, and
+    /// Crucible stayed on the laptop.)
+    #[test]
+    fn a_laptops_microphone_does_not_stand_in_for_the_interface() {
+        const LAPTOP: &str = "Laptop Speakers";
+        let mut e = band();
+        e.plugged = true;
+        run(&mut e, "track.add Guitar --input 1");
+        let now = |e: &mut Engine| {
+            let s = run(e, "input.status").data;
+            (stand_in(e).map(|o| o.info().device.clone()).unwrap_or_default(), s["open"] == true, s["trouble"].as_str().unwrap_or("").to_string())
+        };
+        assert_eq!(now(&mut e), (io::stand_in::NAME.into(), true, String::new()));
+        let pull = |e: &Engine, instead: &str| {
+            stand_in(e).unwrap().pull_out();
+            io::stand_in::plug(Some(instead));
+        };
+        pull(&e, LAPTOP);
+        let (on, open, why) = now(&mut e);
+        assert!(on == LAPTOP && !open && why.contains(io::stand_in::NAME) && why.contains("howls"), "{on} {open} {why}");
+        run(&mut e, "transport.play");
+        assert!(!now(&mut e).1, "nor by Play");
+        run(&mut e, "transport.stop");
+        // Back in its socket, it is the default again, and nobody pulls the laptop's speakers out.
+        io::stand_in::plug(Some(io::stand_in::NAME));
+        assert_eq!(now(&mut e), (io::stand_in::NAME.into(), true, String::new()));
+        pull(&e, LAPTOP);
+        assert!(!now(&mut e).1);
+        run(&mut e, "track.source Guitar 1");
+        assert_eq!(now(&mut e), (LAPTOP.into(), true, String::new()), "his word");
+        e.close();
+    }
+
+    /// Notes held when the device goes away are let go when it is back: until 2026-12-23 the plugin
+    /// was never told, and they sounded for ever. The same when the song starts or stops under them.
+    #[test]
+    fn nothing_held_outlives_the_device_or_the_run() {
+        let mut e = band();
+        e.plugged = true;
+        run(&mut e, "clip.add Keys 0 64; note.add 1 72 0 64; track.gain Keys -1");
+        let send = |e: &Engine, status: u8, a: u8, b: u8| assert!(e.rack.keys.push(rack::Key { track: 0, source: 0, midi: crucible_plugin_host::Midi { offset: 0, status, a, b } }));
+        let loud = |e: &mut Engine| {
+            let line = if e.player.is_some() { "transport.status" } else { "instrument.status" };
+            run(e, line).data["peak"][0].as_f64().is_some_and(|db| db > -60.0)
+        };
+        let quiet = |e: &mut Engine, what: &str| {
+            let mut since = Instant::now();
+            until(what, || {
+                if loud(e) {
+                    since = Instant::now();
+                }
+                since.elapsed() > Duration::from_millis(60)
+            });
+        };
+        // A key, and another that the pedal holds.
+        let hold = |e: &mut Engine| {
+            send(e, 0xB1, 64, 127);
+            send(e, 0x91, 60, 127);
+            send(e, 0x91, 64, 127);
+            send(e, 0x81, 60, 0);
+            until("they sound", || loud(e));
+        };
+        quiet(&mut e, "nothing is played yet");
+        hold(&mut e);
+        stand_in(&e).unwrap().pull_out();
+        until("the device is back", || {
+            run(&mut e, "instrument.status");
+            e.standby.is_some()
+        });
+        quiet(&mut e, "keys and pedal are up");
+        // The same with the clip's note, held on a track that the keyboards play.
+        run(&mut e, "transport.play");
+        until("the clip sounds", || loud(&mut e));
+        stand_in(&e).unwrap().pull_out();
+        until("the device is back", || {
+            run(&mut e, "instrument.status");
+            e.standby.is_some()
+        });
+        quiet(&mut e, "the clip's note is up");
+        // A test note on a track the keyboards do not play, with the song started before its end: the
+        // instrument changes hands under it.
+        run(&mut e, "clip.remove 1; track.live Keys off; instrument.note Keys 69 --velocity 127");
+        until("the test note sounds", || loud(&mut e));
+        run(&mut e, "clip.add Keys 100 1; transport.play");
+        quiet(&mut e, "it is up");
+        // And one while the song plays, which was not heard at all.
+        run(&mut e, "instrument.note Keys 69 --velocity 127 --seconds 0.05");
+        until("the test note sounds during the song", || loud(&mut e));
+        quiet(&mut e, "and ends");
+        run(&mut e, "transport.stop");
+        quiet(&mut e, "nothing is left after Stop");
+        e.close();
+    }
+
+    /// A key let go while the plugin is busy with its settings (a save) waits for its next block. An
+    /// edit just then brings a new mixer, and until 2026-12-23 the key was lost with the old one.
+    #[test]
+    fn a_key_let_go_while_the_plugin_is_busy_survives_an_edit() {
+        let mut e = band();
+        let mut d = Desk::new(&e);
+        run(&mut e, "instrument.note Keys 69 --velocity 127");
+        assert!(rms(&d.hear(4_800)) > KEY / 2.0);
+        let (held, (tx, rx)) = (rack::test_instance(&e, 1), mpsc::channel());
+        let holder = std::thread::spawn(move || held.hold_for_test(Duration::from_millis(100), tx));
+        rx.recv().unwrap();
+        run(&mut e, "instrument.note Keys 69 --off");
+        assert_eq!(rms(&d.hear(64)), 0.0, "the plugin is busy");
+        d.restage(&e);
+        assert_eq!(rms(&d.hear(64)), 0.0, "and still is when the new mixer comes");
+        holder.join().unwrap();
+        assert_eq!(rms(&d.hear(4_800)), 0.0, "the key is up");
+        e.close();
+    }
+
+    /// Removed and chosen again on a track that changed hands during the song, an instrument plays at
+    /// once. Until 2026-12-23 it was silent up to the place in the song where that had happened.
+    #[test]
+    fn an_instrument_put_back_on_a_track_that_changed_hands_plays_at_once() {
+        let synth = rack::test_synth();
+        let mut e = band();
+        run(&mut e, "clip.add Keys 0 400; track.live Keys off; transport.play --from 120; track.live Keys on");
+        let handed_over = |e: &Engine| e.player.as_ref().unwrap().session.split.as_ref().unwrap().handovers.first().is_some_and(|h| h.1.load(Relaxed) != u64::MAX);
+        until("the track changes hands a minute into the song", || handed_over(&e));
+        run(&mut e, &format!("instrument.clear Keys; transport.seek 0; instrument.set Keys \"{synth}\"; instrument.note Keys 69 --velocity 127"));
+        until("it is heard", || run(&mut e, "transport.status").data["tracks"].as_array().unwrap().iter().any(|t| t["peak"][0].as_f64().is_some_and(|db| db > -60.0)));
+        e.close();
+    }
+
+    /// A track with clips of audio and an input is mixed in two places. Its meter shows the louder of
+    /// the two; until 2026-12-23 the input's silence hid the clip.
+    #[test]
+    fn one_track_has_one_level() {
+        let (mut e, dir) = song("one-level");
+        run(&mut e, "track.source One 2; track.mute Two; transport.play");
+        until("the clip shows on the meter", || {
+            let s = run(&mut e, "transport.status").data;
+            let mine: Vec<_> = s["tracks"].as_array().unwrap().iter().filter(|t| t["id"] == 1).collect();
+            assert!(mine.len() < 2, "{s}");
+            mine.first().is_some_and(|t| t["peak"][0].as_f64().is_some_and(|db| db > -40.0))
+        });
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every file that playback has to do without is named. (Until 2026-12-23 the first alone, and the
+    /// next one only at the next Play.)
+    #[test]
+    fn every_bad_file_is_named() {
+        let (mut e, dir) = song("bad-files");
+        for f in ["a.wav", "b.wav"] {
+            let spec = hound::WavSpec { channels: 2, sample_rate: 44_100, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
+            let mut w = hound::WavWriter::create(dir.join(f), spec).unwrap();
+            (0..60_000).for_each(|_| w.write_sample(0).unwrap());
+            w.finalize().unwrap();
+        }
+        run(&mut e, "transport.play");
+        let said = run(&mut e, "transport.status").data["problems"].clone();
+        let said: Vec<&str> = said.as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+        assert!(said.len() == 2 && said.iter().all(|p| p.starts_with("E5028")) && said[0].contains("a.wav") && said[1].contains("b.wav"), "{said:?}");
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An export begins with the song, not with what an instrument still sounded of from before it.
+    /// (Until 2026-12-23 a key held down was in the first moments of the file.)
+    #[test]
+    fn an_export_begins_with_the_song() {
+        let mut e = band();
+        let dir = crucible_diagnostics::test_folder("play-export-start");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&mut e, "clip.add Keys 0 4; note.add 1 60 1 1");
+        let want = export(&mut e, &dir, "want.wav");
+        let mut d = Desk::new(&e);
+        run(&mut e, "instrument.note Keys 69 --velocity 127; instrument.note Keys 2 --velocity 127");
+        assert!(rms(&d.hear(4_800)) > KEY / 2.0);
+        run(&mut e, "instrument.note Keys 2 --off"); // the bottom octave rings on
+        d.hear(64);
+        let got = export(&mut e, &dir, "got.wav");
+        let most = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(got.len() == want.len() && most < 1.6e-5, "the same as with nothing held, to -96 dBFS: {most}, {} and {} samples", got.len(), want.len());
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Shared mode: the inputs are a stream of their own and can stop alone. The track fell silent
+    /// and nothing said why; now it does, and they are opened again at the next device change or Play.
+    #[test]
+    fn inputs_that_stop_alone_are_noticed_and_opened_again() {
+        let mut e = Engine::new();
+        e.plugged = true;
+        run(&mut e, "project.new Band --discard; track.add Guitar --input 1");
+        let status = |e: &mut Engine| run(e, "input.status").data;
+        // What the driver calls its inputs, and which of them has a signal (the stand-in: the first).
+        assert_eq!(status(&mut e)["names"], json!(io::stand_in::INPUTS));
+        until("the tone comes in", || !status(&mut e)["levels"][0].is_null());
+        assert!(status(&mut e)["levels"][1].is_null(), "nothing is plugged into the second");
+        let lose = |e: &Engine| e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()).unwrap().stage.capture.as_ref().unwrap().lose();
+        lose(&e);
+        let s = status(&mut e);
+        assert!(s["open"] == false && s["trouble"].as_str().unwrap().contains("stopped by themselves"), "{s}");
+        until("they are opened again in a moment", || status(&mut e)["open"] == true);
+        lose(&e);
+        run(&mut e, "transport.play");
+        assert!(status(&mut e)["trouble"].is_null(), "Play opens them again too");
+        e.close();
+    }
+
+    /// From a window, waiting for the end of the song would hold everything, Stop included.
+    #[test]
+    fn a_window_never_waits_for_the_song() {
+        let mut e = Engine::new();
+        e.rack.owner = Some(1);
+        let wait = ["transport.play".into(), "--wait".into()];
+        assert_eq!(e.execute(&wait).unwrap_err().code, Code::BadArgument);
+        assert!(e.player.is_none());
+        e.close();
+    }
+
+    /// A take is timed by the song's clock and belongs to its project (E5030, 2026-12-22). Until
+    /// then a new tempo stretched what was already played, a jump piled it up at one place, and
+    /// opening another project put the take into that one.
+    #[test]
+    fn nothing_moves_under_a_take() {
+        let mut e = band();
+        run(&mut e, "project.tempo 100; track.add Other");
+        let d = Desk::new(&e);
+        crate::record::begin(&mut e, &d.stage.tap, 0).unwrap();
+        let tries = |e: &mut Engine, line: &str| e.execute(&crate::command::split_statements(line).unwrap()[0]).map_err(|err| err.code);
+        run(&mut e, "undo"); // the track: nothing to do with the clock
+        for line in ["project.tempo 90", "project.rate 96000", "undo", "transport.seek 4", "transport.play --from 4", "transport.play --wait", "project.new", "project.open nowhere", "project.export nowhere.wav"] {
+            assert_eq!(tries(&mut e, line).err(), Some(Code::WhileRecording), "{line}");
+        }
+        assert_eq!(e.project().tempo_bpm, 100.0);
+        run(&mut e, "redo; track.gain Keys -3; transport.play"); // anything else is fine
+        run(&mut e, "transport.stop");
+        run(&mut e, "project.tempo 90; undo; undo");
+        // Dropped on the person's word, the take goes with its project and never into the next.
+        crate::record::begin(&mut e, &d.stage.tap, 0).unwrap();
+        run(&mut e, "project.new Next --discard");
+        assert!(e.take.is_none());
+        let r = e.execute(&["transport.stop".into()]).unwrap();
+        assert!(r.data["recorded"].is_null() && e.project().clips.is_empty(), "{}", r.text);
+        e.close();
+    }
+
+    /// D-060: one track hears an input and has an instrument, and both are heard (2026-12-22: the
+    /// instrument's sound used to replace the guitar's).
+    #[test]
+    fn an_instrument_and_an_input_on_one_track_both_sound() {
+        let mut e = band();
+        run(&mut e, "track.source Keys 1");
+        let cap = io::Capture::new();
+        cap.open_as(1, true);
+        let mut d = Desk::with_input(&e, cap.clone());
+        let n = 480;
+        let guitar: Vec<f32> = (0..n).map(|j| (j as f32 * 0.05).sin() * 0.125).collect();
+        let call = |d: &mut Desk| {
+            cap.push(&guitar, 1);
+            let mut buf = vec![9.0f32; 2 * n];
+            (d.cb)(&mut buf);
+            buf.iter().step_by(2).copied().collect::<Vec<f32>>()
+        };
+        assert_eq!(call(&mut d), guitar, "the guitar alone");
+        run(&mut e, "instrument.note Keys 69 --velocity 127");
+        let both = call(&mut d);
+        let keys: Vec<f32> = both.iter().zip(&guitar).map(|(b, g)| b - g).collect();
+        assert!((rms(&keys) - KEY).abs() < 0.02, "the key under the guitar: {}", rms(&keys));
+        e.close();
+    }
+
     /// Q23 (2026-11-28): a whole-song export does not cut an instrument that is still ringing
     /// two seconds after its last note. It plays on until the sound is gone; one that never
     /// stops is cut after a minute, and says so.
     #[test]
     fn an_export_lets_an_instrument_ring_out() {
         let mut e = band();
-        let dir = std::env::temp_dir().join(format!("crucible-play-ring-{}", std::process::id()));
+        let dir = crucible_diagnostics::test_folder("play-ring");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let out = |name: &str| format!("\"{}\"", dir.join(name).display().to_string().replace('\\', "/"));
@@ -2305,7 +3195,7 @@ mod tests {
     #[test]
     fn an_instrument_keeps_its_settings_through_save_open_and_undo() {
         let mut e = band();
-        let dir = std::env::temp_dir().join(format!("crucible-play-state-{}", std::process::id()));
+        let dir = crucible_diagnostics::test_folder("play-state");
         let _ = std::fs::remove_dir_all(&dir);
         let q = |p: PathBuf| format!("\"{}\"", p.display().to_string().replace('\\', "/"));
         // Half level: the one setting the test instrument has. Its saved form is those 8 bytes.
@@ -2498,8 +3388,8 @@ mod tests {
         e.close();
     }
 
-    /// D-057, as he asked on 2026-12-05: an input track is an audio track that hears input 1 from
-    /// the start, with no switch to press; "none" stops it; an instrument track takes no input; the
+    /// D-057, as he asked on 2026-12-05: "+ Input" makes a track that hears input 1 from
+    /// the start, with no switch to press; "none" stops it; any track takes an input (D-060); the
     /// choice is saved with the project and comes back with undo.
     #[test]
     fn an_input_track_hears_its_input_from_the_start() {
@@ -2509,8 +3399,7 @@ mod tests {
         assert_eq!((t.name.as_str(), t.sound_in.as_slice()), ("Input 1", &[1u16][..]));
         assert!(listening(&e), "heard at once");
         let bad = |e: &mut Engine, line: &str| e.execute(&crate::command::split_statements(line).unwrap()[0]).unwrap_err();
-        assert_eq!(bad(&mut e, "track.add --kind instrument --input 1").code, Code::BadArgument);
-        assert_eq!(bad(&mut e, "track.source Keys 1").code, Code::BadArgument);
+        run(&mut e, "track.source Keys 1; undo");
         assert_eq!(bad(&mut e, "track.source #1 0-9-9").code, Code::BadArgument);
         run(&mut e, "track.source #1 none");
         assert!(e.project().tracks[0].sound_in.is_empty() && !listening(&e), "none: not heard");

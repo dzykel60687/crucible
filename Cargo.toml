@@ -11,7 +11,8 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# `float_roundtrip`: a number read back is the number written, to the last bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 cpal = "0.18"
 midir = "0.11"
 vst3-host = { version = "0.11", default-features = false }
