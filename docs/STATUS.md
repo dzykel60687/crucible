@@ -7,7 +7,9 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **Released: 0.0.15** (2026-12-30, at his word "Release to github"), six areas built and tested on 2026-12-28 and 29.
+- **Released: 0.0.15** on GitHub (`v0.0.15`, pre-release, 2026-12-30, commit `8e97530`; window test 330 of 330 on the
+  release build, download hash matched, SHA-256 `20b7a18a7c3f...`), at his word "Release to github". Six areas, built
+  and tested on 2026-12-28 and 29.
   Project format 12: 0.0.14 cannot open what this version saves.
   - **D-062, the window fits every size; interface size.** From his first look at 0.0.14.
   - **D-063, the deep dive:** over a hundred faults that users of other DAWs meet, looked for here and repaired:
