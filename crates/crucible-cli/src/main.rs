@@ -50,7 +50,7 @@ const MAX_SCRIPT_DEPTH: u8 = 8;
 const REPORT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 fn main() {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
 
     // The probe child must do as little as possible before loading the plugin. It reports a
     // native crash on stderr, which the parent collects.
@@ -114,7 +114,14 @@ fn main() {
     });
     // Plugins are taken down and the audio device released before the log is finished.
     cli.engine.close();
-    std::process::exit(diag::finish(result));
+    crucible_plugin_host::instance::goodbye();
+    let code = diag::finish(result);
+    if crucible_plugin_host::module_loader::any() {
+        // Without the clean-up of plugins' files that are still loaded: it can hang or crash.
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        diag::end_now(code);
+    }
+    std::process::exit(code);
 }
 
 fn alias(c: &str) -> &str {
@@ -574,7 +581,7 @@ fn report(_: &mut Cli, a: &Args) -> Result<Reply, DawError> {
     if let Err(e) = std::fs::write(&path, &out) {
         diag::info(format!("could not write the report to {}: {e}", path.display()));
         let fallbacks = [diag::report_dir(), diag::data_dir()];
-        let mut written = Err(DawError::new(Code::FileWrite, format!("{}: {e}", path.display())));
+        let mut written = Err(DawError::new(Code::FileWrite, format!("{}: {}", path.display(), diag::files::why(&path, &e))));
         for folder in fallbacks.into_iter().flatten() {
             path = folder.join(&name);
             match std::fs::write(&path, &out) {
@@ -582,7 +589,7 @@ fn report(_: &mut Cli, a: &Args) -> Result<Reply, DawError> {
                     written = Ok(());
                     break;
                 }
-                Err(e) => written = Err(DawError::new(Code::FileWrite, format!("{}: {e}", path.display()))),
+                Err(e) => written = Err(DawError::new(Code::FileWrite, format!("{}: {}", path.display(), diag::files::why(&path, &e)))),
             }
         }
         written?;

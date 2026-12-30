@@ -1,5 +1,5 @@
 //! What an ASIO driver calls its inputs ("In 1", "Loopback 2", "ADAT 5"), for the input menu
-//! (Dzyan, 2026-12-22: "detect the physical input name on an input").
+//! (Dzyan, 2026-12-22: "detect the physical input name on an input"), and which drivers there are.
 //!
 //! cpal knows these names and does not pass them on (its issue 879; a change meant for cpal 0.19 is
 //! open, and this file goes when that ships). The ASIO SDK is already in the program through cpal, so
@@ -26,6 +26,27 @@ unsafe extern "C" {
     // The SDK is C++, so this is the function's C++ name.
     #[link_name = "\u{1}?ASIOGetChannelInfo@@YAJPEAUASIOChannelInfo@@@Z"]
     fn asio_get_channel_info(info: *mut ChannelInfo) -> c_long;
+    // asio-sys's own C function around the SDK's driver list.
+    fn get_driver_names(names: *mut *mut c_char, most: c_long) -> c_long;
+}
+
+/// The installed ASIO drivers, by the names and in the order cpal has them: the SDK reads both from
+/// the registry (HKLM\SOFTWARE\ASIO) and loads none. cpal lists them by loading every one in turn, and
+/// until 2026-12-28 so did Crucible, at every look at the Audio page: a stray one that crashes or
+/// hangs took it along.
+pub(crate) fn driver_names() -> Vec<String> {
+    const MOST: usize = 100;
+    // On a thread of its own: the SDK sets COM up on the one that asks, its own way.
+    std::thread::spawn(|| {
+        let mut names = vec![[0 as c_char; 32]; MOST];
+        let mut at: Vec<*mut c_char> = names.iter_mut().map(|n| n.as_mut_ptr()).collect();
+        // SAFETY: `MOST` places of 32 characters each, which is what the SDK is written for (and what
+        // asio-sys gives it); it fills in as many as it returns.
+        let n = unsafe { get_driver_names(at.as_mut_ptr(), MOST as c_long) };
+        names[..(n.max(0) as usize).min(MOST)].iter().map(text).collect()
+    })
+    .join()
+    .unwrap_or_default()
 }
 
 /// `ASE_OK` and `ASE_SUCCESS`: drivers answer with either.
@@ -61,6 +82,7 @@ mod tests {
     /// The SDK's function is really the one called: with no driver loaded it says so.
     #[test]
     fn no_driver_no_names() {
+        let _ = driver_names(); // whatever is installed here: it is asked, and nothing is loaded
         assert!(input_names(2).is_empty());
         assert!(input_names(0).is_empty());
     }

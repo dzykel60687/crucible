@@ -73,14 +73,15 @@ before M0 has passed.
 ## M2. Engine core
 
 - [ ] Workspace and crates as laid out in `02-architecture.md`.
-- [ ] Transport: play, stop, locate, loop. *Play, stop and locate built 2026-11-23 at Dzyan's
+- [x] Transport: play, stop, locate, loop. *Play, stop and locate built 2026-11-23 at Dzyan's
   request, before M0 passed (D-034): `transport.*` commands, the window's play button, playhead
-  and meters. Loop not yet.*
+  and meters. Loop: 2026-12-29 (D-065).*
 - [ ] Audio tracks: import, play, record, with latency-compensated recording. *Import built
-  2026-11-22 (WAV copied, MP3 and FLAC decoded once; other rates refused). Play and record not yet.*
+  2026-11-22, playback 2026-11-23 (D-034). Files are used where they are (D-049), other rates converted on
+  request (D-039); AIFF, M4A, OGG and MIDI files since 2026-12-29 (D-066). Recording sound not yet (Q19).*
 - [ ] Mixing: gain, pan, mute, solo, master. *Built in the offline render 2026-11-22 and tested
   (D-030 pan law); live playback calls the same `render` since 2026-11-23 and matches the export bit for bit.*
-- [ ] Metronome and tempo.
+- [x] Metronome and tempo. *2026-12-29, with one bar of count-in (D-065).*
 - [ ] Offline render to WAV through the same render path as playback. *Offline half built
   2026-11-22: `project.export`, 16/24/32f, streaming, 420x real time on the dev laptop. Playback
   must call the same `render`.*
@@ -92,17 +93,19 @@ before M0 has passed.
 
 - [ ] MIDI tracks, recording from all inputs, playback. *Built 2026-11-27 (D-044): clips' notes
   play through the track's instrument, keyboards play it live (all of them, or one keyboard or
-  channel per track). Recording what is played into a clip: not yet.*
+  channel per track). What is played is recorded into a clip since 2026-11-28 (D-047), after a bar of count-in
+  since 2026-12-29 (D-065). Not yet: pitch bend and wheel.*
 - [ ] VST3 instruments in the render graph, with state saved in the project. *Built 2026-11-27
   at Dzyan's request, before M0 (D-044). Not yet heard with a real plugin.*
-- [ ] A basic piano roll: add, move, resize, delete notes, velocity.
+- [x] A basic piano roll: add, move, resize, delete notes, velocity. *Several notes at once, copy and paste, zoom,
+  scroll and hearing a note since 2026-12-29 (D-064).*
 - [ ] Plugin delay compensation.
 - [ ] Missing-plugin placeholders that preserve state. *Built 2026-11-27 (D-044).*
 - [ ] A project made on one machine opens correctly on the other two.
 
 ## M4. Editing and effects
 
-- [ ] Clip editing: split, trim, move, fade, crossfade. (Split, trim, move, fades and marking part of a track: done, D-027, D-045. Crossfade: not yet.)
+- [ ] Clip editing: split, trim, move, fade, crossfade. (Split, trim, move, fades and marking part of a track: done, D-027, D-045. Muting a clip and keeping one of several takes: D-067. Crossfade: not yet.)
 - [ ] Undo and redo across everything. *Built into the command layer from the start (2026-11-20); covers every edit command.*
 - [ ] VST3 effects as inserts on tracks and master.
 - [ ] Built-in essentials reused from `..\music-editor`, if Dzyan wants them. *Reverb, IR Reverb,

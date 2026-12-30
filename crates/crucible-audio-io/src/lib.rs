@@ -11,7 +11,9 @@
 // Windows-specific modules of this crate:
 //   - wasapi_exclusive.rs: WASAPI exclusive mode (cpal 0.18.2 only does shared mode, T2).
 //   - wasapi_endpoints.rs: the device list with rates and users, and plug detection.
-//   - asio_names.rs: what an ASIO driver calls its inputs (D-061).
+//   - asio_names.rs: which ASIO drivers there are, and what one calls its inputs (D-061).
+//   - windows_volume.rs: Windows' own volume and mute of a device, read only.
+//   - windows_power.rs: staying awake and at full speed, and which program is in front.
 // ASIO streams and shared-mode streams go through cpal (output.rs). The "asio" feature needs
 // the ASIO SDK and LLVM at build time, see .cargo/config.toml (D-035).
 //
@@ -26,17 +28,22 @@ mod asio_names;
 pub mod convert;
 pub mod input;
 mod output;
+mod patience;
 #[cfg(feature = "stand-in")]
 pub mod stand_in;
 #[cfg(windows)]
 mod wasapi_endpoints;
 #[cfg(windows)]
 mod wasapi_exclusive;
+#[cfg(windows)]
+mod windows_power;
+#[cfg(windows)]
+mod windows_volume;
 
 pub use input::{Capture, InputInfo};
 #[cfg(feature = "stand-in")]
 pub use output::open_stand_in;
-pub use output::{Driver, Output, OutputRequest, asio_drivers, open_output};
+pub use output::{Driver, Output, OutputRequest, asio_drivers, asio_left_alone, means, open_output, try_asio_again};
 
 /// Raises the calling thread to audio priority until dropped. For threads that feed the audio
 /// callback and must not be held up by ordinary work.
@@ -55,6 +62,57 @@ impl AudioPriority {
             _inner: wasapi_exclusive::ProAudio::join(),
         }
     }
+}
+
+/// What the program needs of the computer for a while.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// Not to go to sleep by itself: the song plays, a take runs, an export is written.
+    Awake,
+    /// Not to be slowed down behind another window: a device is open, an export is written.
+    FullSpeed,
+}
+
+/// Asked for until this is dropped. Two that ask for the same are one request.
+pub struct Hold(Need);
+
+pub fn hold(need: Need) -> Hold {
+    count(need, 1);
+    Hold(need)
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        count(self.0, -1);
+    }
+}
+
+/// How many hold `need`: so many more than until now.
+fn count(need: Need, more: i32) {
+    static HELD: std::sync::Mutex<[i32; 2]> = std::sync::Mutex::new([0; 2]);
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    let was = held[need as usize];
+    held[need as usize] += more;
+    if (was > 0) != (was + more > 0) {
+        // PLATFORM: see windows_power.rs for what macOS and Linux have. Nothing is asked there yet.
+        #[cfg(windows)]
+        match need {
+            Need::Awake => windows_power::awake(more > 0),
+            Need::FullSpeed => windows_power::full_speed(more > 0),
+        }
+    }
+}
+
+/// Whether the person is working in this program now: one of its windows is in front. A window under
+/// test (`CRUCIBLE_TEST_QUIET`) is on no screen and counts as in front.
+pub fn program_in_front() -> bool {
+    if std::env::var_os("CRUCIBLE_TEST_QUIET").is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    return windows_power::in_front();
+    #[cfg(not(windows))]
+    true // PLATFORM: to do, see windows_power.rs
 }
 
 // ---------------------------------------------------------------- exclusive mode
@@ -137,9 +195,15 @@ pub type OutputCallback = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
 /// The panic hook has already logged the message and the source line. Uncaught, a panic in an
 /// ASIO callback unwinds into the driver's C code and ends the program, and an exclusive-mode
 /// thread dies with nothing reported. Catching costs nothing until something panics.
-pub(crate) fn guarded(mut callback: OutputCallback, failure: std::sync::Arc<std::sync::Mutex<Option<DawError>>>) -> OutputCallback {
+///
+/// `stop`: the output has been let go, though its driver may not have understood yet, or may never
+/// answer (`patience`). From then on a call gets silence, and what the callback plays is left alone.
+pub(crate) fn guarded(mut callback: OutputCallback, failure: std::sync::Arc<std::sync::Mutex<Option<DawError>>>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> OutputCallback {
     let mut dead = false;
     Box::new(move |buf: &mut [f32]| {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return buf.fill(0.0);
+        }
         if !dead && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(buf))).is_err() {
             dead = true;
             // Once, on the way down: the stream is no longer real-time work.
@@ -181,16 +245,32 @@ impl ExclusiveOutput {
         }
     }
 
-    /// Why the stream stopped by itself, if it did: device unplugged, driver reset, and so on.
-    /// `None` while it is running normally.
-    pub fn failure(&self) -> Option<DawError> {
+    /// Things about this device the person should know.
+    pub fn notes(&self) -> &[String] {
         #[cfg(windows)]
         {
-            self.inner.failure()
+            self.inner.notes()
         }
         #[cfg(not(windows))]
         {
-            None
+            &[]
+        }
+    }
+
+    /// Why the stream stopped by itself, if it did: device unplugged, driver reset, and so on.
+    /// `None` while it is running normally.
+    pub fn failure(&self) -> Option<DawError> {
+        self.failed().lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(crate) fn failed(&self) -> &std::sync::Mutex<Option<DawError>> {
+        #[cfg(windows)]
+        {
+            self.inner.failed()
+        }
+        #[cfg(not(windows))]
+        {
+            unreachable!("ExclusiveOutput cannot be constructed on this system")
         }
     }
 
@@ -249,6 +329,9 @@ pub struct Endpoint {
     pub rate: Option<u32>,
     pub channels: Option<u16>,
     pub bits: Option<u16>,
+    /// The system's own mute and volume (0 to 1) of the device; `None` if it will not say. Only read.
+    pub muted: Option<bool>,
+    pub volume: Option<f32>,
     /// Other programs with sound running on this device right now (Windows only; a program
     /// using an ASIO driver is invisible here).
     pub used_by: Vec<String>,
@@ -257,11 +340,17 @@ pub struct Endpoint {
 /// The one name in `candidates` that best fits `wanted`, or `None` if none fits or several fit
 /// equally well. A device has different names under different drivers: Windows calls an
 /// interface "OUT 1-2 (BEHRINGER UMC 202HD 192k)" where its ASIO driver is "UMC ASIO Driver".
-/// A plain "contains" match is tried first; then the names' distinctive words are compared
-/// (generic words such as "audio", "out" or "driver" do not count).
+/// The very same name comes first, then a plain "contains" match; then the names' distinctive words
+/// are compared (generic words such as "audio", "out" or "driver" do not count). No name, no device.
 pub fn closest_name<'a>(wanted: &str, candidates: &'a [String]) -> Option<&'a str> {
-    let lower = wanted.to_lowercase();
-    let contains: Vec<&String> = candidates.iter().filter(|c| c.to_lowercase().contains(&lower) || lower.contains(&c.to_lowercase())).collect();
+    let lower = wanted.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if let Some(same) = candidates.iter().find(|c| c.to_lowercase() == lower) {
+        return Some(same);
+    }
+    let contains: Vec<&String> = candidates.iter().filter(|c| !c.trim().is_empty() && (c.to_lowercase().contains(&lower) || lower.contains(&c.to_lowercase()))).collect();
     if contains.len() == 1 {
         return Some(contains[0]);
     }
@@ -291,6 +380,73 @@ pub fn same_device(a: &str, b: &str) -> bool {
     closest_name(a, &[b.to_string()]).is_some()
 }
 
+/// Which of `names` the choice `wanted` means: the one of exactly that name, else the only one with
+/// that in it, else the closest. `what` says which kind of output they are, for the error.
+pub(crate) fn pick(wanted: &str, names: &[String], what: &str) -> Result<usize, DawError> {
+    use crucible_diagnostics::Code;
+    let lower = wanted.trim().to_lowercase();
+    if let Some(i) = names.iter().position(|n| n.to_lowercase() == lower) {
+        return Ok(i);
+    }
+    let hits: Vec<usize> = (0..names.len()).filter(|&i| !lower.is_empty() && names[i].to_lowercase().contains(&lower)).collect();
+    match hits.as_slice() {
+        [one] => Ok(*one),
+        // Perhaps the name of the same interface under another driver.
+        [] => closest_name(wanted, names).and_then(|c| names.iter().position(|n| n == c)).ok_or_else(|| {
+            DawError::new(Code::DeviceNotFound, format!("no {what} output's name contains '{wanted}'. There are: {}", if names.is_empty() { "none".to_string() } else { names.join("; ") }))
+        }),
+        _ => Err(DawError::new(Code::DeviceAmbiguous, format!("'{wanted}' matches several {what} outputs: {}", hits.iter().map(|&i| names[i].as_str()).collect::<Vec<_>>().join("; ")))),
+    }
+}
+
+/// Two of the same name (two equal monitors on one graphics card) get "(2)" and so on, in the order
+/// the system lists them, so that each can be chosen. Until 2026-12-28 neither could.
+pub(crate) fn told_apart(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for n in names {
+        let mut one = n.clone();
+        for k in 2.. {
+            if !out.contains(&one) {
+                break;
+            }
+            one = format!("{n} ({k})");
+        }
+        out.push(one);
+    }
+    out
+}
+
+/// The device that the system's name for one of its sockets belongs to: "Speakers (Realtek(R) Audio)"
+/// is "Realtek(R) Audio", word for word the same for all of them. `None`: the name does not say.
+fn adapter(name: &str) -> Option<&str> {
+    // Without the number `told_apart` gave it.
+    let name = name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")).filter(|(_, k)| !k.is_empty() && k.chars().all(|c| c.is_ascii_digit())).map_or(name, |(n, _)| n);
+    let end = name.strip_suffix(')')?.len();
+    let mut depth = 1;
+    let start = name[..end].char_indices().rev().find(|(_, c)| {
+        depth += match c {
+            ')' => 1,
+            '(' => -1,
+            _ => 0,
+        };
+        depth == 0
+    })?.0;
+    Some(name[start + 1..end].trim()).filter(|a| !a.is_empty())
+}
+
+/// Which of `inputs` belongs to the output named `output`, both as the system names them: one on the
+/// same device. Of several (a microphone and "Stereo Mix", a line and a loopback) the default
+/// recording device, else the first that is not the output's own sound coming back.
+pub(crate) fn input_for(output: &str, inputs: &[String], default: Option<&str>) -> Option<usize> {
+    const OWN_SOUND: &[&str] = &["loopback", "loop back", "stereo mix", "what u hear", "wave out", "monitor of"];
+    let Some(mine) = adapter(output) else {
+        return closest_name(output, inputs).and_then(|n| inputs.iter().position(|i| i == n));
+    };
+    let same: Vec<usize> = (0..inputs.len()).filter(|&i| adapter(&inputs[i]).is_some_and(|a| a.eq_ignore_ascii_case(mine))).collect();
+    let own = |i: usize| OWN_SOUND.iter().any(|w| inputs[i].to_lowercase().contains(w));
+    same.iter().find(|&&i| Some(inputs[i].as_str()) == default).or(same.iter().find(|&&i| !own(i))).or(same.first()).copied()
+}
+
 #[cfg(test)]
 mod name_tests {
     #[test]
@@ -298,6 +454,9 @@ mod name_tests {
         let umc = "UMC ASIO Driver";
         assert!(super::same_device(umc, "IN 1-2 (BEHRINGER UMC 202HD 192k)") && super::same_device("IN 1-2 (BEHRINGER UMC 202HD 192k)", umc));
         assert!(!super::same_device(umc, "Microphone Array (Realtek(R) Audio)"));
+        // Nor when neither name has a word of its own.
+        let req = super::OutputRequest { input_of: Some("Microphone (USB Audio Device)".into()), ..Default::default() };
+        assert!(super::output::may_hear(&req, "Speakers (High Definition Audio Device)").is_err());
     }
 
     #[test]
@@ -311,6 +470,109 @@ mod name_tests {
         let two = vec!["Lynx AES16e ASIO".to_string(), "Lynx Hilo ASIO".to_string()];
         assert_eq!(super::closest_name("Lynx", &two), None, "two equally good: no guess");
     }
+
+    /// Whole machines by their devices' names (tests/machines.txt): which ASIO driver and which input
+    /// belong to each output, or none. And on every one of them each output can be chosen by its name.
+    #[test]
+    fn the_right_device_is_chosen_on_every_machine() {
+        #[derive(Default)]
+        struct Machine {
+            name: String,
+            out: Vec<String>,
+            inputs: Vec<String>,
+            asio: Vec<String>,
+            default: [Option<String>; 2],
+            expect: Vec<(String, String, String)>,
+        }
+        let mut all: Vec<Machine> = Vec::new();
+        for line in include_str!("../tests/machines.txt").lines().filter(|l| !l.starts_with('#')) {
+            let Some((what, x)) = line.split_once(':').map(|(a, b)| (a, b.trim())) else { continue };
+            if what == "machine" {
+                all.push(Machine { name: x.into(), ..Machine::default() });
+                continue;
+            }
+            let m = all.last_mut().unwrap();
+            let (default, name) = x.strip_prefix('*').map_or((false, x), |n| (true, n));
+            match what {
+                "out" | "in" => {
+                    if default {
+                        m.default[usize::from(what == "in")] = Some(name.into());
+                    }
+                    if what == "out" { &mut m.out } else { &mut m.inputs }.push(name.into());
+                }
+                "asio" => m.asio.push(name.into()),
+                "expect" => {
+                    let (out, rest) = x.split_once(" => ").unwrap();
+                    let (asio, input) = rest.split_once(" | ").unwrap();
+                    m.expect.push((out.into(), asio.into(), input.into()));
+                }
+                _ => panic!("{line}"),
+            }
+        }
+        assert!(all.len() > 12);
+        let or_none = |x: Option<&str>| x.unwrap_or("-").to_string();
+        for m in all {
+            let (out, inputs) = (super::told_apart(m.out), super::told_apart(m.inputs));
+            for (i, o) in out.iter().enumerate().filter(|(_, o)| !o.is_empty()) {
+                assert_eq!(super::pick(o, &out, "").unwrap(), i, "{}: {o} chosen by its own name", m.name);
+                // And that is what the window is told.
+                let req = super::OutputRequest { device: Some(o.clone()), ..Default::default() };
+                assert_eq!(super::means(&req, m.default[0].as_deref(), &out, &m.asio, None).0.as_ref(), Some(o), "{}", m.name);
+            }
+            for (wanted, asio, input) in m.expect {
+                let device = (wanted != "default").then(|| wanted.clone());
+                let req = super::OutputRequest { device: device.clone(), ..Default::default() };
+                let got = super::output::for_asio(&req, m.default[0].as_deref(), &m.asio, false).ok().and_then(|(r, _)| r.device);
+                assert_eq!(or_none(got.as_deref()), asio, "{}: the ASIO driver for {wanted}", m.name);
+                let told = |driver, alone| super::means(&super::OutputRequest { driver, ..req.clone() }, m.default[0].as_deref(), &out, &m.asio, alone);
+                assert_eq!(told(None, None).1, got, "{}: the window is told another driver for {wanted}", m.name);
+                assert_eq!(told(None, got.as_deref()).1, None, "{}: one that is left alone is not named", m.name);
+                assert_eq!(told(Some(super::Driver::Exclusive), None).1, None, "{}: no ASIO asked for", m.name);
+                assert!(device.is_some() || told(None, None).0 == m.default[0], "{}", m.name);
+                // Its inputs without ASIO: of the output that Windows would open.
+                let Some(name) = device.map_or(m.default[0].clone(), |d| super::pick(&d, &out, "").ok().map(|i| out[i].clone())) else { continue };
+                let got = super::input_for(&name, &inputs, m.default[1].as_deref()).map(|i| inputs[i].as_str());
+                assert_eq!(or_none(got), input, "{}: the input beside {wanted}", m.name);
+                // And it is still that output's when the device is opened again.
+                if got.is_some() {
+                    let req = super::OutputRequest { input_of: Some(input), ..Default::default() };
+                    assert!(super::output::may_hear(&req, &name).is_ok(), "{}: heard once and then refused beside {wanted}", m.name);
+                }
+            }
+        }
+    }
+
+    /// A chosen output that is not connected is not named, and a machine's only ASIO driver is used whatever
+    /// its name if it is asked for outright, also after it took Crucible down: Play says why it will not do.
+    #[test]
+    fn what_a_choice_means_is_told() {
+        let here = ["Speakers (Realtek(R) Audio)".to_string()];
+        let stray = ["ASIO4ALL v2".to_string()];
+        let told = |driver, device: Option<&str>| super::means(&super::OutputRequest { driver, device: device.map(String::from), ..Default::default() }, Some(&here[0]), &here, &stray, Some(&stray[0]));
+        assert_eq!(told(None, Some("OUT 1-2 (BEHRINGER UMC 202HD 192k)")), (None, None), "not connected");
+        assert_eq!(told(Some(super::Driver::Asio), Some(&here[0])).1.as_deref(), Some("ASIO4ALL v2"), "the only one there is");
+        assert_eq!(told(Some(super::Driver::Asio), None).1, None);
+        assert_eq!(super::means(&Default::default(), None, &[], &stray, None), (None, None));
+    }
+
+    #[test]
+    fn no_name_means_no_device() {
+        let some = vec!["Speakers (Realtek(R) Audio)".to_string(), String::new()];
+        assert_eq!(super::closest_name("", &some), None);
+        assert!(super::pick("", &some[..1], "").is_err());
+        assert!(!super::same_device("", "Speakers"));
+        assert_eq!(super::told_apart(["X", "X", "X (2)", "X"].map(String::from).to_vec()), ["X", "X (2)", "X (2) (2)", "X (3)"]);
+        let long = "a".repeat(300);
+        assert_eq!(super::closest_name(&long, std::slice::from_ref(&long)), Some(long.as_str()));
+    }
+}
+
+/// The name of the system's default output, as `endpoints` lists it.
+pub(crate) fn default_output() -> Option<String> {
+    #[cfg(windows)]
+    return wasapi_endpoints::default_output().ok().flatten();
+    #[cfg(not(windows))]
+    cpal::default_host().default_output_device().and_then(|d| Some(d.description().ok()?.name().to_string()))
 }
 
 /// Every active audio device: quick, opens nothing, safe to call while audio runs.
@@ -332,7 +594,7 @@ pub fn endpoints() -> Result<Vec<Endpoint>, DawError> {
             for (input, default) in [(false, &out), (true, &inp)] {
                 let has = if input { d.default_input_config().is_ok() } else { d.default_output_config().is_ok() };
                 if has {
-                    list.push(Endpoint { name: name.clone(), input, default: id.is_some() && id == *default, rate: None, channels: None, bits: None, used_by: Vec::new() });
+                    list.push(Endpoint { name: name.clone(), input, default: id.is_some() && id == *default, rate: None, channels: None, bits: None, muted: None, volume: None, used_by: Vec::new() });
                 }
             }
         }
@@ -643,7 +905,7 @@ mod guard_tests {
     fn a_panicking_callback_is_caught_reported_and_silenced() {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
-        let failure = Arc::new(Mutex::new(None));
+        let (failure, stop) = (Arc::new(Mutex::new(None)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let mut cb = guarded(
             Box::new(move |buf: &mut [f32]| {
                 if c.fetch_add(1, Ordering::Relaxed) == 1 {
@@ -653,6 +915,7 @@ mod guard_tests {
                 buf.fill(0.5);
             }),
             failure.clone(),
+            stop.clone(),
         );
         let mut buf = [0.0f32; 4];
         cb(&mut buf);
@@ -664,5 +927,18 @@ mod guard_tests {
         buf.fill(1.0);
         cb(&mut buf);
         assert_eq!((buf, calls.load(Ordering::Relaxed)), ([0.0; 4], 2), "never called again");
+    }
+
+    /// A driver that calls on after it was let go gets silence, and what it played is left alone.
+    #[test]
+    fn a_late_call_plays_nothing() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut cb = guarded(Box::new(|buf: &mut [f32]| buf.fill(0.5)), Arc::new(Mutex::new(None)), stop.clone());
+        let mut buf = [9.0f32; 4];
+        cb(&mut buf);
+        assert_eq!(buf, [0.5; 4]);
+        stop.store(true, Ordering::Relaxed);
+        cb(&mut buf);
+        assert_eq!(buf, [0.0; 4]);
     }
 }

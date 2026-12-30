@@ -12,8 +12,8 @@ use serde_json::json;
 pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "audio.devices",
-        args: &[opt("probe", Kind::Bool, "also ask each device which rates it accepts in exclusive mode, and list ASIO drivers (a second or two)")],
-        help: "List audio outputs and inputs (the default, the rate each runs at, who else is using it) and MIDI inputs.",
+        args: &[opt("probe", Kind::Bool, "also ask each device which rates it accepts in exclusive mode (a second or two)")],
+        help: "List audio outputs and inputs (the default, the rate each runs at, whether Windows has it muted, who else is using it), ASIO drivers and MIDI inputs.",
         effect: Effect::Read,
         run: audio_devices,
     },
@@ -31,8 +31,6 @@ pub(crate) struct Devices {
     watch: io::DeviceWatch,
     /// The list at the last look, or `None` before the first.
     last: Option<Vec<io::Endpoint>>,
-    /// The ASIO drivers' names when last asked for (`asio_drivers`), or `None` before the first time.
-    asio: Option<Vec<String>>,
     /// MIDI inputs at the last look, and how many times that list has changed. Windows has no
     /// notice for MIDI devices that this program receives, so the list is compared each time.
     midi: Option<Vec<String>>,
@@ -84,6 +82,15 @@ pub(crate) fn present() -> Vec<io::Endpoint> {
     io::endpoints().unwrap_or_default()
 }
 
+/// The devices without what changes all the time and is no reason to open one again.
+pub(crate) fn plain(mut devices: Vec<io::Endpoint>) -> Vec<io::Endpoint> {
+    for d in &mut devices {
+        d.used_by.clear();
+        (d.muted, d.volume) = (None, None);
+    }
+    devices
+}
+
 /// Tests: the stand-in, never this machine's own.
 #[cfg(test)]
 pub(crate) fn generation(_: &mut Engine) -> u64 {
@@ -95,27 +102,7 @@ pub(crate) fn present() -> Vec<io::Endpoint> {
 }
 
 fn devices(e: &mut Engine) -> &mut Devices {
-    e.devices.get_or_insert_with(|| Devices { watch: io::DeviceWatch::start(), last: None, asio: None, midi: None, midi_changes: 0, exclusive: None })
-}
-
-/// The names of the installed ASIO drivers. Asking loads each one in turn, which disturbs a driver
-/// that is open or refuses it: then the last answer stands (2026-12-22). So it does while the song
-/// plays through another driver, unless there is none yet: "none installed" was wrong (2026-12-23).
-pub(crate) fn asio_drivers(e: &mut Engine) -> Vec<String> {
-    let open = play::open_device(e).map(|(driver, name)| (driver == io::Driver::Asio, name.to_string()));
-    let playing = e.player.is_some();
-    let d = devices(e);
-    match open {
-        Some((true, name)) => {
-            let known = d.asio.get_or_insert_default();
-            if !known.contains(&name) {
-                known.push(name);
-            }
-        }
-        Some(_) if playing && d.asio.is_some() => {}
-        _ => d.asio = Some(io::asio_drivers()),
-    }
-    d.asio.clone().unwrap_or_default()
+    e.devices.get_or_insert_with(|| Devices { watch: io::DeviceWatch::start(), last: None, midi: None, midi_changes: 0, exclusive: None })
 }
 
 fn describe(d: &io::Endpoint) -> String {
@@ -128,6 +115,11 @@ fn describe(d: &io::Endpoint) -> String {
     }
     if d.default {
         s.push_str(" [default]");
+    }
+    match (d.muted, d.volume) {
+        (Some(true), _) => s.push_str(" | muted in Windows"),
+        (_, Some(v)) if v < 0.005 => s.push_str(" | turned down to nothing in Windows"),
+        _ => {}
     }
     if !d.used_by.is_empty() {
         s.push_str(&format!(" | in use by {}", d.used_by.join(", ")));
@@ -167,9 +159,11 @@ fn audio_devices(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let rate = e.project.sample_rate;
     let choice = play::choice_json(e);
     let (midi, midi_error) = midi_inputs();
-    if probe {
-        asio_drivers(e);
-    }
+    let asio = io::asio_drivers(); // their names alone: none is loaded for it (2026-12-28)
+    let outputs: Vec<&io::Endpoint> = now.iter().filter(|x| !x.input).collect();
+    let names: Vec<String> = outputs.iter().map(|x| x.name.clone()).collect();
+    let default = outputs.iter().find(|x| x.default).map(|x| x.name.as_str());
+    let (output, through) = io::means(&play::choice_request(e), default, &names, &asio, io::asio_left_alone().as_deref());
     let d = devices(e);
     let mut changes = d.last.as_deref().map(|old| diff(old, &now)).unwrap_or_default();
     changes.extend(midi_diff(d, &midi));
@@ -179,7 +173,7 @@ fn audio_devices(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     d.last = Some(now.clone());
     let exclusive = if probe { d.exclusive.take().or_else(exclusive_modes) } else { None };
-    let (asio, generation) = (d.asio.clone().unwrap_or_default(), d.watch.changes() + d.midi_changes);
+    let generation = d.watch.changes() + d.midi_changes;
 
     let entry = |x: &io::Endpoint| {
         let mut v = json!(x);
@@ -207,20 +201,25 @@ fn audio_devices(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         (None, true) => text.push_str("  none\n"),
         _ => {}
     }
-    if probe {
-        text.push_str(&format!("ASIO drivers: {}\n", if asio.is_empty() { "none installed".to_string() } else { asio.join("; ") }));
-    }
+    text.push_str(&format!("ASIO drivers: {}\n", if asio.is_empty() { "none installed".to_string() } else { asio.join("; ") }));
+    let chosen = match (&output, &through) {
+        (Some(o), None) => o.clone(),
+        (Some(o), Some(a)) => format!("{o}, through the ASIO driver {a}"),
+        (None, Some(a)) if choice["driver"] == "asio" => a.clone(),
+        _ => choice["device"].as_str().map_or("the system's default, and there is none".to_string(), |d| format!("{d}, which is not connected")),
+    };
+    text.push_str(&format!("Chosen output: {chosen}\n"));
     for c in &changes {
         text.push_str(&format!("Changed: {c}\n"));
     }
     Ok(Reply::new(
         text.trim_end().to_string(),
         json!({
-            "outputs": now.iter().filter(|x| !x.input).map(entry).collect::<Vec<_>>(),
+            "outputs": outputs.iter().copied().map(entry).collect::<Vec<_>>(),
             "inputs": now.iter().filter(|x| x.input).map(entry).collect::<Vec<_>>(),
             "midi": midi, "midi_error": midi_error,
             "asio": asio, "probed": probe, "changes": changes, "generation": generation,
-            "choice": choice, "project_rate": rate, "playing": playing,
+            "choice": choice, "means": { "output": output, "asio": through }, "project_rate": rate, "playing": playing,
         }),
     ))
 }
@@ -261,7 +260,7 @@ mod tests {
     use super::*;
 
     fn dev(name: &str, input: bool, default: bool, rate: u32) -> io::Endpoint {
-        io::Endpoint { name: name.into(), input, default, rate: Some(rate), channels: Some(2), bits: Some(24), used_by: Vec::new() }
+        io::Endpoint { name: name.into(), input, default, rate: Some(rate), channels: Some(2), bits: Some(24), muted: Some(false), volume: Some(0.5), used_by: Vec::new() }
     }
 
     #[test]
@@ -276,5 +275,9 @@ mod tests {
         let back = vec![dev("Speakers", false, true, 44_100)];
         assert_eq!(diff(&new, &back), ["Disconnected: USB Interface (output)", "The default output is now Speakers"]);
         assert_eq!(describe(&io::Endpoint { used_by: vec!["chrome.exe".into()], ..dev("Speakers", false, true, 48_000) }), "Speakers, 48000 Hz 24-bit 2 ch [default] | in use by chrome.exe");
+        assert_eq!(describe(&io::Endpoint { muted: Some(true), ..dev("Speakers", false, false, 48_000) }), "Speakers, 48000 Hz 24-bit 2 ch | muted in Windows");
+        // Somebody turns the volume, or another program begins to play: nothing to open a device for.
+        let louder = io::Endpoint { volume: Some(0.9), used_by: vec!["chrome.exe".into()], ..dev("Speakers", false, true, 48_000) };
+        assert_eq!(plain(vec![louder]), plain(vec![dev("Speakers", false, true, 48_000)]));
     }
 }

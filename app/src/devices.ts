@@ -12,11 +12,16 @@ export interface Device {
   used_by: string[]
   /** What it accepts when one program takes it over. Only after a probe. */
   exclusive?: { formats: { format: string; sample_rates: number[] }[]; min_period_ms: number | null; error: string | null }
+  /** Outputs: Windows' own mute and volume (0 to 1) for it, which Crucible only reads. */
+  muted?: boolean | null; volume?: number | null
 }
 export interface DeviceList {
   outputs: Device[]; inputs: Device[]; asio: string[]; probed: boolean; changes: string[]; generation: number
   midi: string[]; midi_error: string | null
   choice: { driver: string | null; device: string | null; buffer: number | null; spread?: boolean }
+  /** What that choice comes to with these devices: the output it means, and the ASIO driver if the sound
+   *  goes through one. The engine's own rule: which device opens is decided there and nowhere else. */
+  means: { output: string | null; asio: string | null }
   project_rate: number; playing: boolean
 }
 
@@ -65,33 +70,21 @@ export function watchDevices() {
   }, 2000)
 }
 
-/** The one name in `names` that best fits `wanted`: the same interface is called "OUT 1-2
- *  (BEHRINGER UMC 202HD 192k)" by Windows and "UMC ASIO Driver" by its ASIO driver. Mirrors
- *  `closest_name` in crucible-audio-io, which decides what really opens. */
-const GENERIC = new Set(['out', 'outs', 'output', 'outputs', 'in', 'input', 'inputs', 'audio', 'usb', 'driver', 'drivers', 'asio', 'wasapi', 'speaker', 'speakers', 'headphones', 'line', 'device', 'high', 'definition', 'the', 'and', 'for', 'digital', 'analog', 'stereo', 'main', 'playback', 'interface'])
-const words = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3 && !GENERIC.has(w) && !/^\d+$/.test(w))
-export function closestName(wanted: string, names: string[]): string | null {
-  const w = wanted.toLowerCase()
-  const contains = names.filter((n) => n.toLowerCase().includes(w) || w.includes(n.toLowerCase()))
-  if (contains.length === 1) return contains[0]
-  const want = words(wanted)
-  const scored = names.map((n) => [words(n).filter((x) => want.includes(x)).length, n] as const).filter(([k]) => k > 0).sort((a, b) => b[0] - a[0])
-  return scored.length === 1 || (scored.length > 1 && scored[0][0] > scored[1][0]) ? scored[0][1] : null
-}
+/** The Windows output playback will use: the chosen one, or the default when none is chosen. Null:
+ *  there is none, or the chosen one is not connected (`lostOutput`). Until 2026-12-28 the default
+ *  stood in for that one here, while Play went on refusing. */
+export const chosenOutput = (d: DeviceList | null = devices): Device | null => d?.outputs.find((o) => o.name === d.means.output) ?? null
+/** The output that is chosen and not connected, or null. (An ASIO driver chosen by its name, in the
+ *  console, has no output of that name.) */
+export const lostOutput = (d: DeviceList | null = devices): string | null =>
+  d?.choice.device && !d.means.output && !(d.choice.driver === 'asio' && d.means.asio) ? d.choice.device : null
 
-/** The Windows output playback will use: the chosen one if it is connected, else the default. */
-export function chosenOutput(d: DeviceList | null = devices): Device | null {
-  if (!d) return null
-  const names = d.outputs.map((o) => o.name)
-  const pick = d.choice.device ? closestName(d.choice.device, names) : null
-  return d.outputs.find((o) => o.name === pick) ?? d.outputs.find((o) => o.default) ?? d.outputs[0] ?? null
-}
-
-/** The ASIO driver that belongs to the chosen output, if any. */
-export function chosenAsio(d: DeviceList | null = devices): string | null {
-  if (!d?.asio.length) return null
-  if (!d.choice.device) return d.asio[0]
-  return closestName(d.choice.device, d.asio) ?? (d.asio.length === 1 && d.choice.driver === 'asio' ? d.asio[0] : null)
+/** Why nothing is heard although all is well here: Windows itself has the output silent. ASIO goes
+ *  around that. */
+export function mutedOutput(driver: string | null, d: DeviceList | null = devices): string {
+  if (driver ? /asio/i.test(driver) : d?.means.asio) return ''
+  const o = chosenOutput(d)
+  return o?.muted ? 'muted in Windows' : o?.volume === 0 ? 'at volume 0 in Windows' : ''
 }
 
 /** Two choices instead of four driver names (his word, 2026-12-05: "Too many confusing options").
@@ -100,7 +93,7 @@ export function chosenAsio(d: DeviceList | null = devices): string | null {
  *  drivers stay in the console (`audio.output --driver`) for diagnosing. */
 const SHARING: [string, string, string][] = [
   // Short names, the meaning on hover (his word, 2026-12-05: "too on the nose. just add nice tooltips").
-  ['auto', 'Exclusive', "Crucible has the device to itself: the lowest delay, and the sound goes out untouched. Uses the interface's ASIO driver if it has one, else Windows' exclusive mode. Other programs on this device are silent until you press Stop."],
+  ['auto', 'Exclusive', "Crucible has the device to itself: the lowest delay, and the sound goes out untouched. Uses the interface's ASIO driver if it has one, else Windows' exclusive mode. Other programs on this device are silent while Crucible plays or is in front; go to another program with the song stopped, and they are heard."],
   ['shared', 'Shared', "Other programs keep playing beside Crucible. Windows mixes them and converts the sound: more delay, not bit-exact, and inputs only at the rate set for them in Windows."],
 ]
 const BUFFERS = [0, 64, 128, 256, 512, 1024]
@@ -118,9 +111,9 @@ const warn = (s: string) => `<span style="color:var(--solo)">${s}</span>`
 /** What will happen to the sample rate with this driver and output, in plain words. */
 function rateVerdict(d: DeviceList, out: Device | null, driver: string): string {
   const rate = d.project_rate
-  if (driver === 'auto') driver = chosenAsio(d) ? 'asio' : 'exclusive'
+  const asio = d.means.asio
+  if (driver === 'auto') driver = asio ? 'asio' : 'exclusive'
   if (driver === 'asio') {
-    const asio = chosenAsio(d)
     if (!asio) return warn('No ASIO driver belongs to this output.') + ' Choose an ASIO driver above, or another driver.'
     return good(`${esc(asio)} is set to the project's rate, ${rate} Hz, when playback starts.`) + ` Windows' own setting for the device${out?.rate ? ` (${out.rate} Hz)` : ''} does not apply to ASIO. Nothing is converted.`
   }
@@ -144,14 +137,14 @@ export function audioHtml(): string {
   const sharing = driver === 'shared' ? 'shared' : 'auto'
   const rate = d.project_rate
   const verdict = rateVerdict(d, out, driver)
-  // Always the devices as Windows names them; the ASIO driver that belongs to one is found by name.
-  const asio = sharing === 'auto' ? chosenAsio(d) : null
-  const options = `<option value="default" ${d.choice.device ? '' : 'selected'}>System default${d.outputs.find((o) => o.default) ? ` (${esc(d.outputs.find((o) => o.default)!.name)})` : ''}</option>` +
+  const lost = lostOutput(d)
+  const options = (lost ? `<option value="${esc(lost)}" selected>${esc(lost)} (not connected)</option>` : '') + `<option value="default" ${d.choice.device ? '' : 'selected'}>System default${d.outputs.find((o) => o.default) ? ` (${esc(d.outputs.find((o) => o.default)!.name)})` : ''}</option>` +
       d.outputs.map((o) => `<option value="${esc(o.name)}" ${d.choice.device && out === o ? 'selected' : ''}>${esc(o.name)}</option>`).join('')
   return `<h3>Output</h3>
     <label class="row"><span>Device</span><select class="input" data-out>${options}</select></label>
+    ${lost ? `<div class="row"><span></span><div class="sub bad">${esc(lost)} is chosen and not connected. Plug it in, or choose another one here.</div></div>` : mutedOutput(null, d) ? `<div class="row"><span></span><div class="sub bad">This output is ${mutedOutput(null, d)}. Turn it up there, with the speaker symbol beside the clock.</div></div>` : ''}
     <div class="row"><span>Mode</span><div class="seg" data-drv>${SHARING.map(([v, label, help]) => `<button data-v="${v}" class="${v === sharing ? 'on' : ''}" title="${esc(help)}">${label}</button>`).join('')}</div></div>
-    ${sharing === 'auto' && asio ? `<div class="row"><span></span><div class="sub">Uses ${esc(asio)}.</div></div>` : ''}
+    ${d.means.asio ? `<div class="row"><span></span><div class="sub">Uses ${esc(d.means.asio)}.</div></div>` : ''}
     <div class="row"><span>Buffer</span><div class="seg" data-buf>${BUFFERS.map((b) => `<button data-v="${b}" class="${(d.choice.buffer ?? 0) === b ? 'on' : ''}">${b || "Driver's choice"}</button>`).join('')}</div></div>
     <div class="row"><span></span><div class="sub">${d.choice.buffer ? `${d.choice.buffer} samples at ${rate / 1000} kHz = ${(d.choice.buffer / rate * 1000).toFixed(1)} ms. Smaller is quicker to respond and harder on the computer.` : 'The driver picks its smallest safe size. The top bar shows what it chose while playing.'}</div></div>
     <div class="row"><span>Live instruments</span><div class="seg" data-spread>${[[false, 'One core'], [true, 'Several cores']].map(([v, label]) => `<button data-v="${v ? 'on' : 'off'}" class="${!!d.choice.spread === v ? 'on' : ''}">${label}</button>`).join('')}</div></div>
@@ -170,10 +163,11 @@ export function audioHtml(): string {
 /** Make the Audio page's controls run their commands. `again` redraws the page. */
 export function wireAudio(pane: HTMLElement, again: () => void) {
   // Shown as soon as the engine has it. What the devices can do is known already: asking them all
-  // again, up to three seconds, came first until 2026-12-23, and the click seemed to do nothing.
+  // again, up to three seconds, came first until 2026-12-23, and the click seemed to do nothing. (The
+  // plain list takes milliseconds, and says what the choice means.)
   const set = async (arg: string) => {
     const [r] = await run(`audio.output ${arg}`, { quiet: true })
-    if (r?.ok && devices) devices = { ...devices, choice: r.data.choice }
+    if (r?.ok) await refreshDevices()
     changed()
     again()
   }

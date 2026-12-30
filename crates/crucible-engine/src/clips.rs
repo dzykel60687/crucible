@@ -7,17 +7,18 @@
 //!
 //! Portability: no OS-specific code.
 
-use super::{Engine, clean_name, db, range};
+use super::{Engine, clean_name, db, notes, range};
 use crate::command::{Args, Kind, Reply, Spec, opt, req};
 use crate::Effect;
 use crucible_diagnostics::{Code, DawError};
 use crucible_project::{self as store, Clip, Content, Note, PPQ, Project};
 use serde_json::json;
 
-const MAX_NOTES: usize = 100_000;
-const CLIPS: crate::command::Arg = req("clips", Kind::Text, "clip id (#4) or several (#4,#7)");
-const CLIP: crate::command::Arg = req("clip", Kind::Text, "clip id, e.g. #4");
+pub(crate) const MAX_NOTES: usize = 100_000;
+pub(super) const CLIPS: crate::command::Arg = req("clips", Kind::Text, "clip id (#4) or several (#4,#7)");
+pub(crate) const CLIP: crate::command::Arg = req("clip", Kind::Text, "clip id, e.g. #4");
 const TRACK: crate::command::Arg = req("track", Kind::Track, "name, position (1, 2, ...) or id (#3)");
+const SOME_NOTES: crate::command::Arg = opt("notes", Kind::Text, "only these notes of that one clip (numbers from clip.notes: 1-12,15), or all that are heard in it");
 const MARK_TRACKS: crate::command::Arg = req("tracks", Kind::Text, "track ids, e.g. #1 or #1,#3");
 const MARK_START: crate::command::Arg = req("start", Kind::Number, "where the marked part starts, in beats");
 const MARK_END: crate::command::Arg = req("end", Kind::Number, "where it ends, in beats");
@@ -127,8 +128,8 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "clip.quantize",
-        args: &[CLIP, opt("grid", Kind::Number, "grid in beats (default 0.25 = sixteenths)")],
-        help: "Snap a MIDI clip's note starts to the grid. Notes outside the clip's edges are left alone, and none is moved out of it.",
+        args: &[CLIP, opt("grid", Kind::Number, "grid in beats (default 0.25 = sixteenths)"), SOME_NOTES],
+        help: "Snap a MIDI clip's note starts to the grid, all of them or only some. Notes outside the clip's edges are left alone, and none is moved out of it.",
         effect: Effect::Edit,
         run: clip_quantize,
     },
@@ -139,7 +140,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
         effect: Effect::Read,
         run: clip_list,
     },
-    Spec { name: "clip.notes", args: &[CLIP], help: "List a MIDI clip's notes.", effect: Effect::Read, run: clip_notes },
+    Spec { name: "clip.notes", args: &[CLIP], help: "List a MIDI clip's notes, numbered as the notes.* commands name them.", effect: Effect::Read, run: clip_notes },
     Spec {
         name: "note.add",
         args: &[
@@ -177,12 +178,12 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "edit.copy",
-        args: &[CLIPS],
-        help: "Copy clips to Crucible's clipboard.",
+        args: &[CLIPS, SOME_NOTES],
+        help: "Copy clips, or notes of one MIDI clip, to Crucible's clipboard.",
         effect: Effect::Clipboard,
         run: edit_copy,
     },
-    Spec { name: "edit.cut", args: &[CLIPS], help: "Copy clips to the clipboard and remove them.", effect: Effect::Edit, run: edit_cut },
+    Spec { name: "edit.cut", args: &[CLIPS, SOME_NOTES], help: "Copy clips, or notes of one MIDI clip, to the clipboard and remove them.", effect: Effect::Edit, run: edit_cut },
     Spec {
         name: "edit.paste",
         args: &[
@@ -190,7 +191,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             req("at", Kind::Number, "beats from the song start for the earliest clip"),
             opt("convert", Kind::Bool, "convert audio copied in a project at another sample rate while it plays (without this such a paste is refused; the files are never changed)"),
         ],
-        help: "Paste the clipboard. Clips keep their spacing in time and across tracks, and audio keeps its length whatever the tempo is now.",
+        help: "Paste the clips in the clipboard. They keep their spacing in time and across tracks, and audio keeps its length whatever the tempo is now.",
         effect: Effect::Edit,
         run: edit_paste,
     },
@@ -208,6 +209,8 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
 #[derive(Clone, Default)]
 pub(crate) struct Clipboard {
     pub(super) items: Vec<(i64, i64, Clip)>,
+    /// Or notes, their starts counted from the earliest one. One of the two is empty.
+    pub(crate) notes: Vec<Note>,
     /// The project's tempo and rate then: an audio clip is so many beats long at that tempo.
     tempo: f64,
     rate: u32,
@@ -226,12 +229,12 @@ pub(crate) fn beats(t: i64) -> f64 {
     t as f64 / PPQ as f64
 }
 
-fn refuse(msg: impl Into<String>) -> DawError {
+pub(crate) fn refuse(msg: impl Into<String>) -> DawError {
     DawError::new(Code::ClipEditRefused, msg)
 }
 
 /// Indices of the clips named by `#4,#7` (or `4,7`). Order kept, duplicates dropped.
-fn clip_indices(e: &Engine, raw: &str) -> Result<Vec<usize>, DawError> {
+pub(super) fn clip_indices(e: &Engine, raw: &str) -> Result<Vec<usize>, DawError> {
     let mut out = Vec::new();
     for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let id: u32 = part.trim_start_matches('#').parse().map_err(|_| DawError::new(Code::ClipNotFound, format!("'{part}' is not a clip id")))?;
@@ -246,14 +249,14 @@ fn clip_indices(e: &Engine, raw: &str) -> Result<Vec<usize>, DawError> {
     Ok(out)
 }
 
-fn one_clip(e: &Engine, a: &Args) -> Result<usize, DawError> {
+pub(crate) fn one_clip(e: &Engine, a: &Args) -> Result<usize, DawError> {
     match clip_indices(e, a.need_text("clip")?)?.as_slice() {
         [i] => Ok(*i),
         _ => Err(DawError::new(Code::BadArgument, "this command takes one clip")),
     }
 }
 
-fn check(e: &Engine, i: usize) -> Result<(), DawError> {
+pub(crate) fn check(e: &Engine, i: usize) -> Result<(), DawError> {
     e.project.check_clip(&e.project.clips[i]).map_err(refuse)
 }
 
@@ -269,17 +272,17 @@ fn shifted_track(e: &Engine, track: u32, n: i64) -> Result<u32, DawError> {
     e.project.tracks.get(usize::try_from(to).unwrap_or(usize::MAX)).map(|t| t.id).ok_or_else(|| refuse(format!("there is no track {} places from track {}", n, from + 1)))
 }
 
-fn clip_json(c: &Clip) -> serde_json::Value {
+pub(super) fn clip_json(c: &Clip) -> serde_json::Value {
     let (kind, extra) = match &c.content {
         Content::Audio { source, .. } => ("audio", json!({ "source": source })),
         Content::Midi { notes } => ("midi", json!({ "notes": notes.len() })),
     };
     json!({ "id": c.id, "track": c.track, "name": c.name, "kind": kind, "start": beats(c.start), "length": beats(c.length),
-            "offset": beats(c.offset), "gain_db": c.gain_db, "fade_in": beats(c.fade_in), "fade_out": beats(c.fade_out), "content": extra })
+            "offset": beats(c.offset), "gain_db": c.gain_db, "fade_in": beats(c.fade_in), "fade_out": beats(c.fade_out), "mute": c.mute, "content": extra })
 }
 
 /// A beat count for people: at most three decimals, no trailing zeros (31.921, not 31.920833333333334).
-fn short(b: f64) -> String {
+pub(crate) fn short(b: f64) -> String {
     let t = format!("{b:.3}");
     t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -301,19 +304,33 @@ fn delta(e: &Engine, a: &Args, idx: &[usize], default: i64) -> Result<i64, DawEr
 
 /// An audio clip where the tempo is another one: it stays on its beat and keeps its real length,
 /// so its window into the file (offset, length, fades) and the file's own length become other
-/// numbers of ticks. They go through whole frames (D-050): a frame is many ticks, so each value
-/// is read back as the exact frame count it stood for, and nothing is lost however often the
-/// tempo changes. `old` and `new` are frames per tick, both at the project's `rate`.
-pub(crate) fn retime(c: &mut Clip, old: f64, new: f64, rate: u32) {
-    let to_ticks = |t: i64| ((t as f64 * old).round() / new).round() as i64;
-    let (from, len, fade_in, fade_out) = (to_ticks(c.offset), to_ticks(c.length), to_ticks(c.fade_in), to_ticks(c.fade_out));
+/// numbers of ticks. They go through whole frames (D-050): what the mixer plays of the file now
+/// (`audio::mixer_for`) is what it plays afterwards, however often the tempo changes. `old` and `new`
+/// are frames per tick, both at the project's `rate`; `start` is where the clip goes.
+pub(crate) fn retime(c: &mut Clip, old: f64, new: f64, rate: u32, start: i64) {
+    use store::frame_of;
+    let first = frame_of(c.start, old);
+    let (from, len) = (first - frame_of(c.start - c.offset, old), frame_of(c.end(), old) - first);
+    // A frame is many ticks: the one nearest to where a frame lies on its own, with which the mixer
+    // comes to that very frame counting from `start`. (It is that one or one beside it.)
+    let first = frame_of(start, new);
+    let tick = |frames: i64, right: &dyn Fn(i64) -> bool| {
+        let near = (frames as f64 / new).round() as i64;
+        [0, 1, -1, 2, -2, 3, -3].into_iter().map(|d| near + d).find(|&t| right(t)).unwrap_or(near)
+    };
     if let Content::Audio { source_length, frames, rate: file_rate, .. } = &mut c.content {
         // The file's length as it plays, at the project's rate (converted if it is at another).
-        *source_length = (store::frames_at(*frames, *file_rate, rate) as f64 / new).ceil().max(1.0) as i64;
-        c.offset = from.min(*source_length - 1);
-        c.length = len.clamp(1, *source_length - c.offset);
+        let all = store::frames_at(*frames, *file_rate, rate) as i64;
+        let from = from.min(all - 1);
+        let len = len.min(all - from);
+        c.offset = tick(from, &|t| t >= 0 && first - frame_of(start - t, new) == from).max(0);
+        c.length = tick(len, &|t| t > 0 && frame_of(start + t, new) - first == len).max(1);
+        // (A tick more where the window's end took one.)
+        *source_length = ((all as f64 / new).ceil() as i64).max(c.offset + c.length);
     }
-    (c.fade_in, c.fade_out) = (fade_in, fade_out);
+    c.start = start;
+    let fade = |t: i64| (frame_of(t, old) as f64 / new).round() as i64;
+    (c.fade_in, c.fade_out) = (fade(c.fade_in), fade(c.fade_out));
     c.fit_fades();
 }
 
@@ -329,7 +346,7 @@ fn clip_add(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     };
     // Any track takes a MIDI clip (D-060); its instrument, once it has one, plays it.
     let content = Content::Midi { notes: Vec::new() };
-    let clip = Clip { id: e.project.next_clip_id, track, name, start, length, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content };
+    let clip = Clip { id: e.project.next_clip_id, track, name, start, length, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content };
     e.project.check_clip(&clip).map_err(refuse)?;
     let id = e.project.add_clip(clip);
     let c = &e.project.clips[e.project.clips.len() - 1];
@@ -410,14 +427,28 @@ fn clip_trim(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     Ok(Reply::new(format!("Clip #{} now {} to {} beats", c.id, beats(c.start), beats(c.end())), clip_json(c)))
 }
 
+/// What to add to the answer when a cut goes through a fade. Each part has only what is left of it, so
+/// the fade is steeper than it was: said, as it is heard, and `fade_cut` in the answer's data for the
+/// window. (A clip has no way to begin inside one.)
+pub(super) fn faded_cut(e: &Engine, clips: impl IntoIterator<Item = usize>, at: &[i64]) -> &'static str {
+    let through = |c: &Clip, t: i64| t > c.start && t < c.end() && (t < c.start + c.fade_in || t > c.end() - c.fade_out);
+    if clips.into_iter().any(|i| at.iter().any(|t| through(&e.project.clips[i], *t))) { ". A fade was cut: it now ends, or begins, at the cut" } else { "" }
+}
+
+/// The clips on these tracks.
+fn clips_on(e: &Engine, tracks: &[u32]) -> Vec<usize> {
+    (0..e.project.clips.len()).filter(|&i| tracks.contains(&e.project.clips[i].track)).collect()
+}
+
 /// Split clip `i` at timeline tick `at`, if it crosses it: the left part stays clip `i`, the
 /// right part is a new clip, whose id is returned. The left keeps the fade in, the right the fade
 /// out; nothing is faded at the cut.
 fn split_one(e: &mut Engine, i: usize, at: i64) -> Option<u32> {
-    let c = Clip::clone(&e.project.clips[i]);
+    let c = &e.project.clips[i];
     if at <= c.start || at >= c.end() {
         return None;
     }
+    let c = Clip::clone(c);
     let cut = at - c.start;
     let mut right = c.clone();
     right.start = at;
@@ -429,15 +460,14 @@ fn split_one(e: &mut Engine, i: usize, at: i64) -> Option<u32> {
     left.length = cut;
     left.fade_out = 0;
     left.fit_fades();
-    // MIDI: each side keeps only the notes that start inside it, shortened to its edge.
+    // MIDI: each side keeps what lies in it of every note. (Until 2026-12-28 the rest of a note that
+    // the cut went through was lost, so a held chord was silent from there on.)
     if let Content::Midi { notes } = &c.content {
-        let keep = |from: i64, to: i64| -> Vec<Note> {
-            notes.iter().filter(|n| n.start >= from && n.start < to).map(|n| Note { length: n.length.min(to - n.start), ..*n }).collect()
-        };
-        let split_point = c.offset + cut;
-        let left_notes: Vec<Note> = notes.iter().filter(|n| n.start < split_point).map(|n| Note { length: n.length.min(split_point - n.start), ..*n }).collect();
+        let at = c.offset + cut;
+        let left_notes: Vec<Note> = notes.iter().filter(|n| n.start < at).map(|n| Note { length: n.length.min(at - n.start), ..*n }).collect();
+        let right_notes = notes.iter().filter(|n| n.start + n.length > at).map(|n| Note { start: n.start.max(at), length: n.length.min(n.start + n.length - at), ..*n }).collect();
         e.project.clip_mut(i).content = Content::Midi { notes: left_notes };
-        right.content = Content::Midi { notes: keep(split_point, i64::MAX) };
+        right.content = Content::Midi { notes: right_notes };
     }
     Some(e.project.add_clip(right))
 }
@@ -445,11 +475,12 @@ fn split_one(e: &mut Engine, i: usize, at: i64) -> Option<u32> {
 fn clip_split(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let idx = clip_indices(e, a.need_text("clips")?)?;
     let at = ticks(a.need_number("at")?)?;
+    let fades = faded_cut(e, idx.iter().copied(), &[at]);
     let created: Vec<u32> = idx.into_iter().filter_map(|i| split_one(e, i, at)).collect();
     if created.is_empty() {
         return Err(refuse(format!("no given clip crosses beat {}", beats(at))));
     }
-    Ok(Reply::new(format!("Split {} at beat {}", plural(created.len(), "clip"), beats(at)), json!({ "created": created })))
+    Ok(Reply::new(format!("Split {} at beat {}{fades}", plural(created.len(), "clip"), beats(at)), json!({ "created": created, "fade_cut": !fades.is_empty() })))
 }
 
 fn clip_fade(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -517,44 +548,47 @@ fn marked(e: &Engine, a: &Args) -> Result<(Vec<u32>, i64, i64), DawError> {
     Ok((tracks, s, t))
 }
 
-/// Cut every clip on `tracks` at `s` and `t`. Returns the clips made and the ids of the clips
-/// now wholly inside the marked part.
-fn cut_marked(e: &mut Engine, tracks: &[u32], s: i64, t: i64) -> (Vec<u32>, Vec<u32>) {
+/// Cut every clip on `tracks` at `s` and `t`, but for those that `spare` names. Returns the clips made
+/// and the ids of the clips now wholly inside the marked part.
+pub(super) fn cut_marked(e: &mut Engine, tracks: &[u32], s: i64, t: i64, spare: &dyn Fn(&Clip) -> bool) -> (Vec<u32>, Vec<u32>) {
     let mut made = Vec::new();
     for at in [s, t] {
         // Clips added by the first cut sit at the end of the list; they are cut by the second.
         for i in 0..e.project.clips.len() {
             if tracks.contains(&e.project.clips[i].track)
+                && !spare(&e.project.clips[i])
                 && let Some(id) = split_one(e, i, at)
             {
                 made.push(id);
             }
         }
     }
-    let inside = e.project.clips.iter().filter(|c| tracks.contains(&c.track) && c.start >= s && c.end() <= t).map(|c| c.id).collect();
+    let inside = e.project.clips.iter().filter(|c| tracks.contains(&c.track) && c.start >= s && c.end() <= t && !spare(c)).map(|c| c.id).collect();
     (made, inside)
 }
 
 fn range_split(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let (tracks, s, t) = marked(e, a)?;
-    let (made, inside) = cut_marked(e, &tracks, s, t);
+    let fades = faded_cut(e, clips_on(e, &tracks), &[s, t]);
+    let (made, inside) = cut_marked(e, &tracks, s, t, &|_| false);
     if inside.is_empty() {
         return Err(refuse("there is no clip in the marked part"));
     }
     Ok(Reply::new(
-        format!("Cut the marked part, beats {} to {}, into its own {}", short(beats(s)), short(beats(t)), if inside.len() == 1 { "clip".to_string() } else { plural(inside.len(), "clip") }),
-        json!({ "created": made, "inside": inside }),
+        format!("Cut the marked part, beats {} to {}, into its own {}{fades}", short(beats(s)), short(beats(t)), if inside.len() == 1 { "clip".to_string() } else { plural(inside.len(), "clip") }),
+        json!({ "created": made, "inside": inside, "fade_cut": !fades.is_empty() }),
     ))
 }
 
 fn range_delete(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let (tracks, s, t) = marked(e, a)?;
-    let (_, inside) = cut_marked(e, &tracks, s, t);
+    let fades = faded_cut(e, clips_on(e, &tracks), &[s, t]);
+    let (_, inside) = cut_marked(e, &tracks, s, t, &|_| false);
     if inside.is_empty() {
         return Err(refuse("there is no clip in the marked part"));
     }
     e.project.clips.retain(|c| !inside.contains(&c.id));
-    Ok(Reply::new(format!("Deleted beats {} to {} on {}", short(beats(s)), short(beats(t)), plural(tracks.len(), "track")), json!({ "removed": inside })))
+    Ok(Reply::new(format!("Deleted beats {} to {} on {}{fades}", short(beats(s)), short(beats(t)), plural(tracks.len(), "track")), json!({ "removed": inside, "fade_cut": !fades.is_empty() })))
 }
 
 fn range_fade(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -611,13 +645,16 @@ fn clip_take(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if notes.len() > MAX_NOTES {
         return Err(refuse(format!("a take of {} notes is more than a clip holds ({MAX_NOTES})", notes.len())));
     }
-    let n = e.project.clips.iter().filter(|c| c.track == track).count() + 1;
     let name = match a.text("name") {
         Some(n) => clean_name(n)?,
-        None => format!("Take {n}"),
+        // A name of its own: with Take 1 gone and Take 2 kept, the next one is no second Take 2.
+        None => {
+            let others: Vec<&str> = e.project.clips.iter().filter(|c| c.track == track).map(|c| c.name.as_str()).collect();
+            (others.len() + 1..).map(|n| format!("Take {n}")).find(|n| !others.contains(&n.as_str())).unwrap_or_default()
+        }
     };
     let count = notes.len();
-    let clip = Clip { id: e.project.next_clip_id, track, name, start, length, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes } };
+    let clip = Clip { id: e.project.next_clip_id, track, name, start, length, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content: Content::Midi { notes } };
     e.project.check_clip(&clip).map_err(refuse)?;
     let id = e.project.add_clip(clip);
     let c = &e.project.clips[e.project.clips.len() - 1];
@@ -641,6 +678,8 @@ fn clip_gain(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 fn clip_quantize(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let i = one_clip(e, a)?;
     let grid = ticks(range("grid", a.number("grid").unwrap_or(0.25), 1.0 / 64.0, 16.0, " beats")?)?.max(1);
+    let only = a.text("notes").map(|raw| notes::named(&e.project.clips[i], raw)).transpose()?;
+    let wanted = |k: usize| only.as_ref().is_none_or(|on| on[k]);
     let c = e.project.clip_mut(i);
     let origin = c.start - c.offset; // timeline tick of content tick 0
     // The first and last grid lines inside the clip: a note snapped to its end would neither be
@@ -651,13 +690,22 @@ fn clip_quantize(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         return Err(refuse("only MIDI clips can be quantized"));
     };
     let mut moved = 0;
-    for n in notes.iter_mut().filter(|n| first <= last && (from..to).contains(&(origin + n.start))) {
+    let shown = |n: &Note| first <= last && (from..to).contains(&(origin + n.start));
+    for (_, n) in notes.iter_mut().enumerate().filter(|(k, n)| shown(n) && wanted(*k)) {
         let snapped = (((origin + n.start) as f64 / grid as f64).round() as i64) * grid;
         let new = snapped.clamp(first, last) - origin;
         if new != n.start {
             n.start = new;
             moved += 1;
         }
+    }
+    // A note that runs into the next one of its pitch ends there, as it sounds (`rack::events`): the
+    // piano roll shows what is heard. (Also into one that was not asked for and stays.)
+    let mut presses: Vec<(u8, i64)> = notes.iter().map(|n| (n.pitch, n.start)).collect();
+    presses.sort_unstable();
+    for (_, n) in notes.iter_mut().enumerate().filter(|(k, n)| shown(n) && wanted(*k)) {
+        let next = presses.get(presses.partition_point(|p| *p <= (n.pitch, n.start))).filter(|p| p.0 == n.pitch);
+        n.length = next.map_or(n.length, |p| n.length.min(p.1 - n.start));
     }
     let id = c.id;
     Ok(Reply::new(format!("Quantized clip #{id}: {} moved", plural(moved, "note")), json!({ "moved": moved })))
@@ -674,29 +722,29 @@ fn clip_list(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         let track = e.project.track_index(c.track).map(|i| e.project.tracks[i].name.as_str()).unwrap_or("?");
         let name: String = c.name.chars().take(20).collect();
         let track: String = track.chars().take(16).collect();
-        text.push_str(&format!("{:>5}  {name:<20} {track:<16} {:>9} {:>9}  {}\n", format!("#{}", c.id), short(beats(c.start)), short(beats(c.length)), if c.is_audio() { "audio" } else { "midi" }));
+        text.push_str(&format!("{:>5}  {name:<20} {track:<16} {:>9} {:>9}  {}{}\n", format!("#{}", c.id), short(beats(c.start)), short(beats(c.length)), if c.is_audio() { "audio" } else { "midi" }, if c.mute { ", muted" } else { "" }));
     }
     Ok(Reply::new(text.trim_end().to_string(), json!(list.iter().map(|c| clip_json(c)).collect::<Vec<_>>())))
 }
 
-/// Notes as the user sees them: start in beats from the clip start.
+/// Notes as the user sees them: start in beats from the clip start, and the number that `notes.*` take.
 fn clip_notes(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let i = one_clip(e, a)?;
     let c = &e.project.clips[i];
     let Content::Midi { notes } = &c.content else { return Err(refuse("only MIDI clips have notes")) };
     let mut text = format!("Clip #{} '{}': {}\n", c.id, c.name, plural(notes.len(), "note"));
     let mut data = Vec::new();
-    for n in notes {
+    for (k, n) in notes.iter().enumerate() {
         let s = beats(n.start - c.offset);
-        text.push_str(&format!("  pitch {:>3}  start {:>8}  length {:>6}  velocity {:>3}\n", n.pitch, s, beats(n.length), n.velocity));
-        data.push(json!({ "pitch": n.pitch, "start": s, "length": beats(n.length), "velocity": n.velocity }));
+        text.push_str(&format!("  {:>5}  pitch {:>3}  start {:>8}  length {:>6}  velocity {:>3}\n", k + 1, n.pitch, s, beats(n.length), n.velocity));
+        data.push(json!({ "note": k + 1, "pitch": n.pitch, "start": s, "length": beats(n.length), "velocity": n.velocity }));
     }
     Ok(Reply::new(text.trim_end().to_string(), json!(data)))
 }
 
 // ---------------------------------------------------------------- notes
 
-fn midi_notes(e: &mut Engine, i: usize) -> Result<(i64, &mut Vec<Note>), DawError> {
+pub(crate) fn midi_notes(e: &mut Engine, i: usize) -> Result<(i64, &mut Vec<Note>), DawError> {
     let c = e.project.clip_mut(i);
     let offset = c.offset;
     match &mut c.content {
@@ -730,8 +778,9 @@ fn note_add(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         return Err(refuse(format!("a clip holds at most {MAX_NOTES} notes")));
     }
     notes.push(Note { pitch: p, start: start + offset, length, velocity: v });
+    let number = notes.len();
     check(e, i)?;
-    Ok(Reply::new(format!("Added note {p} at beat {} of clip #{}", beats(start), e.project.clips[i].id), json!({ "pitch": p, "start": beats(start) })))
+    Ok(Reply::new(format!("Added note {p} at beat {} of clip #{}", beats(start), e.project.clips[i].id), json!({ "note": number, "pitch": p, "start": beats(start) })))
 }
 
 fn note_remove(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -790,17 +839,35 @@ fn fill_clipboard(e: &mut Engine, idx: &[usize]) {
             (c.start - first, e.project.track_index(c.track).unwrap_or(0) as i64 - top, Clip::clone(c))
         })
         .collect();
-    e.clipboard = Clipboard { items, tempo: e.project.tempo_bpm, rate: e.project.sample_rate, journal: e.journal_no };
+    e.clipboard = Clipboard { items, notes: Vec::new(), tempo: e.project.tempo_bpm, rate: e.project.sample_rate, journal: e.journal_no };
+}
+
+/// With `--notes`: these notes of one clip go to the clipboard. The clip, and which they are.
+fn fill_with_notes(e: &mut Engine, idx: &[usize], a: &Args) -> Result<Option<(usize, Vec<bool>, usize)>, DawError> {
+    let Some(raw) = a.text("notes") else { return Ok(None) };
+    let [i] = *idx else { return Err(DawError::new(Code::BadArgument, "notes are copied out of one clip")) };
+    let on = notes::named(&e.project.clips[i], raw)?;
+    let notes = notes::copied(&e.project.clips[i], &on);
+    let count = notes.len();
+    e.clipboard = Clipboard { notes, journal: e.journal_no, ..Default::default() };
+    Ok(Some((i, on, count)))
 }
 
 fn edit_copy(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let idx = clip_indices(e, a.need_text("clips")?)?;
+    if let Some((_, _, count)) = fill_with_notes(e, &idx, a)? {
+        return Ok(Reply::new(format!("Copied {}", plural(count, "note")), json!({ "clipboard": count })));
+    }
     fill_clipboard(e, &idx);
     Ok(Reply::new(format!("Copied {}", plural(idx.len(), "clip")), json!({ "clipboard": idx.len() })))
 }
 
 fn edit_cut(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let idx = clip_indices(e, a.need_text("clips")?)?;
+    if let Some((i, on, count)) = fill_with_notes(e, &idx, a)? {
+        notes::take_out(e, i, &on)?;
+        return Ok(Reply::new(format!("Cut {}", plural(count, "note")), json!({ "clip": e.project.clips[i].id, "count": count })));
+    }
     fill_clipboard(e, &idx);
     let ids: Vec<u32> = idx.iter().map(|&i| e.project.clips[i].id).collect();
     let gone: std::collections::HashSet<u32> = ids.iter().copied().collect();
@@ -809,6 +876,9 @@ fn edit_cut(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 }
 
 fn edit_paste(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    if !e.clipboard.notes.is_empty() {
+        return Err(refuse(format!("the clipboard holds {}, not clips: open a MIDI clip in the piano roll, then paste", plural(e.clipboard.notes.len(), "note"))));
+    }
     if e.clipboard.items.is_empty() {
         return Err(DawError::new(Code::ClipboardEmpty, "the clipboard is empty"));
     }
@@ -832,10 +902,11 @@ fn edit_paste(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     for (dt, dtrack, clip) in items {
         let ti = usize::try_from(base_track + dtrack).ok().filter(|&t| t < e.project.tracks.len());
         let Some(ti) = ti else { return Err(refuse("the pasted clips would run past the last track")) };
-        let mut c = Clip { track: e.project.tracks[ti].id, start: at + dt, ..clip };
+        let mut c = Clip { track: e.project.tracks[ti].id, ..clip };
         if c.has_audio_file() && (old != new || copied_at != rate) {
-            retime(&mut c, old, new, rate);
+            retime(&mut c, old, new, rate, at + dt);
         }
+        c.start = at + dt;
         e.project.check_clip(&c).map_err(refuse)?;
         created.push(e.project.add_clip(c));
     }
@@ -883,6 +954,7 @@ fn project_demo(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         gain_db: 0.0,
         fade_in: 0,
         fade_out: 0,
+        mute: false,
         content: Content::Audio { source: format!("{name}.wav"), source_length: b(len + 4), frames: 0, rate: 0 },
     };
     let midi = |track: u32, name: &str, start: i64, len: i64, notes: Vec<Note>| Clip {
@@ -895,6 +967,7 @@ fn project_demo(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         gain_db: 0.0,
         fade_in: 0,
         fade_out: 0,
+        mute: false,
         content: Content::Midi { notes },
     };
     let chords = |bars: i64, rnd: &mut dyn FnMut() -> f64, long_only: bool| -> Vec<Note> {

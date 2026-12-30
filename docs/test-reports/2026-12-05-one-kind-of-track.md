@@ -26,15 +26,15 @@ Not verified: anything by ear, Keyscape or Omnisphere in the wrench's list, the 
 
 | # | Step | Expected | Pass / Fail | What actually happened |
 |---|---|---|---|---|
-| 1 | Settings, Audio: hover **Exclusive** and **Shared** | Each says what it means. Choose Exclusive; the line under it names the UMC ASIO Driver | | |
+| 1 | Settings, Audio: hover **Exclusive** and **Shared** | Each says what it means. Choose Exclusive; the line under it names the UMC ASIO Driver | By machine 2026-12-28: pass, but for the UMC's name | |
 | 2 | Click **+ Input** | A track hearing input 1 ("In 1"), guitar in both ears. No "+ Add audio" in its lane | | |
 | 3 | Click "In 1" | Input 1, Input 2, Inputs 1-2, each with a small level bar; the current one ticked; no "No input" | | |
 | 4 | Click the track's **wrench** | Browse for audio, Input, Remove input, Instrument: the first eight, those used last on top (Keyscape among them, or behind More instruments) | | |
 | 5 | In the wrench, pick **Keyscape** (or More instruments, then Keyscape) | Keyscape loads on the same track and its window opens; the track shows "Keyscape" and a keyboard button; the guitar is still heard; the Axiom plays Keyscape | | |
 | 6 | Wrench, **Browse for audio**, pick a file; do it again | Each file lands after the last clip on that track | | |
-| 7 | Settings, Audio: choose **Shared**, then switch the Device to your speakers and back | No error boxes over the window. If an input cannot be heard, the "In 1" button turns red and the Console tab shows a red count; the Console says why | | |
-| 8 | Wrench, **Remove input**; then right-click the track | The guitar stops; the right-click menu has the same lines as the wrench plus Rename, Move, Effects, Remove track | | |
-| 9 | Project menu (the name, top left): **Browse for audio…** | Adds a file to the selected track after its last clip | | |
+| 7 | Settings, Audio: choose **Shared**, then switch the Device to your speakers and back | No error boxes over the window. If an input cannot be heard, the "In 1" button turns red and the Console tab shows a red count; the Console says why | By machine 2026-12-28: pass on the laptop's 3 outputs; the UMC: his | |
+| 8 | Wrench, **Remove input**; then right-click the track | The guitar stops; the right-click menu has the same lines as the wrench plus Rename, Move, Effects, Remove track | By machine 2026-12-28: pass | |
+| 9 | Project menu (the name, top left): **Browse for audio…** | Adds a file to the selected track after its last clip | By machine 2026-12-28: pass | |
 
 ## When a step fails
 

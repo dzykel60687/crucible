@@ -145,13 +145,25 @@ impl Values {
     }
 }
 
+/// A number as people write it: a comma may stand for the point ("-6,5"), and the minus sign may be
+/// the longer one of a word processor. Not "8,000", which is eight to some and eight thousand to
+/// others.
+pub fn number(raw: &str) -> Option<f64> {
+    let t = raw.trim().replace('\u{2212}', "-");
+    match t.split_once(',') {
+        None => t.parse().ok(),
+        Some((whole, part)) if part.contains([',', '.']) || (part.len() == 3 && whole.trim_start_matches(['-', '+']) != "0") => None,
+        Some(_) => t.replace(',', ".").parse().ok(),
+    }
+}
+
 impl Param {
     /// Check a value for this parameter. Choices and switches take their index or name.
     pub fn parse(&self, raw: &str) -> Result<f64, String> {
         let raw = raw.trim();
         match self.control {
             Control::Number { min, max, unit } => {
-                let v: f64 = raw.trim_end_matches(unit).trim().parse().map_err(|_| format!("{} takes a number, not '{raw}'", self.label))?;
+                let v = number(raw.trim_end_matches(unit)).ok_or_else(|| format!("{} takes a number, for example {}, not '{raw}'", self.label, self.default))?;
                 if !(min..=max).contains(&v) {
                     return Err(format!("{} {v} is outside {min} to {max} {unit}", self.label));
                 }

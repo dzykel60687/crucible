@@ -32,11 +32,11 @@ interface being unplugged in the middle of an export or a take.
 | 3 | Click **In 1** on a track and play the guitar | The bar beside Input 1 moves. Then type `input.status` in the Console and **write down the line "The driver calls its inputs: ..."**. ("mono: both ears" in the menu is Crucible's own text: the driver gave only a number) | | |
 | 4 | Look at the Keyscape track, then choose another patch in Keyscape and press **Ctrl+S** | Does the patch's name stand after "Keyscape" on the track? Most likely not: then run the command below (it reads what Ctrl+S saved) | | |
 | 4b | Pull the UMC's USB cable out while a key is held, wait, plug it back in | No note hangs; within a few seconds the instrument and the guitar are heard again by themselves | | |
-| 5 | Drag a clip about while the song plays; press **Space** in the middle of it; press **Escape** before letting go | It stops and starts; Escape puts the clip back; no click or stuck note | | |
-| 6 | Hold **Space** for two seconds; press **Ctrl+D** a few times fast; Ctrl+Z all of it | Starts once; copies end to end; undo takes them back one by one | | |
-| 7 | Export a long song as MP3, then **Cancel** half-way; export again over an old file | A percentage; no file left; it asks before replacing | | |
-| 8 | Record from the Axiom; meanwhile click the ruler and change the tempo | The take goes on; it says "Not while recording"; Stop makes a clip where you played | | |
-| 9 | Double-click the project's file while it is open in Crucible | A second window says it is open already and does not touch it | | |
+| 5 | Drag a clip about while the song plays; press **Space** in the middle of it; press **Escape** before letting go | It stops and starts; Escape puts the clip back; no click or stuck note | By machine 2026-12-28: pass. Clicks: his ears | |
+| 6 | Hold **Space** for two seconds; press **Ctrl+D** a few times fast; Ctrl+Z all of it | Starts once; copies end to end; undo takes them back one by one | By machine 2026-12-28: pass | |
+| 7 | Export a long song as MP3, then **Cancel** half-way; export again over an old file | A percentage; no file left; it asks before replacing | By machine 2026-12-28: pass | |
+| 8 | Record from the Axiom; meanwhile click the ruler and change the tempo | The take goes on; it says "Not while recording"; Stop makes a clip where you played | By machine 2026-12-28: pass, with the test instrument | |
+| 9 | Double-click the project's file while it is open in Crucible | Crucible's window comes to the front and says it is open already (0.0.14: a second window says so) | By machine 2026-12-28: pass | |
 | 10 | Whatever you can think of to break it | F9 when something is odd | | |
 
 For step 4, in PowerShell (it only reads):

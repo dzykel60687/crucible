@@ -53,8 +53,8 @@ crucible/
                                 parameter tables. Plain arithmetic. Portable.
     crucible-audio-io/          SEAM 1. AudioBackend trait plus one module per driver API.
     crucible-midi-io/           SEAM 1. MidiBackend trait.
-    crucible-plugin-host/       VST3 hosting and scanning. SEAM 2 lives in an editor_window module.
-    crucible-test-synth/        a tiny VST3 instrument for tests (D-044). Never shipped.
+    crucible-plugin-host/       VST3 hosting and scanning. SEAM 2: editor_window, module_loader, plugin_paths.
+    crucible-test-synth/        a tiny VST3 instrument for tests (D-044), which goes wrong on request. Never shipped.
     crucible-project/           file format, save, load, autosave, crash journal. Portable.
     crucible-cli/               the `crucible` binary: command-line front end over every command,
                                 plus diagnostics (devices, plugins, report). Shell, scripts, JSON.
@@ -68,7 +68,10 @@ crucible/
                                 `progress` reads and stops an export without the engine's lock.
     src/                        TypeScript UI, no framework. Canvas for timeline, piano roll, meters.
                                 Nothing is shown that the engine cannot do (D-038). transport.ts is
-                                the transport, devices.ts the audio devices, trail.ts the log trail.
+                                the transport, looping.ts the loop and the metronome, piano.ts the
+                                piano roll, takes.ts clips over each other, files.ts songs opened
+                                before and MIDI files, devices.ts the audio devices, trail.ts the
+                                log trail.
   spikes/
     m0-omnisphere/              throwaway test program. Deleted or archived after M0.
   docs/
@@ -80,19 +83,56 @@ Getting this wrong is the classic way audio software fails, so it is fixed up fr
 
 | Thread | Owns | Rules |
 |---|---|---|
-| **Main** | The OS event loop, which Tauri owns (the CLI runs its own for headless export). Plugin editor windows. **Every VST3 call except `process` and `setProcessing`:** creation, `setupProcessing`, `setActive`, bus layout, state get and set, latency queries, all controller calls. | Never blocks on the audio thread. The engine posts plugin work to a main-thread job queue that the front end drains (`12-known-daw-problems.md` P3). |
+| **Main** | The OS event loop, which Tauri owns (the CLI runs its own for headless export). Plugin editor windows. **Every VST3 call except `process` and `setProcessing`:** creation, `setupProcessing`, `setActive`, bus layout, state get and set, latency queries, all controller calls. | Never blocks on the audio thread: a plugin that is at a block of sound is waited for two seconds at most (2026-12-28). The engine posts plugin work to a main-thread job queue that the front end drains (`12-known-daw-problems.md` P3). |
 | **Audio** | The driver callback. Runs the render graph. Calls each plugin's `process`. | The real-time rule, below. |
 | **Input** (built 2026-12-04, D-057) | Only while a track listens to its input: the input's callback turns the driver's samples into floats and leaves them in a lock-free queue (`crucible-audio-io` `input.rs`), which the audio callback reads into the listening tracks. With ASIO it is the same driver call as the output's, just before it; otherwise a shared-mode stream of its own. | The real-time rule. Never waits: a full queue drops the new samples and counts them. |
 | **Engine control** | Applies commands, edits the project model, builds new graph snapshots. | Hands snapshots to the audio thread by atomic swap. Never calls into a plugin itself: it asks the main thread. |
-| **Feeder** (built 2026-11-23, D-034) | Playback of everything that is not being played live: runs `audio::render`, clip files and effects included, and since D-056 the instruments of tracks the keyboards do not play, about 40 ms ahead of the listener into a lock-free queue. | Audio priority, but not the callback: it may read disks and take bursts. The callback only copies from its queue. Tracks played live (M3) will be rendered in the callback instead. |
+| **Feeder** (built 2026-11-23, D-034) | Playback of everything that is not being played live: runs `audio::render`, clip files and effects included, and since D-056 the instruments of tracks the keyboards do not play, about 40 ms ahead of the listener into a lock-free queue. | Audio priority, but not the callback: it may read disks and take bursts. The callback only copies from its queue, and begins (at Play, after a jump or a dropout) with a whole request of the driver's. Tracks played live (M3) will be rendered in the callback instead. Turns back at a loop's end and leaves a mark in the queue (D-065). Stop waits two seconds for it at most; stuck in a file or a plugin, it is left to itself. |
 | **Mixing crew** (built 2026-12-03, D-055, D-056) | The instruments and effects of the tracks the feeder or an export is mixing, one track per thread at a time: the processors less two, seven at most. With the setting "Live instruments: Several cores", the callback has one too, for the instruments played live. | Audio priority for playback, normal for an export. The callback waits for its crew only when the person turned that on: the one exception to the real-time rule. Hold `NoDenormals` (D-052), as every thread that mixes does while it mixes. The mix is the same samples with or without them. |
 | **Disk** | Record writer, clip stream reader, waveform peak builder. | Talk to the audio thread only through ring buffers. |
+| **Device keeper** (2026-12-28) | The window program's: four times a second it tells the engine whether Crucible is in front and calls `Engine::tend`, which looks after the audio device and the MIDI keyboards, has a running take written down and stops the song at its end, also while the window is minimised and asks nothing. | Only tries for the engine's lock, never waits for it. |
+| **One per driver call** (2026-12-28) | Opening, holding and letting go of a stream, listing the devices, opening and closing a MIDI port: each on a thread of its own (`patience.rs`, `crucible-midi-io`). | Whoever holds the engine waits a few seconds at most, then goes on without that driver; the thread ends when the driver answers. |
 | **Scanner process** | A separate executable that loads plugins to read their metadata. | If a plugin crashes during a scan, only the scanner dies. |
 
 Host callbacks from plugins (`restartComponent`, `setDirty`, parameter edits) arrive on any thread,
 including the audio thread and in the middle of a state load. They only set a flag or push to a
 lock-free queue and return; the main thread acts on them later (`12-known-daw-problems.md` P4).
 Corrected 2026-11-21 after that research; the earlier table left plugin lifecycle calls unassigned.
+
+### The loop, the click and the count-in (D-065)
+
+**The queue turns back.** The feeder mixes about 40 ms ahead into the queue, so a loop has to turn there and not
+in the callback. When the feeder reaches the loop's end it writes on from the loop's start and leaves a *mark*
+(`laps.rs`, `Marks`): at this place of the queue the song goes back to that frame. The callback reads the queue
+in *runs* (`Run`): stretches in which the song's position simply counts on, cut at the marks, at the end of a
+count-in and where the queue is empty. Everything timed by the song goes run by run: the live instruments, the
+take, the click. Live tracks therefore turn at the same sample as the mixed ones. Every change of the loop goes
+through one function, `Session::set_lap`: if what is queued no longer fits, it is dropped and mixed again from
+where the listener is, with the usual 5 ms fade; loop and jump travel in one message.
+
+The callback looks up the queue's *end* first, then the jumps, then the marks, and takes nothing beyond that end;
+the feeder writes them the other way round (`Shared::jump`, `Marks::push`, then the sound). So whatever sound is
+taken, the jump or mark it belongs to is known. Until 2026-12-29 the end was looked up last: a jump made in that
+instant gave its first sound out as the old place's, and the playhead and the live instruments were off by as
+much until the next jump.
+
+**An instrument changes hands by its place in the queue, not by a frame** (`HandOver`): in a loop the same frame
+comes by again and again. The feeder says after which place of the queue it has let the plugin go, and at which
+frame of the song; the callback takes over there.
+
+**The last 5 ms before the turn** (`Seam` in `audio.rs`) are the loop's end fading out and what lies before its
+start fading in, clip by clip and before the effects; so the first sample of the next lap follows on from its own
+past.
+
+**The click** (`click.rs`) is made in the callback after `Strip` and the meters, from two short sounds computed
+when the device opens. It is not in `audio::render`, so an export cannot have it.
+
+**The count-in** is a number of frames in `Shared.hold` which the callback counts down before it takes anything
+from the queue (`What::Count`): it cannot be late, whatever the feeder does. Keys sound meanwhile; the take notes
+them in `early` and settles at the end of the count which of them belong to it. The feeder mixes nothing until a
+quarter of a second of the count is left (`Shared::too_early`): what is muted, deleted or turned down in the count
+is not heard, and no instrument has been given a note if Stop comes. Meanwhile it opens and reads the files of the
+first blocks.
 
 ### The real-time rule
 
@@ -131,8 +171,11 @@ Rules:
 - The engine is the single source of truth. The UI holds a read-only mirror.
 - Commands go one at a time, in the order issued (`app/src/engine.ts`). The window runs them off
   its main thread, so a slow command never freezes painting. Beside that queue go only the system's
-  pickers, `plugin.scan` and `plugin.folder`, `audio.devices --probe`, `report` and `mark` (`ask`),
-  and an export's progress and Cancel (`progress`): none of them may wait for the command before.
+  pickers, `plugin.scan` and `plugin.folder`, `audio.devices --probe`, `audio.import`, `audio.peaks`
+  (one after the other), `report` and `mark` (`ask`), and an export's progress and Cancel (`progress`):
+  none of them may wait for the command before. So any other command can overtake them, opening another
+  project too: what `audio.import` and `audio.peaks` have read by then is dropped (`Engine::wants`), and
+  waveforms still waiting for their turn are not asked for (`wave.ts`).
 - Undo and redo live in the engine, as a command history over the project model.
 - Command and event types are defined once in Rust and the TypeScript types are generated from
   them, so the two sides cannot drift. **(unverified: the exact tooling)**
@@ -195,7 +238,20 @@ No sends or buses in version 1.
   The processor and editor split above is still to do; until then the lock's cost is counted.
 - **Crash safety, version 1:** plugins run in-process. A plugin crash can take the app down, so
   the defence is frequent autosave plus the crash journal in the project store. Out-of-process
-  hosting is revisited after M3. It costs latency and a great deal of complexity.
+  hosting is revisited after M3. It costs latency and a great deal of complexity. A plugin that took
+  Crucible down is left out the next time (E4020, 2026-12-28), so the project always opens.
+- **A plugin that hangs in its sound** (2026-12-28) keeps the audio thread it was called on, and the lock,
+  for good. The main thread waits for one that is at a block for two seconds, then says that it is busy; a
+  sampler that loads a big sound can be. After ten seconds in one block it counts as hung: saving,
+  exporting, removing and closing say so (`HANGS` in `instance.rs`) and go on without it, with the settings
+  that were last saved. Removing and exporting cannot be asked for again as saving can, so they wait those
+  ten seconds, on the engine's thread (`wait_out`). While the main thread wants a plugin the audio half
+  keeps out (`KeepOut`), so one that is merely too slow can still be saved and its window closed.
+  Whether a plugin's window is open is noted (`Instance::shown`), so `instrument.status`, asked ten times
+  a second, never waits for the main thread: a message box that a plugin has open there held up Stop.
+- **A plugin's file stays loaded** until the program ends (`module_loader.rs`, 2026-12-28): threads of its
+  own may outlive it. What it holds in memory is given back when it is taken down; its file can only be
+  replaced by an installer once Crucible is closed.
 
 Known facts about the reference plugins:
 
@@ -217,28 +273,66 @@ MySong/
 
 A clip, and an IR Reverb, name their file by its full path. In the project file a file inside
 the project's folder is written relative to it with `/` (`takes/take 1.wav`), so the folder
-copied whole opens whole on another PC; any other file is written in full. A missing file is
+copied whole opens whole on another PC; any other file is written in full. A file is in that folder
+whichever way it was reached: other capitals, a link, a share with and without a letter. A missing file is
 named on open (E5018), drawn red and silent, refused by an export, and found again with
-`audio.locate` (a double-click on the clip). Save as with `--copy-audio` copies the files into
-the project's folder and uses the copies, for taking a project to another PC.
+`audio.locate` (a double-click on the clip): the other missing files that moved along with it are
+found by their place, never by name alone. So are those that went along when the project's folder was
+renamed while it was open, at the save into it and when a crash is recovered there: same place in the
+folder, same length and rate. Save as with `--copy-audio` copies the files into
+the project's folder and uses the copies, for taking a project to another PC; it says how far it is and
+can be stopped between two files, and then nothing was saved. A file in the system's
+temporary folder (dragged out of an archive or a mail) is copied at import, as it will be gone; one
+that is refused is not. A copy made for the question about its rate stays if the answer is no.
 
 Working files are out of sight in the per-user folder, `projects/<key of the file's path>/`:
-`journal.log` (commands since the last save, for crash recovery), `peaks/` (waveform outlines,
-rebuilt when missing) and `plugin-state/` (the settings as loose files, for loading). Losing
-that folder loses nothing that was saved. A project that was never saved keeps the same things
-in its own folder under `unsaved/` (D-042).
+`journal.log` (commands since the last save, and a take that is running, for crash recovery),
+`peaks/` (waveform outlines, rebuilt when missing) and `versions/` (what the project's file held
+before its last ten saves, and one a day for two weeks: `project.versions`, which also lists those of a
+project whose file is damaged or gone; the window offers them then). Closed with nothing unsaved, the
+journal is emptied: an edit and its undo are no crash. Its first line
+says which version of the project's file it was begun for, also when there is no change in it. By that a
+project that was moved or renamed in Explorer, or has another drive letter, finds its journal and its
+older versions again. Nobody can tell a moved project from a copy whose original is out of reach, so
+unless both paths lead to the same file the journal is copied, not moved, and it is said where the changes
+were made. Losing that folder loses nothing that was saved.
+
+The plugins' settings are held in memory between the file and the plugins; those a plugin refuses, or of
+one that is not installed, are saved again as they are.
+
+A project that was never saved has a folder of its own under `unsaved/` (D-042), made with its first
+change: its journal, the project it began as if that was not an empty one, and files it brought along.
+A crash, or Windows restarting, leaves it there, and `project.unsaved` offers it at the next start. Opened
+with `project.recover`, it still stays there until it is saved or dropped. The first save brings the files
+in it along, also those that only undo, redo or the clipboard still use, and then the folder goes.
+
+A project opened out of the system's temporary folder (a double-click inside a ZIP file or a mail) is such a
+project too: a copy, not saved yet, so Save asks where to and a crash loses nothing. A save into that
+folder, when somebody names it, is made and said; from then on that file opens like any other, with what a
+crash left and its older versions, and it is said again (`crucible_project::is_known`: it has a journal).
 
 Before format 8 the folder held `project.json`, `journal.log`, `plugin-state/` and `cache/`.
 Such a folder still opens; its first save writes the one file and moves the old files into
 `before one-file projects/` there. Nothing is deleted.
 
-- Saving is atomic: write a temporary file, flush it to disk, then rename it over the old one.
+- Saving is atomic: write a temporary file, flush it to disk, then rename it over the old one. What
+  another program holds for a moment (a sync program, a virus scanner) is waited for, two seconds at
+  most. All writes that somebody would miss go through `crucible_diagnostics::files`, where the tests
+  make each of them fail in turn.
+- Files are read beside the engine where it can take long (`Engine::ahead`: outlines and imports), so
+  that Play and Stop never wait for a file that is only online.
 - Nothing machine-specific goes in here. No device names, buffer sizes, plugin paths or window positions.
   The one exception, accepted with D-049: an audio file outside the project's folder is named by
   its full path on this PC (Save as with copying makes a project free of them).
-- Machine settings live in the per-user application data folder.
-- Imported audio is used where it is, never copied or changed (D-049). WAV at the project's
-  rate streams from disk; MP3, FLAC and other rates play from memory (D-039).
+- Machine settings live in the per-user application data folder, and so does the list of songs opened before
+  (`recent.json`, `recent.rs`). That list is kept only for the window: the command line and the tests have none.
+- The project format is 12 since 2026-12-29: a clip may say `mute` (D-067). A file from before opens as ever; an
+  older Crucible refuses a newer file rather than play a clip that should be silent.
+- Imported audio is used where it is, never copied or changed (D-049). WAV and AIFF at the project's
+  rate stream from disk; MP3, FLAC, M4A, OGG and other rates play from memory (D-039, D-066). `formats.rs` holds
+  which endings there are, and says by a file's first bytes who reads it: `wav.rs` or symphonia, with `mp4.rs`
+  for what an M4A says about itself and `ogg.rs`, which checks every page of an OGG and hands on the good ones.
+- MIDI files are read once (`smf.rs`) and become ordinary clips; the song does not name the file.
 
 ## Candidate crates
 
@@ -254,7 +348,7 @@ Record the outcome in `08-decisions.md`.
 | Lock-free queues | `rtrb` | For audio-thread messaging. |
 | Allocation detector | `assert_no_alloc` | Debug builds only. |
 | WAV write | `hound` | Stops at 4 GB per file (T7). Reading is Crucible's own since D-061: `crucible-engine/src/wav.rs` |
-| Decoding other formats | `symphonia` | For import. |
+| Decoding other formats | `symphonia` | For import: MP3, FLAC, M4A (AAC, Apple Lossless), OGG Vorbis. |
 | FLAC encoding | `flacenc` or a libFLAC binding | **(unverified: which is better maintained)** |
 | Sample-rate conversion | `rubato` | `..\music-editor` uses soxr instead. Compare quality before choosing. |
 | Loudness metering | `ebur128` | Already used in `..\music-editor`. |
@@ -272,7 +366,7 @@ These are where the time will go. None is a surprise.
 |---|---|---|
 | Plugin windows and the main thread | Windows must be created and pumped on the main thread, which Tauri owns. A public write-up reports crashes on every attempt until this was done right. | Use Tauri's run-on-main-thread hook. Service plugin windows from the main event loop. Prove it in M0 and again in M1. |
 | Creating windows from a command handler | Tauri's docs say creating a window from a synchronous command deadlocks on Windows. | Create windows only from async commands or from the main-thread hook. |
-| Keyboard focus | When a plugin window has focus, the space bar should still start and stop playback. | Forward keys the plugin does not handle. Test with Omnisphere's patch browser, which wants typing. |
+| Keyboard focus | When a plugin window has focus, the space bar should still start and stop playback. | Keys that reach the plugin's outer window go to the page (built 2026-12-28; docs/12, P14). Test with Omnisphere's patch browser, which wants typing. |
 | Plugins that deviate from the spec | Closed binaries, no source. | Test against the reference plugins early and often. Keep a compatibility table in `07-hardware-and-testing.md`. |
 | Glitch-free audio under load | Sample-streaming instruments spike CPU and disk. | Overrun counter, per-machine buffer size, and a "freeze track to audio" feature later. |
 | Canvas timeline speed | Depends entirely on how it is coded. | M1 stress prototype with thousands of clips before any real UI is built. |

@@ -14,6 +14,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 vst3 = "0.3"
 
-# PLATFORM: Windows only, for the editor's child window in src/platform_windows.rs.
+# PLATFORM: Windows only, for the editor's child window and the tests' hidden desktop in src/platform_windows.rs.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

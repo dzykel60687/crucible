@@ -82,6 +82,21 @@ pub(crate) fn on_com_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 's
     .expect("WASAPI worker thread panicked")
 }
 
+/// The same for a question that whoever holds the engine asks: Windows' sound system can hang too.
+pub(crate) fn ask_windows<T: Send + 'static>(f: impl FnOnce() -> Result<T, DawError> + Send + 'static) -> Result<T, DawError> {
+    const WHO: &str = "Windows' sound system";
+    crate::patience::may_ask(WHO)?;
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let _ = wasapi::initialize_mta();
+        let out = f();
+        wasapi::deinitialize();
+        let _ = tx.send(out);
+    });
+    let (answer, _) = crate::patience::answer(WHO, "asked for its devices", crate::patience::PATIENCE, &rx, thread)?;
+    answer.unwrap_or_else(|| Err(DawError::new(Code::AudioDriverError, "the thread that asked Windows for its audio devices ended early (the log has the reason)")))
+}
+
 // ---------------------------------------------------------------- capability probe
 
 /// Check every active device, both directions, for exclusive-mode formats and periods.
@@ -157,15 +172,13 @@ struct Opened {
     event: wasapi::Handle,
     fmt: DeviceSampleFormat,
     info: OpenedOutput,
+    /// What the person should know about it.
+    notes: Vec<String>,
 }
 
 fn open_render(device_name: Option<&str>, rate: u32, period_frames: Option<u32>) -> Result<Opened, DawError> {
     let enumerator = DeviceEnumerator::new().map_err(|e| explain(&e))?;
-    let device = match device_name {
-        None => enumerator.get_default_device(Direction::Render).map_err(|e| explain(&e))?,
-        Some(needle) => find_render_device(&enumerator, needle)?,
-    };
-    let name = device.get_friendlyname().unwrap_or_default();
+    let (device, name) = find_render_device(&enumerator, device_name)?;
     let channels = device_channels(&device);
     let mut client = device.get_iaudioclient().map_err(|e| explain(&e))?;
     // Before the stream starts this thread may still write to the log. Every step of the
@@ -220,12 +233,18 @@ fn open_render(device_name: Option<&str>, rate: u32, period_frames: Option<u32>)
     let render = client.get_audiorenderclient().map_err(|e| explain(&e))?;
     let buffer_frames = client.get_buffer_size().map_err(|e| explain(&e))?;
     say(format!("opened with a {buffer_frames}-frame buffer"));
+    let mut notes = Vec::new();
+    if crate::windows_volume::of(&device).is_some_and(|v| !v.in_hardware) {
+        // Said, and nothing is changed: at full level into headphones it is a surprise.
+        notes.push("Windows' volume and its mute key do nothing in exclusive mode on this device. Use the master fader, or the knob on the device.".to_string());
+    }
 
     Ok(Opened {
         client,
         render,
         event,
         fmt,
+        notes,
         info: OpenedOutput {
             device: name,
             sample_rate: rate,
@@ -361,12 +380,15 @@ pub fn stream_test(device_name: Option<String>, rate: u32, seconds: f64) -> Excl
 
 /// A running exclusive-mode output. Dropping it stops the stream and joins its thread.
 pub struct ExclusiveOutput {
+    /// The driver, in words, for who waits for it.
+    who: String,
     stop: Arc<AtomicBool>,
     /// Set by the audio thread when the stream ends on its own with an error.
     failure: Arc<Mutex<Option<DawError>>>,
     stats: Arc<SharedStats>,
-    thread: Option<std::thread::JoinHandle<Result<(), DawError>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     info: OpenedOutput,
+    notes: Vec<String>,
 }
 
 impl ExclusiveOutput {
@@ -376,9 +398,12 @@ impl ExclusiveOutput {
     pub fn stats(&self) -> StreamStats {
         self.stats.snapshot()
     }
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
     /// Why the stream stopped by itself, if it did (device unplugged, driver reset).
-    pub fn failure(&self) -> Option<DawError> {
-        self.failure.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    pub fn failed(&self) -> &Mutex<Option<DawError>> {
+        &self.failure
     }
     /// Stop and return the error that ended the stream early, if any.
     pub fn stop(mut self) -> Result<(), DawError> {
@@ -386,10 +411,10 @@ impl ExclusiveOutput {
     }
     fn shutdown(&mut self) -> Result<(), DawError> {
         self.stop.store(true, Ordering::Relaxed);
-        match self.thread.take() {
-            Some(t) => t.join().unwrap_or_else(|_| Err(DawError::new(Code::Panic, "the audio thread panicked"))),
-            None => Ok(()),
+        if let Some(t) = self.thread.take() {
+            crate::patience::end_of(&self.who, crate::patience::PATIENCE, t)?;
         }
+        self.failure.lock().unwrap_or_else(|p| p.into_inner()).clone().map_or(Ok(()), Err)
     }
 }
 
@@ -410,11 +435,13 @@ pub fn open_output(
     src_channels: usize,
     callback: OutputCallback,
 ) -> Result<ExclusiveOutput, DawError> {
+    let who = format!("{} (exclusive mode)", device_name.as_deref().unwrap_or("the default output"));
+    crate::patience::may_ask(&who)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(SharedStats::default());
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<OpenedOutput, DawError>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(OpenedOutput, Vec<String>), DawError>>();
     let failure = Arc::new(Mutex::new(None));
-    let mut callback = crate::guarded(callback, failure.clone());
+    let mut callback = crate::guarded(callback, failure.clone(), stop.clone());
     let (stop_t, stats_t, failure_t) = (stop.clone(), stats.clone(), failure.clone());
 
     let thread = std::thread::Builder::new()
@@ -429,7 +456,7 @@ pub fn open_output(
                     Err(e)
                 }
                 Ok(o) => {
-                    let _ = ready_tx.send(Ok(o.info.clone()));
+                    let _ = ready_tx.send(Ok((o.info.clone(), o.notes.clone())));
                     render_loop(&o, src_channels.max(1), &stop_t, &stats_t, None, &mut *callback)
                 }
             };
@@ -438,56 +465,61 @@ pub fn open_output(
                 // Not real-time any more: the stream has ended.
                 *failure_t.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
             }
-            result
         })
         .map_err(|e| DawError::new(Code::StreamStartFailed, format!("could not start the audio thread: {e}")))?;
 
-    match ready_rx.recv() {
-        Ok(Ok(info)) => Ok(ExclusiveOutput { stop, failure, stats, thread: Some(thread), info }),
-        Ok(Err(e)) => {
-            let _ = thread.join();
-            Err(e)
+    let mut out = match crate::patience::answer(&who, "opened", crate::patience::PATIENCE, &ready_rx, thread) {
+        Ok((Some(Ok((info, notes))), thread)) => ExclusiveOutput { who, stop, failure, stats, thread: Some(thread), info, notes },
+        Ok((Some(Err(e)), thread)) => return crate::patience::end_of(&who, crate::patience::PATIENCE, thread).and(Err(e)),
+        Ok((None, _)) => return Err(DawError::new(Code::StreamStartFailed, "the audio thread ended before opening the device")),
+        Err(e) => {
+            stop.store(true, Ordering::Relaxed);
+            return Err(e);
         }
-        Err(_) => Err(DawError::new(Code::StreamStartFailed, "the audio thread ended before opening the device")),
+    };
+    // Open, and does it ask for sound? (See the same place in output.rs.)
+    let t0 = Instant::now();
+    while out.stats.wakeups.load(Ordering::Relaxed) == 0 {
+        let failed = out.failure.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if failed.is_some() || t0.elapsed() > crate::output::FIRST_CALL {
+            let e = failed.unwrap_or_else(|| DawError::new(Code::DriverSilent, format!("{} opened in exclusive mode, and did not ask for sound within {:.0} s", out.info.device, crate::output::FIRST_CALL.as_secs_f64())));
+            let _ = out.shutdown();
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- helpers
 
-fn find_render_device(enumerator: &DeviceEnumerator, needle: &str) -> Result<wasapi::Device, DawError> {
-    let lower = needle.to_lowercase();
-    let collection = enumerator.get_device_collection(Direction::Render).map_err(|e| explain(&e))?;
+/// The devices there are in one direction, each with a name of its own (`told_apart`).
+pub(crate) fn devices(enumerator: &DeviceEnumerator, direction: Direction) -> Result<(Vec<wasapi::Device>, Vec<String>), DawError> {
+    let collection = enumerator.get_device_collection(direction).map_err(|e| explain(&e))?;
     let count = collection.get_nbr_devices().map_err(|e| explain(&e))?;
-    let mut matches = Vec::new();
-    for i in 0..count {
-        if let Ok(d) = collection.get_device_at_index(i) {
-            let name = d.get_friendlyname().unwrap_or_default();
-            if name.to_lowercase().contains(&lower) {
-                matches.push((name, d));
+    let all: Vec<wasapi::Device> = (0..count).filter_map(|i| collection.get_device_at_index(i).ok()).collect();
+    let names = crate::told_apart(all.iter().map(|d| d.get_friendlyname().unwrap_or_else(|_| "<unnamed device>".to_string())).collect());
+    Ok((all, names))
+}
+
+/// The output `wanted` names, or the default one, and its name.
+fn find_render_device(enumerator: &DeviceEnumerator, wanted: Option<&str>) -> Result<(wasapi::Device, String), DawError> {
+    let (mut all, names) = devices(enumerator, Direction::Render)?;
+    let at = match wanted {
+        Some(w) => crate::pick(w, &names, "active")?,
+        None => {
+            let default = enumerator.get_default_device(Direction::Render).map_err(|e| explain(&e))?;
+            let id = default.get_id().ok();
+            match all.iter().position(|d| id.is_some() && d.get_id().ok() == id) {
+                Some(i) => i,
+                None => {
+                    let name = default.get_friendlyname().unwrap_or_default();
+                    return Ok((default, name));
+                }
             }
         }
-    }
-    if matches.is_empty() {
-        // Perhaps the name of the same interface under another driver (its ASIO driver's name).
-        let names: Vec<String> = (0..count).filter_map(|i| collection.get_device_at_index(i).ok()?.get_friendlyname().ok()).collect();
-        if let Some(name) = crate::closest_name(needle, &names)
-            && let Some(i) = names.iter().position(|n| n == name)
-            && let Ok(d) = collection.get_device_at_index(i as u32)
-        {
-            return Ok(d);
-        }
-    }
-    match matches.len() {
-        1 => Ok(matches.pop().expect("one match").1),
-        0 => Err(DawError::new(Code::DeviceNotFound, format!("no active output's name contains '{needle}'"))),
-        _ => Err(DawError::new(
-            Code::DeviceAmbiguous,
-            format!(
-                "'{needle}' matches several outputs: {}",
-                matches.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join("; ")
-            ),
-        )),
-    }
+    };
+    Ok((all.swap_remove(at), names[at].clone()))
 }
 
 // AUDCLNT_E_* and other HRESULTs, checked against windows-sys 0.61 on 2026-11-20. Kept as

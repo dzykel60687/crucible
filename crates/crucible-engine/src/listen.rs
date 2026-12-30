@@ -49,7 +49,7 @@ fn track_source(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     // Chosen just now: whichever interface is there, and tried again even if it was refused before.
     e.inputs_on = None;
-    e.again.soon();
+    e.try_again();
     let t = &mut e.project.tracks[i];
     t.sound_in = inputs;
     let text = if t.sound_in.is_empty() { format!("'{}' hears no input", t.name) } else { format!("'{}' hears {} of the interface", t.name, t.sound_in_text()) };
@@ -63,10 +63,19 @@ fn db(x: f32) -> Option<f64> {
 fn input_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     crate::play::heal(e);
     let s = crate::play::input_levels(e);
+    // One that this device does not have: a project from another interface, a microphone with one input.
+    // Until 2026-12-28 that was silence without a word.
+    let missing = |t: &crucible_project::Track| -> Option<String> {
+        let most = usize::from(t.sound_in.iter().copied().max().unwrap_or(0));
+        (s.channels > 0 && most > s.channels).then(|| {
+            let has = if s.channels == 1 { "one input".to_string() } else { format!("{} inputs", s.channels) };
+            DawError::new(Code::NoSuchInput, format!("this device has {has}, and '{}' is set to input {most}. Choose another input on the track", t.name)).to_string()
+        })
+    };
     let listening: Vec<_> = crate::play::input_tracks(&e.project)
         .map(|t| {
             let peak = s.tracks.iter().find(|m| m.0 == t.id).map(|m| [db(f32::from_bits(m.1)), db(f32::from_bits(m.2))]);
-            json!({ "track": t.id, "name": t.name, "inputs": t.sound_inputs(), "hears": t.sound_in_text(), "peak": peak })
+            json!({ "track": t.id, "name": t.name, "inputs": t.sound_inputs(), "hears": t.sound_in_text(), "peak": peak, "trouble": missing(t) })
         })
         .collect();
     let mut text = match (&s.device, listening.is_empty()) {
@@ -76,6 +85,9 @@ fn input_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     };
     for l in &listening {
         text.push_str(&format!("\n'{}' hears {}", l["name"].as_str().unwrap_or(""), l["hears"].as_str().unwrap_or("")));
+        if let Some(why) = l["trouble"].as_str() {
+            text.push_str(&format!(": nothing, as {why}"));
+        }
     }
     if !s.names.is_empty() {
         text.push_str(&format!("\nThe driver calls its inputs: {}", s.names.join("; ")));

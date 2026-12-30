@@ -35,7 +35,7 @@ These need no ears, so a coding session can run them unattended.
 | Silence | An empty project renders digital silence, all zeros. |
 | No allocation | The audio callback, run under the allocation detector, allocates nothing. |
 | Round-trip format | 24-bit in, 24-bit out, no dither: identical. 32-bit float in and out: identical. |
-| Fades (D-045) | A fade starts and ends in exact silence, only rises (in) or falls (out), is half level half way, and touches nothing between; a split with fades sounds the same. |
+| Fades (D-045) | A fade starts and ends in exact silence, only rises (in) or falls (out), is half level half way, and touches nothing between; a split outside a fade sounds the same. (A cut through a fade leaves each part only what is left of it, so the fade is steeper than it was. The answer says so.) |
 | MP3 (D-045) | A 320 kbps MP3 decodes back to exactly the mix's length (LAME tag) and level. |
 | Export rate (D-045) | A 48 kHz project exported at 192 kHz: exact length, a sine within -100 dB of the ideal one. |
 | Ring-out (D-045) | A whole-song export keeps an instrument's ring until it is under -96 dBFS for a second; an endless one is cut at 60 s with W5025. |
@@ -63,6 +63,49 @@ nothing has been played through a device yet.
 | The master is summed in 64-bit (added 2026-12-03, D-054) | One track at 0.5 and three at a quarter of its last bit: the export holds 0.5 plus one bit, where adding them one by one in 32-bit gives 0.5. One track alone is still exact | Pass |
 | The same samples on any number of threads (added 2026-12-03, D-055) | Seven tracks with Reverb, Echo and IR Reverb: an export with 0, 1, 2 and 5 extra mixing threads is the same file bit for bit, twice in a row | Pass |
 | A fader move glides (added 2026-12-03, D-053) | A gain and pan change during playback: before it the old export exactly, then 5 ms in which no sample leaves the path between old and new, then the new export exactly; a dragged fader builds no new mixer | Pass. Before, the gain changed in one step |
+
+### Added 2026-12-29: loop and metronome
+
+**What is only for the ears** (D-065). Playback is the export bit for bit, except for: the metronome's click,
+added after the meters; the last 5 ms before a loop turns; and the 5 ms fades there already were (a jump, Stop, a
+fader's move). None of them can get into a file: `audio::render` knows neither the click nor the loop.
+
+| Test | Pass condition | Status |
+|---|---|---|
+| A loop is the song, lap after lap | Outside the last 5 ms of each lap the driver gets the export's samples bit for bit, with clips, effects off, any buffer size; random songs, loops, jumps and changes of the loop too | Pass |
+| No click at the turn | A loop cut anywhere in a loud sine: no step at the turn larger than the sine's own | Pass |
+| The metronome is on the beat | Every click begins on the project's own frame for that beat, at 60 to 999 BPM, in five time signatures and at three rates, over a loop's turn and after a dropout (the bar before a take: random ones, from 20 BPM on) | Pass |
+| The metronome leaves the numbers alone | Peak and all meters are the same with it on; an export with it on is the same file | Pass |
+| The callback allocates nothing, with a loop, the click, a count and a take | Counted | Pass |
+
+### Added 2026-12-28: a second opinion on everything
+
+`crucible-engine/src/oracle.rs` holds a second mixer, slow and plain, written from these documents
+without looking at the engine's arithmetic. Random projects (every rate, awkward tempos, cuts, trims,
+fades, moves, converted files, notes) are compared with it sample by sample. What it holds the
+engine to, beyond the rules above:
+
+- **A place in the song is a frame:** the nearest one, and half way between two the later one
+  (`Project::frame_at`). A clip sounds from the frame of its start to the frame of its end, and its
+  file lies where the clip's content begins. So the two halves of a cut share one frame, at any
+  tempo and rate. Until this date start, offset and length were rounded each by itself: a quarter of
+  all cuts on the grid played one frame twice or left one out.
+- **A note sounds where it lies inside its clip.** Where the song starts inside a note (Play, a jump,
+  an export of a part), the note is struck there, from its attack: a pad comes in, a piano strikes.
+  The same at a clip's left edge and at a cut.
+- **A key has one note at a time.** Struck again while it sounds, its earlier note ends there.
+- **A muted clip is not there** (D-067): neither its sound, nor its notes, nor what its notes would do to
+  others (a key struck again ends its earlier note, but not if the later clip is muted).
+- **Edits that must not change the sound do not:** cuts, undo and redo, bypass against removal, mute
+  against removal (of tracks and of clips), one clip kept against the others cut away by hand, another
+  tempo and back, saving and opening; and moved by whole minutes, up to ten hours, it is the same samples
+  so many minutes later.
+
+`crucible-engine/src/fuzz.rs` damages audio files (WAV, AIFF, FLAC, MP3, M4A, OGG), MIDI files and commands
+at random: the answer is sound or a reason with a code. A damaged stretch of a file is silent and what
+follows stays in its place, up to the length the file states, or for a minute at most where it states none.
+Past that the rest comes early. (An OGG gets ten minutes of silence at most in all: its clock can jump by hours.)
+Whatever is wrong with a file, the import says what and how much (W5041).
 
 Shared mode is the exception to all of this: Windows mixes and converts the stream itself. The
 transport says so every time it has to fall back to shared mode.
@@ -139,7 +182,7 @@ Proposed, see decision D-014.
 | Setting | Default | Why |
 |---|---|---|
 | Format | WAV | Lossless and universal |
-| Bit depth | 24-bit | Matches the converters |
+| Bit depth | 24-bit | Matches the converters. The window offers the one used last on that computer; the format is WAV every time |
 | Sample rate | The project rate | No conversion unless asked |
 | Dither | Off for 24-bit and float, on for 16-bit | Dither only matters when reducing bit depth. Built: TPDF, one LSB, seeded so two exports match; `--dither off` for the null test |
 | Also offered | 32-bit float WAV, FLAC | Float cannot clip. FLAC is lossless and smaller. |

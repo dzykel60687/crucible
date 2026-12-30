@@ -82,7 +82,7 @@ codes! {
     StreamStartFailed = "E2008", "The audio stream could not start",
         "Retry once. If it repeats, run `crucible audio.test` and send the log.";
     StreamStopped = "E2009", "Audio stopped unexpectedly",
-        "The device was unplugged, changed or reset by its driver. Sleep, or changing the device's format in Windows, also does this. Reconnect and restart.";
+        "The device was unplugged, changed or reset by its driver. Sleep, or changing the device's format in Windows, also does this. Plug it in again: Crucible opens it by itself. Then press Play.";
     AudioServiceDown = "E2010", "The system audio service is not running",
         "Windows: start the 'Windows Audio' service in services.msc, or reboot.";
     AudioCpuExceeded = "E2011", "Windows stopped the audio stream because the audio thread used too much CPU",
@@ -91,12 +91,24 @@ codes! {
         "Only Windows has WASAPI exclusive mode. Other systems use their normal low-latency audio path.";
     OutputChoiceNotSaved = "E2013", "This machine's audio output choice could not be saved",
         "The choice is kept beside the logs, in the per-user Crucible folder. Check that the folder can be written; the message names the file.";
+    DriverHangs = "E2020", "The audio driver does not answer",
+        "The driver was asked to open or to let go of the device and never came back. Crucible goes on without it and does not ask it again until it has answered. Unplug the interface and plug it in again, or switch it off and on; if that does not help, restart the computer. The message names the driver. Another device can be chosen in Settings, Audio.";
+    DriverSilent = "E2021", "The audio driver opened but never asked for sound",
+        "The device is there but its clock does not run. Check that the interface is switched on and that its clock source is set to internal in its own panel, then press Play again. A driver that belongs to no connected device does this too: choose your device in Settings, Audio.";
+    MicrophoneBlocked = "E2022", "Windows does not let programs use the microphone",
+        "This switch covers every input, also those of an audio interface. In Windows: Settings, Privacy & security, Microphone, and turn on both \"Microphone access\" and \"Let desktop apps access your microphone\". The input is then opened again by itself.";
+    DriverLeftAlone = "E2023", "This ASIO driver took Crucible down the last time, and is left alone",
+        "Crucible crashed, or had to be ended, while it was opening this driver, so it uses Windows' own way to the device instead of trying again and crashing again. Update or reinstall the driver. To try it once more, click Exclusive in Settings, Audio, even if it is lit; while a song plays it is tried when you stop.";
     AudioDriverError = "E2099", "The audio driver reported an error",
         "The log line includes the driver's own code (HRESULT on Windows). Send the log.";
     Dropout = "W2101", "An audible dropout: the sound was interrupted",
         "Use a larger buffer (`audio.output --buffer 256` or 512; `--block` in m0-play), close CPU-heavy programs, use the High performance power plan and keep a laptop on mains power.";
     LateWakeup = "W2102", "The audio thread woke up late: a risk of dropouts",
         "Harmless if rare. If it is frequent, follow the advice for W2101.";
+    SlowDisk = "W2120", "An audible dropout: an audio file could not be read in time",
+        "The message names the file and how long reading it took. A sleeping hard disk, a USB stick, a network share or a file that OneDrive keeps online only does this. Copy the file to a disk inside the computer (Save as, with \"Copy audio into the project's folder\"), then press Play again.";
+    NoSuchInput = "W2121", "The audio device has fewer inputs than the track asks for",
+        "The track hears an input that this device does not have, so it is silent. Choose another input on the track; the message says how many there are.";
 
     // ---- 3: MIDI
     MidiUnavailable = "E3001", "The MIDI system could not be opened",
@@ -137,6 +149,14 @@ codes! {
         "Send the log.";
     PluginBadOutput = "W4015", "The plugin gave samples that were not numbers",
         "A plugin bug: it put out NaN or infinity. Those samples are played as silence, so they cannot reach an effect and silence the whole mix; you may hear a gap. Note the patch and what you were doing, and send the log.";
+    PluginTookUsDown = "E4020", "Left out, because Crucible ended while this plugin was at work",
+        "It was left out so that your project opens; its saved settings are kept. To load it once more, right-click its track. If several instruments were left out together, that loads them all; if Crucible ends again, choose them anew one at a time to find out which it is, and install a newer version of that one.";
+    PluginDialogOpen = "E4021", "The plugin has a window of its own open that waits for an answer",
+        "Close the message or the file window that the plugin opened, then try again.";
+    StateTooLarge = "E4022", "The plugin's settings are too large to be saved whole",
+        "Crucible can keep up to 60 MB for one plugin. What was saved before is kept. If the plugin holds samples of its own, let it read them from files on the disk instead.";
+    PluginHeldTheEnd = "E4023", "Crucible was ended because something would not let go",
+        "Your last save is safe. The message names the plugin or the step; if it keeps happening, remove that plugin or install a newer version of it.";
 
     // ---- 5: projects and commands
     UnknownCommand = "E5001", "Unknown command",
@@ -170,7 +190,7 @@ codes! {
     ProjectNotSaved = "E5015", "The project needs a folder first",
         "Save the project once (`project.save <folder>`), then try again. Not raised for audio since D-049: imported files are used where they are, saved or not.";
     AudioFileUnreadable = "E5016", "The audio file could not be read",
-        "Crucible reads WAV (8 to 32-bit integer, 32 or 64-bit float), MP3 and FLAC, mono or stereo. The message gives the file and the reason.";
+        "Crucible reads WAV and AIFF (8 to 32-bit integer, 32 or 64-bit float), MP3, FLAC, M4A (AAC or ALAC) and OGG (Vorbis), mono or stereo. The message gives the file and the reason.";
     SampleRateMismatch = "E5017", "The audio is at another sample rate than the project",
         "The message names both rates. Convert it (the window asks; with commands, add --convert): the file is kept as it is and converted while it plays. Or set the project to the file's rate with project.rate.";
     AudioMissing = "E5018", "An audio file the project uses is missing",
@@ -184,9 +204,9 @@ codes! {
     EffectRefused = "E5022", "That effect setting is not possible",
         "The message says why: an unknown effect or setting, a value out of range, or an impulse-response file Crucible cannot use. `fx.kinds` lists every effect and setting.";
     ConvertFailed = "E5023", "Audio could not be converted to the project's sample rate",
-        "The message says why. Send a report (Settings, Diagnostics, Create report file), and use the file at its own rate meanwhile.";
-    JournalOff = "W5024", "Saved, but crash recovery is off until the next save",
-        "The project itself is saved. Its crash journal (journal.log beside it) could not be written, so changes made from here are lost if Crucible crashes before you save again. The message gives the reason: usually the folder is read-only, or another program holds the file.";
+        "The message says why. Use the file at its own rate meanwhile. If it was not memory that was short, send a report (Settings, Diagnostics, Create report file).";
+    JournalOff = "W5024", "Crash recovery is off for now",
+        "The crash journal, which holds the changes made since the last save, could not be written. If Crucible crashes now those changes are lost, so save soon. It is tried again at every change. The message gives the reason: usually the disk Windows is on is full.";
     NothingToRecord = "E5026", "There is nothing to record into",
         "Record takes what the MIDI keyboards play on a track with an instrument. Give a track one (+ Instrument, or the track's wrench), make sure the keyboard button on it is lit, then press Record. Recording sound from an input is not built yet.";
     AudioNotTheSame = "E5027", "That file is not the recording the project is missing",
@@ -201,8 +221,24 @@ codes! {
         "Two windows on one project would save over each other and mix up its crash recovery. Use the window that has it, or close it there first. To work on a copy, save it there under another name. Another computer that has it open is not noticed here, but when you save (E5032).";
     ProjectChanged = "E5032", "Somebody else has saved this project since it was opened here",
         "Another computer, or another program, wrote the project's file. Saving would replace what was done there. Save under another name to keep both. To save over it all the same, choose Replace; in the console, project.save --replace.";
+    ProjectFolderGone = "E5033", "The project's folder is gone",
+        "Saving there would put the newest work where nobody looks for it. Either the folder was moved or renamed while the project was open, or its drive is not connected. Choose a folder with Save as (project.save <folder>). Nothing has been written.";
+    ExportKeptBeside = "W5034", "The export has another name than the one chosen",
+        "The file of that name could not be replaced: another program has it open, for example a player or a sync program. The finished export is beside it, under the name in the message.";
+    OnlyOnline = "W5035", "Audio files are only online",
+        "OneDrive or a similar service lists these files but has not brought them to this computer. Windows fetches each one when it is first read; that can take a while and needs the internet, and until then its clips have no outline and the song may stop and start. To have them here for good, right-click the folder they are in in Explorer and choose \"Always keep on this device\".";
+    VersionNotKept = "W5036", "The version before this save could not be kept",
+        "The project is saved. Crucible also keeps what its file held before, in its own folder for this user, so that an older version can be opened again; this time that failed. The message gives the reason: usually the disk Windows is on is full.";
     ExportRingCut = "W5025", "The export stopped while an instrument was still sounding",
         "A whole-song export lets an instrument ring out until it is silent, for 60 seconds at most. This one was still sounding then (an endless pad, a noisy patch), so the file stops there. To choose where it ends, drag the song's end tab on the ruler, or mark the part to export.";
+    ExportIncomplete = "W5040", "An instrument is missing from the export, or parts of it are",
+        "The file was written, but not everything in the song is in it. If the instrument is not loaded, install it or choose it again on its track; if it failed while the file was made, open its window and see that it plays, then export again. What you hear when you press Play is what the file should hold.";
+    AudioDamaged = "W5041", "A sound file is damaged or incomplete",
+        "The message says how much of the file could not be read, and whether that part is silent, missing at the end, or missing in the middle so that the rest comes early. The clip plays what is there. Copy or download the file again, or take it from a backup, and import it again.";
+    MidiFileUnreadable = "E5042", "The MIDI file could not be read",
+        "Crucible reads standard MIDI files (.mid). The message gives the file and the reason. A damaged one can often be opened and saved again in the program it came from.";
+    NotShown = "E5043", "The folder could not be shown",
+        "The message says what is missing. If the folder is on a drive that is not plugged in, plug it in and try again.";
 
     // ---- 9: crashes and bugs
     NativeCrash = "E9001", "The program crashed",
@@ -211,6 +247,10 @@ codes! {
         "Send the log. It contains the source location of the bug.";
     UiError = "E9003", "Internal error in the window: a bug in Crucible",
         "The window may behave oddly from here on. Save under a new name, restart Crucible and send a report (Settings, Diagnostics, Create report file).";
+    WindowReloaded = "E9010", "The window stopped and was loaded again",
+        "The part of Windows that draws Crucible's window ended, and was started afresh. The song and what was playing went on. If it happens again, update the graphics driver and send a report.";
+    WindowLost = "E9011", "The window stopped, and could not be brought back",
+        "The part of Windows that draws Crucible's window ended. The song is still there: press the window's X, and Crucible offers to save a copy of it.";
     Uncategorised = "E9099", "Unexpected error",
         "Send the log.";
 }
@@ -263,6 +303,19 @@ impl DawError {
 }
 
 impl DawError {
+    /// What a caught panic is to the person: an answer like any other, where the caller would wait
+    /// for ever. Where it happened, and how it got there, is in the log (`install_panic_hook`).
+    pub fn caught(panic: Box<dyn std::any::Any + Send>) -> DawError {
+        let said = panic.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
+        DawError::new(Code::Panic, said.unwrap_or_else(|| "no message".into()))
+    }
+
+    /// For the person: what it means first, then what the driver or the system said. (`Display` is
+    /// for the log: "E2004: input of ...", which told a guitarist nothing.)
+    pub fn in_words(&self) -> String {
+        format!("{}. {} ({})", self.code.title(), self.message, self.code.id())
+    }
+
     /// Read back an error from its text form (`E2004: message`), e.g. from a report field
     /// that had to be stored as a string.
     pub fn parse(text: &str) -> Option<DawError> {

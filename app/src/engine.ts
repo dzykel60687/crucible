@@ -27,7 +27,9 @@ export interface Note { pitch: number; start: number; length: number; velocity: 
 export type Content = { kind: 'audio'; source: string; source_length: number; frames: number; rate: number } | { kind: 'midi'; notes: Note[] }
 export interface Clip { id: number; track: number; name: string; start: number; length: number; offset: number; gain_db: number; content: Content
   /** Fades in ticks (D-045); absent means none. */
-  fade_in?: number; fade_out?: number }
+  fade_in?: number; fade_out?: number
+  /** Not heard. Absent: it is. */
+  mute?: boolean }
 export interface Project {
   format: number; name: string; sample_rate: number; tempo_bpm: number; time_signature: [number, number]
   master_gain_db: number; tracks: Track[]; next_track_id: number; clips: Clip[]; next_clip_id: number
@@ -35,11 +37,15 @@ export interface Project {
   end?: number
 }
 export interface State {
-  project: Project; folder: string | null; /** The project's .crucible file (D-046). */ file?: string | null; dirty: boolean; undo: string | null; redo: string | null; journal: boolean; revision: number
+  project: Project; folder: string | null; /** The project's .crucible file (D-046). */ file?: string | null; dirty: boolean; undo: string | null; redo: string | null; journal: boolean; /** Why crash recovery is off just now, if it is. */ journal_off?: string | null; revision: number
   /** Audio files the project uses that are not where it says (D-049): their clips are red and silent. */
   missing?: string[]
   /** How often each audio file was found changed on the disk: its outline is fetched again then. */
   outlines?: Record<string, number>
+  /** The loop, in beats, if one was ever set in this song (Q31). Not a part of the song. */
+  loop?: { start: number; end: number; on: boolean } | null
+  /** The click: its loudness in dB, and whether Record counts one bar in first. */
+  metronome?: { on: boolean; level: number; count_in: boolean }
 }
 export interface Reply { ok: boolean; command: string; text?: string; data?: any; code?: string; message?: string; title?: string; help?: string }
 export interface Result { replies: Reply[]; state: State }
@@ -56,20 +62,33 @@ let held: State | null = null
 /** Commands go one at a time, in the order the UI issued them. Two quick clicks must not race:
  *  the window runs commands on a thread pool and the browser may send fetches in parallel. */
 let queue: Promise<unknown> = Promise.resolve()
+/** The one that the engine was given last. */
+export let atWork = ''
+/** The same for the waveforms, which are read beside the queue. */
+let outlines: Promise<unknown> = Promise.resolve()
 
 /** Set by trail.ts: hands over the window events waiting to be logged, as command text. */
 export const trailHook = { take: () => '' }
 
-/** Run command text. The engine replies with what changed since the revision this page holds. */
-export function exec(line: string): Promise<Result> {
+/** Run command text. The engine replies with what changed since the revision this page holds.
+ *  `wanted`: whether a waveform still is when its turn comes. Another project opens before those that wait. */
+export function exec(line: string, wanted = () => true): Promise<Result> {
   // What the person did goes into the log before the command it caused, in its own call, so a
   // click reads before its effect and can never get in the way of the command.
   const did = trailHook.take()
   if (did) queue = queue.then(() => execNow(did)).catch(() => {})
   // Beside the queue goes what waits for a person or for other programs and not for the engine: the
-  // system's pickers, a look at the installed plugins, what every device takes, a report. Stop, the
-  // playhead and the meters go on meanwhile (2026-12-22). And F9's mark, whose moment counts.
-  if (inTauri && /^(ui\.pick_\w+|plugin\.scan|plugin\.folder|audio\.devices --probe|report|mark)\b[^;]*$/.test(line)) return ask(line)
+  // system's pickers, a look at the installed plugins, what every device takes, a file being imported, one
+  // looked for or shown in Explorer, a report. Stop, the playhead and the meters go on meanwhile (2026-12-22). And F9's mark, whose moment counts.
+  // (What is in quotes is no part of the command: with a ; in a name it went into the queue.)
+  const bare = line.replace(/"(?:[^"]|"")*"/g, '""')
+  if (inTauri && /^(ui\.pick_\w+|plugin\.scan|plugin\.folder|audio\.devices --probe|audio\.import|midi\.import|ui\.show|ui\.there|report|mark)\b[^;]*$/.test(bare)) return ask(line)
+  // Waveforms too, one after the other: a file that is only online takes as long as it takes.
+  if (inTauri && /^audio\.peaks\b[^;]*$/.test(bare)) {
+    const next = outlines.then(() => { if (!wanted()) throw new Error('its project is closed'); return ask(line) })
+    outlines = next.catch(() => {})
+    return next
+  }
   const next = queue.then(() => execNow(line))
   queue = next.catch(() => {})
   return next
@@ -80,14 +99,15 @@ async function ask(line: string): Promise<Result> {
   return { replies: r.replies, state: held ?? (await exec('project.info')).state }
 }
 
-/** How far the export under way is, in frames, asked beside the queue, which the export holds.
- *  `stop`: give it up. Null in a plain browser, which has no such way in. */
+/** How far the export under way is, in frames, or the save that copies, in files; asked beside the queue,
+ *  which it holds. `stop`: give it up. Null in a plain browser, which has no such way in. */
 export async function exportProgress(stop: boolean): Promise<{ done: number; total: number } | null> {
   return inTauri ? invoke('progress', { stop }) : null
 }
 
 async function execNow(line: string): Promise<Result> {
   const since = held?.revision
+  atWork = line
   let r: { replies: Reply[]; state: Sync }
   // A command that takes a while (a big instrument loading) shows on the pointer: what is clicked
   // meanwhile waits behind it, and until 2026-12-22 nothing said so.

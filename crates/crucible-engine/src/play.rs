@@ -19,8 +19,9 @@
 //! **Instruments** (D-044) are the exception: a key must be heard at once, not 40 ms later, so
 //! their tracks are mixed inside the audio callback (`Stage`), from a mixer of their own, and
 //! added to what the queue holds. While an instrument is loaded the device stays open between
-//! Stop and Play (`Rig`, kept in `Engine::standby`), so the keyboards always sound. The feeder
-//! and its queue come and go with Play and Stop as before.
+//! Stop and Play (`Rig`, kept in `Engine::standby`), so the keyboards always sound, unless the person
+//! has gone to another program that may want it (`rest`). The feeder and its queue come and go with
+//! Play and Stop as before.
 //!
 //! **Recording** (D-047, `record.rs`): while a take runs, the audio callback also notes each key
 //! with the place in the song at which it sounded.
@@ -28,10 +29,22 @@
 //! **Inputs** (D-057, `listen.rs`): a track that hears the interface's input is mixed in the
 //! callback too. Not here yet: recording what comes in.
 //!
+//! **The loop and the count-in** (Q31, `laps.rs`): the feeder turns back at the loop's end and marks the
+//! place in the queue; before a take the callback counts a bar in, for which the queue waits, and the feeder
+//! too until the song is near (`Shared::too_early`). **The click** (`click.rs`) is added last of all, after
+//! the meters: only the ears get it.
+//!
+//! **The device** may be pulled out, hang, stop asking for sound, or be somebody else's for a while.
+//! `heal` notices all of that, from the status commands the window sends and from `Engine::tend`, and
+//! `again.rs` says when the next try is due.
+//!
 //! Portability: none of this is OS code. Devices come from `crucible-audio-io` (seam 1).
 
+use crate::again::Retry;
 use crate::audio::{self, Held, Mixer, Part, Reader, Sources, Split, Src};
+use crate::click::{self, Click};
 use crate::crew::{self, Crew};
+use crate::laps::{self, HandOver, Marks, Run, Runs, What};
 use crate::rack::{self, LIVE_BLOCK};
 use crate::command::{Args, Kind, Reply, Spec, opt, req};
 use crate::{Effect, Engine};
@@ -41,7 +54,7 @@ use crucible_project::{PPQ, Project};
 use serde_json::json;
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -50,6 +63,27 @@ const BLOCK: usize = 256;
 /// How far ahead of the listener the feeder stays, in seconds, unless the device's own buffer
 /// needs more (three of its buffers).
 const AHEAD_SECONDS: f64 = 0.040;
+/// A Stop or a jump fades what was still to come out over this long, instead of cutting it off, which
+/// clicks (docs/12, R8). Never the start of anything, and nothing in an export.
+const FADE_SECONDS: f64 = 0.005;
+/// The most frames that takes: at 192 kHz.
+const FADE_ROOM: usize = 960;
+/// The most one request of a driver is taken for when it comes in several calls (`Burst`).
+const BIGGEST_REQUEST: usize = 8_192;
+/// A device that has not asked for sound for this long, and for twenty of its buffers, is dead.
+const DEAD_AFTER: Duration = Duration::from_secs(1);
+/// An instrument that has not come back from a block of sound for this long hangs.
+const HANGS_AFTER: Duration = Duration::from_secs(10);
+/// How long Stop waits for the feeder to come out of its last block.
+const LEFT_AFTER: Duration = Duration::from_secs(2);
+/// Nobody works in Crucible for this long: a device that other programs cannot share is let go. With
+/// something played meanwhile (a key opens it again) it stays for longer.
+const AWAY: Duration = Duration::from_secs(3);
+const AWAY_PLAYING: Duration = Duration::from_secs(60);
+/// After a song the three seconds begin when it has rung out, by this level (-60 dBFS), but no later than
+/// this long after its end: some sounds never end.
+const RUNG_OUT: f32 = 0.001;
+const RINGS_FOR: Duration = Duration::from_secs(30);
 
 const DRIVERS: &[&str] = &["auto", "asio", "exclusive", "shared"];
 
@@ -74,18 +108,20 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             opt("driver", Kind::Choice(DRIVERS), "this time only: asio, exclusive, shared or auto"),
             opt("device", Kind::Text, "this time only: part of the output's name"),
             opt("buffer", Kind::Int, "this time only: driver buffer in frames"),
+            opt("count-in", Kind::Bool, "count one bar first (default: as transport.metronome has it). Not when the song plays already"),
         ],
         help: "Play, and record what the MIDI keyboards play on the tracks with an instrument. Stop puts it on the timeline as a clip.",
         effect: Effect::System,
         run: transport_record,
     },
     Spec { name: "transport.stop", args: &[], help: "Stop playback and release the audio device. A take being recorded becomes a clip.", effect: Effect::System, run: transport_stop },
+    Spec { name: "transport.panic", args: &[], help: "Silence every loaded instrument: all keys up on every channel, pedals too. For a note that hangs. The song plays on.", effect: Effect::System, run: transport_panic },
     Spec { name: "transport.seek", args: &[req("beat", Kind::Number, "beat to jump to")], help: "Move the play position.", effect: Effect::System, run: transport_seek },
     Spec { name: "transport.status", args: &[], help: "Play position, levels, dropouts and the device in use.", effect: Effect::Read, run: transport_status },
     Spec {
         name: "audio.output",
         args: &[
-            opt("driver", Kind::Choice(DRIVERS), "auto picks ASIO if installed, else exclusive, else shared"),
+            opt("driver", Kind::Choice(DRIVERS), "auto picks the output's own ASIO driver if it has one, else exclusive, else shared"),
             opt("device", Kind::Text, "part of the output's name, or 'default'"),
             opt("buffer", Kind::Int, "driver buffer in frames, or 0 for the driver's own choice"),
             opt("spread", Kind::Bool, "mix instruments played live on several processor cores (off by default). For several people playing instruments at once, when the sound breaks up. Instruments playing their clips always use several cores"),
@@ -137,6 +173,8 @@ impl Ring {
 /// Everything both threads and the caller can see. Atomics only on the callback's side.
 struct Shared {
     ring: Ring,
+    /// Frames a second.
+    rate: f64,
     /// Samples the feeder keeps queued, at least.
     ahead: AtomicUsize,
     /// The least the queue held when the driver came for sound, since the log last asked.
@@ -154,13 +192,20 @@ struct Shared {
     /// position stands for. Set by a seek.
     skip_to: AtomicUsize,
     seek_frame: AtomicU64,
-    /// The jumps the feeder has made, raised after the two above, and the ones the callback has
+    /// The tempo that frame is a place in, as the bits of the song's frames per tick.
+    seek_fpt: AtomicU64,
+    /// The jumps the feeder has made, raised after the three above, and the ones the callback has
     /// followed. Until 2026-12-22 the callback looked at `skip_to` alone, and did not see a jump
     /// made while the queue was empty: right after another one, or right after Play.
     jumps: AtomicU64,
     seen: AtomicU64,
-    /// The timeline frame handed to the driver next.
+    /// The timeline frame handed to the driver next, and the tempo it is in (as `seek_fpt`).
     played: AtomicU64,
+    played_fpt: AtomicU64,
+    /// Where in the queue the loop turned back, and to which frame.
+    marks: Marks,
+    /// Frames still to be counted before the song begins: a take's bar. The callback counts them down.
+    hold: AtomicU64,
     /// True while an empty queue is expected (just started, just jumped), so it is not a dropout.
     waiting: AtomicBool,
     underruns: AtomicU64,
@@ -171,6 +216,19 @@ struct Shared {
     /// Mixers taken over after edits, and the timeline frame the latest one starts at.
     swaps: AtomicU64,
     swapped_at: AtomicU64,
+    /// The last read of a clip's file during which the queue ran dry: how long it took, which file, and
+    /// the dropouts counted by then. Feeder and caller only.
+    slow: Mutex<Option<(Duration, PathBuf, u64)>>,
+    /// The feeder is reading a clip's file, or that took long and it has not said so in `slow` yet.
+    reading: AtomicBool,
+    /// The clips the feeder has, and which of them it read last.
+    clips: Mutex<Vec<Src>>,
+    at: AtomicUsize,
+    /// Nobody waits for the feeder any more (`Session::drop`), and others play the instruments.
+    left: AtomicBool,
+    /// Tests: the next read of a clip's file takes so many milliseconds longer.
+    #[cfg(test)]
+    drag: AtomicU64,
     /// Per-track peaks since last read: (track id, left, right). Feeder and caller only.
     tracks: Mutex<Vec<(u32, f32, f32)>>,
     /// An export has the plugins: the feeder's instruments are silent meanwhile (D-056).
@@ -184,10 +242,31 @@ struct Shared {
     problems: Mutex<Vec<DawError>>,
 }
 
+/// A loop in frames: its first, and the one after its last.
+type LapFrames = Option<(u64, u64)>;
+
 enum Msg {
-    Mixer(Box<Mixer>),
+    /// The project's new mixer and, where the tempo is another one, the jump that goes with it: at the
+    /// old place it would strike the wrong keys. The loop lies at other frames then too.
+    Mixer(Box<Mixer>, Option<u64>, LapFrames),
+    /// Another loop, or none, and the jump that goes with it, if the feeder may be past its end already.
+    Lap(LapFrames, Option<u64>),
     Seek(u64),
     Quit,
+}
+
+/// Where the song begins, the loop it plays (in ticks), and the frames that are counted before it.
+#[derive(Default)]
+pub(crate) struct Start {
+    pub from: u64,
+    pub lap: Option<(i64, i64)>,
+    pub hold: u64,
+}
+
+impl From<u64> for Start {
+    fn from(from: u64) -> Start {
+        Start { from, ..Start::default() }
+    }
 }
 
 /// The device-independent half of playback: the feeder and its queue. Tests drive it without
@@ -208,8 +287,12 @@ pub(crate) struct Session {
     jump: Cell<(u64, u64)>,
     /// Frames per tick: another tempo puts every beat at another frame.
     fpt: f64,
+    /// The loop the feeder has, or is about to take: in ticks, and in frames at that tempo.
+    lap: Option<((i64, i64), (u64, u64))>,
     /// Problems with files already told (`tell`), so an edit does not repeat them.
     told: Vec<String>,
+    /// The instruments, for the name of one that hangs.
+    plugins: Vec<AtWork>,
     rate: u32,
     /// Where the song ends: the frame after the last sound, tails included, or further out if
     /// the person moved the end there (D-043). 0 when there is nothing to play.
@@ -218,13 +301,15 @@ pub(crate) struct Session {
 
 impl Session {
     #[cfg(test)]
-    pub(crate) fn start(p: &Project, from: u64, sources: &Sources) -> Result<Session, DawError> {
+    pub(crate) fn start(p: &Project, from: impl Into<Start>, sources: &Sources) -> Result<Session, DawError> {
         Session::start_with(p, from, sources, None)
     }
 
     /// Start the feeder at frame `from`. With `ahead`, it mixes the instruments of the tracks the
     /// split does not give the callback (D-056).
-    pub(crate) fn start_with(p: &Project, from: u64, sources: &Sources, ahead: Option<(&rack::Rack, Split)>) -> Result<Session, DawError> {
+    pub(crate) fn start_with(p: &Project, from: impl Into<Start>, sources: &Sources, ahead: Option<(&rack::Rack, Split)>) -> Result<Session, DawError> {
+        let Start { from, lap, hold } = from.into();
+        let lap = lap.map(|l| (l, laps::frames(p, l)));
         let (rack, split) = ahead.map_or((None, None), |(r, s)| (Some(r), Some(s)));
         let mut m = audio::mixer_for(p, BLOCK, Some(&Held::new()), sources, Part::Tape, rack, split.as_ref())?;
         // The tracks' instruments and effects on several cores (D-055). The crew serves every
@@ -234,6 +319,7 @@ impl Session {
         let (held, end, levels, problems) = (m.held(p), audio::song_end(p, &m), m.levels(), std::mem::take(&mut m.problems));
         let sh = Arc::new(Shared {
             ring: Ring::new(1 << 17),
+            rate: f64::from(p.sample_rate),
             ahead: AtomicUsize::new(2 * (AHEAD_SECONDS * f64::from(p.sample_rate)) as usize),
             asked: AtomicUsize::new(0),
             low: AtomicUsize::new(usize::MAX),
@@ -241,9 +327,13 @@ impl Session {
             notes: Mutex::new(Vec::new()),
             skip_to: AtomicUsize::new(0),
             seek_frame: AtomicU64::new(from),
+            seek_fpt: AtomicU64::new(p.frames_per_tick().to_bits()),
             jumps: AtomicU64::new(0),
             seen: AtomicU64::new(0),
             played: AtomicU64::new(from),
+            played_fpt: AtomicU64::new(p.frames_per_tick().to_bits()),
+            marks: Marks::new(),
+            hold: AtomicU64::new(hold),
             waiting: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
             render_ns: AtomicU64::new(0),
@@ -251,6 +341,13 @@ impl Session {
             worst_ns: AtomicU64::new(0),
             swaps: AtomicU64::new(0),
             swapped_at: AtomicU64::new(from),
+            slow: Mutex::new(None),
+            reading: AtomicBool::new(false),
+            clips: Mutex::new(Vec::new()),
+            at: AtomicUsize::new(0),
+            left: AtomicBool::new(false),
+            #[cfg(test)]
+            drag: AtomicU64::new(0),
             tracks: Mutex::new(Vec::new()),
             paused: AtomicBool::new(false),
             in_render: AtomicBool::new(false),
@@ -263,9 +360,9 @@ impl Session {
         let (sh_t, files) = (sh.clone(), sources.clone());
         let feeder = std::thread::Builder::new()
             .name("crucible feeder".into())
-            .spawn(move || feed(m, from, rx, &sh_t, &files))
+            .spawn(move || feed(m, from, lap.map(|l| l.1), rx, &sh_t, &files))
             .map_err(|e| DawError::new(Code::StreamStartFailed, format!("could not start the feeder thread: {e}")))?;
-        Ok(Session { sh, tx, feeder: Some(feeder), held, levels, split, crew, jump: Cell::new((0, from)), fpt: p.frames_per_tick(), told, rate: p.sample_rate, end })
+        Ok(Session { sh, tx, feeder: Some(feeder), held, levels, split, crew, jump: Cell::new((0, from)), fpt: p.frames_per_tick(), lap, told, plugins: rack.map_or(Vec::new(), |r| at_work(p, r)), rate: p.sample_rate, end })
     }
 
     /// The audio callback for the queue alone: interleaved stereo out of it. Real-time safe.
@@ -273,9 +370,9 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn callback(&self) -> io::OutputCallback {
         let sh = self.sh.clone();
-        let mut burst = (0usize, Instant::now());
+        let (mut burst, mut tail, mut turned, mut runs) = (Burst::default(), Tail::new(sh.rate), 0, Runs::new());
         Box::new(move |buf: &mut [f32]| {
-            tape(&sh, buf, &mut burst);
+            tape(&sh, buf, Instant::now(), &mut burst, &mut tail, &mut turned, &mut runs);
         })
     }
 
@@ -286,19 +383,65 @@ impl Session {
         m.crew = self.crew.clone();
         tell(std::mem::take(&mut m.problems), &mut self.told, Some(&self.sh));
         (self.held, self.end, self.levels) = (m.held(p), audio::song_end(p, &m), m.levels());
-        let _ = self.tx.send(Msg::Mixer(Box::new(m)));
-        self.wake();
+        self.plugins = rack.map_or(Vec::new(), |r| at_work(p, r));
         let was = std::mem::replace(&mut self.fpt, p.frames_per_tick());
-        if was != self.fpt {
-            self.seek((self.position() as f64 / was * self.fpt).round() as u64);
-        }
+        let old = self.lap;
+        self.lap = old.map(|(l, _)| (l, laps::frames(p, l)));
+        let to = (was != self.fpt).then(|| {
+            let now = self.position();
+            let to = (now as f64 / was * self.fpt).round() as u64;
+            // On the same side of the loop's end as before, whichever way both were rounded.
+            match (old, self.lap) {
+                (Some((_, (_, end))), Some((_, (_, b)))) => if now < end { to.min(b - 1) } else { to.max(b) },
+                _ => to,
+            }
+        });
+        self.goes_to(to);
+        let _ = self.tx.send(Msg::Mixer(Box::new(m), to, self.lap.map(|l| l.1)));
+        self.wake();
         Ok(())
     }
 
     pub(crate) fn seek(&self, frame: u64) {
-        self.jump.set((self.jump.get().0 + 1, frame));
+        self.goes_to(Some(frame));
         let _ = self.tx.send(Msg::Seek(frame));
         self.wake();
+    }
+
+    /// Another loop, or none. What waits in the queue was mixed for the old one: with the end of either so
+    /// near that the feeder may be past it, the song is mixed again from where it is. So it turns at the very
+    /// end that was set, the first time, and never at one that is gone. `pull`: from behind the new
+    /// loop it goes to its start.
+    pub(crate) fn set_lap(&mut self, p: &Project, new: Option<(i64, i64)>, pull: bool) {
+        let (old, new) = (self.lap, new.map(|l| (l, laps::frames(p, l))));
+        if old == new {
+            return;
+        }
+        self.lap = new;
+        let now = self.position();
+        // The feeder is no further ahead: the queue, a request and two blocks, the seam before the loop's
+        // end, and what this message may take to get there.
+        let ahead = ((self.sh.want() + self.sh.asked.load(Relaxed)) / 2 + 2 * BLOCK) as u64 + ((FADE_SECONDS + 0.02) * self.sh.rate) as u64;
+        let near = |l: Option<((i64, i64), (u64, u64))>| l.is_some_and(|(_, (_, b))| now < b && b <= now + ahead);
+        let to = match new {
+            Some((_, (a, b))) if pull && now >= b => Some(a),
+            _ => (near(old) || near(new)).then_some(now),
+        };
+        self.goes_to(to);
+        let _ = self.tx.send(Msg::Lap(new.map(|l| l.1), to));
+        self.wake();
+    }
+
+    /// The loop, in frames, if the song will turn back at its end: it plays, and is not beyond it.
+    pub(crate) fn turns_back(&self) -> LapFrames {
+        self.lap.map(|l| l.1).filter(|(_, b)| self.position() < *b)
+    }
+
+    /// Note a jump that the next message makes.
+    fn goes_to(&self, to: Option<u64>) {
+        if let Some(frame) = to {
+            self.jump.set((self.jump.get().0 + 1, frame));
+        }
     }
 
     fn wake(&self) {
@@ -328,41 +471,142 @@ fn tell(problems: Vec<DawError>, told: &mut Vec<String>, sh: Option<&Shared>) {
     }
 }
 
-/// The queue's half of the audio callback: fill `buf` from the queue, silence where it runs
-/// short. Returns the timeline frame of the first sample handed over and how many samples came
-/// from the queue. Real-time safe.
-fn tape(sh: &Shared, buf: &mut [f32], burst: &mut (usize, Instant)) -> (u64, usize) {
-    // A driver's request can arrive as several calls one straight after another; together
-    // they are one request. Calls less than a millisecond apart are counted as one.
-    let now = Instant::now();
-    burst.0 = if now.duration_since(burst.1) < Duration::from_millis(1) { burst.0 + buf.len() } else { buf.len() };
-    burst.1 = now;
-    sh.asked.fetch_max(burst.0, Relaxed);
+/// How much the driver asks for at a time. One request can arrive as several calls one straight after
+/// another (`output.rs` cuts large ones up, some drivers do it themselves): a call belongs to the one
+/// before if it comes sooner than half the sound of that one lasts.
+///
+/// Until 2026-12-28 every call within a millisecond of the last one belonged to it. A driver with a
+/// small buffer calls that often all the time (64 frames at 96 kHz: every 0.67 ms), so the request
+/// grew for ever, the queue with it, and an edit or a fader was heard more than a second late.
+#[derive(Default)]
+struct Burst {
+    samples: usize,
+    last: Option<(Instant, usize)>,
+}
+
+impl Burst {
+    /// A call for `n` samples at `now`: how large the request is so far.
+    fn add(&mut self, n: usize, now: Instant, rate: f64) -> usize {
+        let same = self.last.is_some_and(|(at, before)| now.saturating_duration_since(at).as_secs_f64() < before as f64 / 2.0 / rate / 2.0);
+        self.samples = if same { (self.samples + n).min(2 * BIGGEST_REQUEST).max(n) } else { n };
+        self.last = Some((now, n));
+        self.samples
+    }
+}
+
+/// What a Stop or a jump leaves of the old sound: the next few milliseconds of it, fading out, played
+/// over whatever follows. Room for it is made before the device opens.
+struct Tail {
+    buf: [f32; 2 * FADE_ROOM],
+    /// Samples of it that are still to be played, and where they begin.
+    left: usize,
+    at: usize,
+    fade: usize,
+}
+
+impl Tail {
+    fn new(rate: f64) -> Tail {
+        Tail { buf: [0.0; 2 * FADE_ROOM], left: 0, at: 0, fade: ((FADE_SECONDS * rate) as usize).clamp(1, FADE_ROOM) }
+    }
+
+    /// Take what the queue would have played next, up to its place `until`. One that is still fading
+    /// goes on under it. Real-time safe.
+    fn catch(&mut self, sh: &Shared, until: usize) {
+        let from = sh.ring.tail.load(Relaxed);
+        let n = until.min(sh.ring.head.load(Acquire)).saturating_sub(from).min(2 * self.fade) & !1;
+        self.buf.copy_within(self.at..self.at + self.left, 0);
+        self.buf[self.left..].fill(0.0);
+        for i in 0..n {
+            let gain = 1.0 - (i / 2 + 1) as f32 / (n / 2 + 1) as f32;
+            self.buf[i] += gain * f32::from_bits(sh.ring.buf[(from + i) & sh.ring.mask].load(Relaxed));
+        }
+        (self.at, self.left) = (0, self.left.max(n));
+    }
+
+    fn play(&mut self, buf: &mut [f32]) {
+        let n = self.left.min(buf.len());
+        for (o, x) in buf.iter_mut().zip(&self.buf[self.at..self.at + n]) {
+            *o += x;
+        }
+        (self.at, self.left) = (self.at + n, self.left - n);
+    }
+}
+
+/// The queue's half of the audio callback: fill `buf` from the queue, silence where it runs short and
+/// while a bar is counted in. `runs` says afterwards what each stretch of it is, and `turned` how far the
+/// loop has gone back so far. What a jump cuts off goes into `tail`. Real-time safe.
+fn tape(sh: &Shared, buf: &mut [f32], now: Instant, burst: &mut Burst, tail: &mut Tail, turned: &mut u64, runs: &mut Runs) {
+    runs.clear();
+    sh.asked.fetch_max(burst.add(buf.len(), now, sh.rate), Relaxed);
+    let hold = sh.hold.load(Relaxed);
+    // The queue's end before all else, and nothing beyond that end is taken: whatever jump and whatever mark
+    // was made before that sound is then seen here, too. Until 2026-12-29 the end was looked up last, and a
+    // jump made in between gave its first sound out as the old place's.
+    let end = sh.ring.head.load(Acquire);
     let jumps = sh.jumps.load(Acquire); // pairs with the feeder's Release: the two below are current
     if jumps != sh.seen.load(Relaxed) {
+        // (Read the other way round than `Shared::jump` writes them: of a jump that is being made just now the
+        // place in the queue is the new one, at least, and nothing has come since.)
+        let (frame, fpt) = (sh.seek_frame.load(Acquire), sh.seek_fpt.load(Acquire));
         let to = sh.skip_to.load(Relaxed).max(sh.ring.tail.load(Relaxed));
+        if hold == 0 {
+            tail.catch(sh, to); // during a count nobody has heard any of it
+        }
         sh.ring.tail.store(to, Release);
-        sh.played.store(sh.seek_frame.load(Relaxed), Relaxed);
+        while sh.marks.first().is_some_and(|(at, _)| at <= to) {
+            sh.marks.pass();
+        }
+        *turned = 0;
+        sh.played.store(frame, Relaxed);
+        sh.played_fpt.store(fpt, Relaxed);
         sh.waiting.store(true, Relaxed); // nothing is queued for a moment: not a dropout
         sh.seen.store(jumps, Release);
     }
-    sh.low.fetch_min(sh.ring.fill(), Relaxed);
-    let from = sh.played.load(Relaxed);
-    let got = sh.ring.pop(buf);
-    buf[got..].fill(0.0);
-    if got > 0 {
-        sh.waiting.store(false, Relaxed);
-        sh.played.fetch_add((got / 2) as u64, Relaxed);
+    let (frames, mut played, mut next) = (buf.len() / 2, sh.played.load(Relaxed), sh.ring.tail.load(Relaxed));
+    // The bar before a take takes nothing from the queue, and so waits for nothing.
+    let mut at = hold.min(frames as u64) as usize;
+    if at > 0 {
+        buf[..2 * at].fill(0.0);
+        runs.push(Run { what: What::Count, offset: 0, frames: at, at: played as i64 - hold as i64, turned: 0, queue: (next / 2) as u64 });
+        sh.hold.store(hold - at as u64, Relaxed);
+        if at == frames {
+            return;
+        }
     }
-    if got < buf.len() && !sh.waiting.load(Relaxed) {
+    let there = end.saturating_sub(next);
+    sh.low.fetch_min(there, Relaxed);
+    // The song begins, or goes on after a jump or a dropout, with as much as the driver takes at once.
+    // Until 2026-12-28 it began with what there was: the instruments took the rest of that request for a
+    // Stop and the next one for another start, and struck every note there twice.
+    let early = sh.waiting.load(Relaxed) && there < sh.asked.load(Relaxed);
+    let mut left = if early { 0 } else { there.min(2 * (frames - at)) };
+    if left > 0 {
+        sh.waiting.store(false, Relaxed);
+    }
+    while left > 0 && runs.has_room() {
+        let mark = sh.marks.first();
+        let n = mark.map_or(left, |(to, _)| left.min(to - next));
+        runs.push(Run { what: What::Song, offset: at, frames: n / 2, at: played as i64, turned: *turned, queue: (next / 2) as u64 });
+        sh.ring.pop(&mut buf[2 * at..2 * at + n]);
+        (at, next, left, played) = (at + n / 2, next + n, left - n, played + (n / 2) as u64);
+        // Followed at once, also where the buffer ends: `played` never says the end of the loop.
+        if let Some((_, frame)) = mark.filter(|(to, _)| *to == next) {
+            *turned += played - frame;
+            played = frame;
+            sh.marks.pass();
+        }
+    }
+    sh.played.store(played, Relaxed);
+    buf[2 * at..].fill(0.0);
+    runs.push(Run { what: What::Dry, offset: at, frames: frames - at, at: played as i64, turned: 0, queue: (next / 2) as u64 });
+    if at < frames && !sh.waiting.load(Relaxed) {
         sh.underruns.fetch_add(1, Relaxed);
         sh.waiting.store(true, Relaxed); // one dropout, however many callbacks it lasts
     }
-    (from, got)
 }
 
-/// Leave the loudest sample of each side where the meters read it.
-fn publish_peak(peak: &[AtomicU32; 2], buf: &[f32]) {
+/// Leave the loudest sample of each side where the meters read it, and of both where `rest` does.
+fn publish_peak(peak: &[AtomicU32; 2], rings: &AtomicU32, buf: &[f32]) {
     let (mut l, mut r) = (0.0f32, 0.0f32);
     for f in buf.as_chunks::<2>().0 {
         l = l.max(f[0].abs());
@@ -370,6 +614,7 @@ fn publish_peak(peak: &[AtomicU32; 2], buf: &[f32]) {
     }
     peak[0].fetch_max(l.to_bits(), Relaxed);
     peak[1].fetch_max(r.to_bits(), Relaxed);
+    rings.fetch_max(l.max(r).to_bits(), Relaxed);
 }
 
 // ---------------------------------------------------------------- the stage: what the device plays
@@ -448,6 +693,7 @@ struct Staged {
 
 /// What the device's callback and the rest of the engine share for as long as the device is open.
 pub(crate) struct Stage {
+    metro: Arc<click::Metro>,
     tape: Slot<Tape>,
     live: Slot<Mixer>,
     old_tapes: Slot<Tape>,
@@ -457,11 +703,14 @@ pub(crate) struct Stage {
     pub(crate) tap: crate::record::Tap,
     /// An export has the instruments: the callback leaves them alone.
     paused: AtomicBool,
-    /// Callbacks so far.
+    /// Callbacks so far, and those that have come to their end.
     calls: AtomicU64,
+    ends: AtomicU64,
     /// Loudest sample handed to the device on each side since last read, as f32 bits (for
     /// non-negative floats, larger bits = larger value).
     peak: [AtomicU32; 2],
+    /// The same of both sides, since `rest` last looked.
+    rings: AtomicU32,
     /// The interface's inputs, when the device was opened with them (D-057).
     pub(crate) capture: Option<Arc<io::Capture>>,
     /// Times the inputs ran short (silence was heard on a listening track), and times the callback
@@ -471,8 +720,9 @@ pub(crate) struct Stage {
 }
 
 impl Stage {
-    fn new(keys: Arc<rack::Keys>, capture: Option<Arc<io::Capture>>) -> Arc<Stage> {
+    fn new(keys: Arc<rack::Keys>, metro: Arc<click::Metro>, capture: Option<Arc<io::Capture>>) -> Arc<Stage> {
         Arc::new(Stage {
+            metro,
             tape: Slot::new(),
             live: Slot::new(),
             old_tapes: Slot::new(),
@@ -481,7 +731,9 @@ impl Stage {
             tap: crate::record::Tap::new(),
             paused: AtomicBool::new(false),
             calls: AtomicU64::new(0),
+            ends: AtomicU64::new(0),
             peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            rings: AtomicU32::new(0),
             capture,
             in_short: AtomicU64::new(0),
             in_trimmed: AtomicU64::new(0),
@@ -503,25 +755,44 @@ impl Stage {
         Ok(facts)
     }
 
-    /// Wait until the callback has taken whatever was left for it: two of its rounds, or a
-    /// quarter of a second if the device is not running.
-    fn settle(&self) {
+    /// Wait until the callback has been round `rounds` more times, two of which take whatever was left
+    /// for it, or for `most` if the device is not running. Whether it has.
+    fn settle(&self, rounds: u64, most: Duration) -> bool {
         let (seen, t0) = (self.calls.load(Relaxed), Instant::now());
-        while self.calls.load(Relaxed) < seen + 2 && t0.elapsed() < Duration::from_millis(250) {
+        while self.calls.load(Relaxed) < seen + rounds {
+            if t0.elapsed() >= most {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
+        true
+    }
+
+    /// The driver has asked for sound and is still waiting for it.
+    fn inside(&self) -> bool {
+        self.calls.load(Relaxed) > self.ends.load(Relaxed)
     }
 
     /// The device's callback: what the queue holds (while playing), plus the instruments, mixed
     /// here and now. Real-time safe: no allocation, no waiting (see `discard` and `Slot`).
-    pub(crate) fn callback(self: &Arc<Stage>) -> io::OutputCallback {
+    pub(crate) fn callback(self: &Arc<Stage>, rate: f64) -> io::OutputCallback {
+        self.callback_by(rate, Instant::now)
+    }
+
+    /// The same by any clock, for tests of when a driver calls.
+    fn callback_by(self: &Arc<Stage>, rate: f64, now: impl Fn() -> Instant + Send + 'static) -> io::OutputCallback {
         let st = self.clone();
         let (mut tape_now, mut live_now) = (Box::new(Tape { sh: None, next: None }), Box::new(Mixer::empty()));
         let (mut old_tapes, mut old_mixers): (Option<Box<Tape>>, Option<Box<Mixer>>) = (None, None);
-        let mut burst = (0usize, Instant::now());
+        let (mut burst, mut tail, mut click) = (Burst::default(), Box::new(Tail::new(rate)), Click::new(rate));
+        // How far the loop has gone back so far, and what this buffer is made of.
+        let (mut turned, mut runs) = (0u64, Box::new(Runs::new()));
+        let mut lost = 0u64;
         let (mut l, mut r, mut sl, mut sr) = (vec![0.0f32; LIVE_BLOCK], vec![0.0f32; LIVE_BLOCK], vec![0.0f32; LIVE_BLOCK], vec![0.0f32; LIVE_BLOCK]);
         // Song time for the instruments' effects while the song itself stands still.
         let mut clock = 0u64;
+        // And where it stood when the queue last had sound: still there, it only waits for more.
+        let mut stood = u64::MAX;
         // The inputs are being taken (D-057): enough had come in to start, and none has run short since.
         let mut primed = false;
         let mut was_paused = false;
@@ -529,6 +800,13 @@ impl Stage {
             st.calls.fetch_add(1, Relaxed);
             let paused = st.paused.load(Relaxed);
             let was = st.tape.try_take().map(|new| std::mem::replace(&mut tape_now, new));
+            if was.is_some() {
+                turned = 0;
+            }
+            // (Not of a song that has not begun: a bar is still being counted.)
+            if let Some(sh) = was.as_ref().and_then(|t| t.sh.as_ref()).filter(|sh| sh.hold.load(Relaxed) == 0) {
+                tail.catch(sh, usize::MAX);
+            }
             discard(&mut old_tapes, &st.old_tapes, was);
             let was = st.live.try_take().map(|mut new| {
                 new.inherit(&mut live_now);
@@ -536,16 +814,17 @@ impl Stage {
             });
             discard(&mut old_mixers, &st.old_mixers, was);
 
-            let (from, got) = match &tape_now.sh {
-                Some(sh) => tape(sh, buf, &mut burst),
+            let frames = buf.len() / 2;
+            match &tape_now.sh {
+                Some(sh) => tape(sh, buf, now(), &mut burst, &mut tail, &mut turned, &mut runs),
                 None => {
                     buf.fill(0.0);
-                    (0, 0)
+                    runs.clear();
+                    runs.push(Run { what: What::Dry, offset: 0, frames, at: 0, turned: 0, queue: 0 });
                 }
-            };
+            }
             // The interface's inputs (D-057). With ASIO they came in during this same driver call, just
             // before it; in shared mode a little is kept in hand. What nobody hears is not kept.
-            let frames = buf.len() / 2;
             let listening = live_now.live.listens && !paused;
             let mut cap = None;
             if let Some(c) = st.capture.as_deref() {
@@ -565,8 +844,10 @@ impl Stage {
                     cap = Some(c);
                 }
             }
-            if std::mem::replace(&mut was_paused, paused) && !paused {
-                live_now.drop_keys(); // a key let go during the export was heard by nobody
+            // A key let go during the export was heard by nobody, nor one that found the queue full.
+            let more = st.keys.lost.load(Relaxed);
+            if (std::mem::replace(&mut was_paused, paused) && !paused) || std::mem::replace(&mut lost, more) != more {
+                live_now.drop_keys();
             }
             live_now.live.keys.clear();
             if live_now.is_empty() || paused {
@@ -579,23 +860,36 @@ impl Stage {
                 {
                     keys.push(k);
                 }
-                let rolling = got / 2;
+                // At another tempo every note lies at another frame. The jump there and the notes for it
+                // come one after the other; until both are here the clips' notes rest. (2026-12-28: the
+                // old notes were played at the new place, and a wrong key was struck.)
+                let in_step = tape_now.sh.as_ref().is_some_and(|sh| sh.played_fpt.load(Relaxed) == live_now.fpt);
                 // A take notes each key with where in the song it sounds: the start of this
                 // buffer, which is where the instruments below play it. Also while the queue is
                 // empty for a moment: a key let go just then must not last to the end of the take.
-                if tape_now.sh.is_some() && st.tap.is_on() {
+                if tape_now.sh.is_some() && st.tap.is_on() && let Some(first) = runs.all().first() {
                     for k in keys.iter() {
-                        st.tap.push(from, k);
+                        st.tap.push(first.at, k);
                     }
                 }
-                let mut at = 0;
+                let next = tape_now.sh.as_ref().map_or(u64::MAX, |sh| sh.played.load(Relaxed));
+                if in_step && runs.all().iter().any(|r| r.what == What::Song) {
+                    stood = next;
+                }
+                // (A count is no wait. One from the very place where the song stood would have had its notes ring on.)
+                live_now.live.waits = in_step && next == stood && runs.all().first().is_some_and(|r| r.what != What::Count);
+                let (mut at, mut this) = (0, 0);
                 while at < frames {
+                    let part = runs.all()[this];
+                    let done = at - part.offset;
                     // While the queue has sound the song is running: the clips' notes play at
-                    // their places. Past that (stopped, or the queue ran dry) only the keys do.
-                    let run = at < rolling;
-                    let k = LIVE_BLOCK.min(if run { rolling - at } else { frames - at });
-                    live_now.live.rolling = run;
-                    let start = if run { from + at as u64 } else { clock };
+                    // their places. Past that (stopped, counting, or the queue ran dry) only the keys do.
+                    let run = in_step && part.what == What::Song;
+                    let k = LIVE_BLOCK.min(part.frames - done);
+                    this += usize::from(done + k == part.frames);
+                    (live_now.live.rolling, live_now.live.turned) = (run, if run { part.turned } else { 0 });
+                    live_now.live.queue = part.queue + if part.what == What::Song { done as u64 } else { 0 };
+                    let start = if run { part.at as u64 + done as u64 } else { clock };
                     if live_now.live.listens {
                         let ch = cap.map_or(0, |c| c.channels()).min(io::input::MAX_CHANNELS);
                         live_now.live.in_ch = ch;
@@ -623,7 +917,19 @@ impl Stage {
                 }
                 live_now.publish_peaks();
             }
-            publish_peak(&st.peak, buf);
+            tail.play(buf);
+            publish_peak(&st.peak, &st.rings, buf);
+            // For the ears alone, so after the meters have looked.
+            if let Some(sh) = &tape_now.sh {
+                let (fpt, meter) = (f64::from_bits(sh.played_fpt.load(Relaxed)), st.metro.meter());
+                for r in runs.all() {
+                    if r.what == What::Count || (r.what == What::Song && st.metro.is_on()) {
+                        click.beats(r.offset, r.at, r.frames, fpt, meter);
+                    }
+                }
+            }
+            click.play(buf, st.metro.gain());
+            st.ends.fetch_add(1, Relaxed);
         })
     }
 }
@@ -635,6 +941,8 @@ pub(crate) struct Rig {
     opened: Instant,
     stage: Arc<Stage>,
     choice: OutputChoice,
+    /// That choice would give another driver by now: not kept after the song.
+    outdated: bool,
     rate: u32,
     /// The effects the instruments' mixer holds, to carry their sound over an edit.
     held: Held,
@@ -649,36 +957,68 @@ pub(crate) struct Rig {
     /// Problems with files already told (`tell`), and whether the log knows that the inputs stopped.
     told: Vec<String>,
     told_gone: bool,
+    /// The inputs that would not open, or stopped, while the output is fine.
+    hear: Retry,
+    heard_since: Instant,
+    /// The callbacks at the last look, begun and ended, when that was, and for how long there have been
+    /// no more; and whether an instrument that holds one up has been told of.
+    looked: (u64, Instant),
+    quiet: Duration,
+    told_slow: bool,
+    /// Behind another window Windows would slow the program down.
+    _full_speed: io::Hold,
 }
 
-/// What the audio devices were when one was last opened, or tried, and when to try again whatever
-/// they are (`heal`).
+/// What is known about the devices between two looks (`heal`), and what the next one waits for.
 #[derive(Default)]
 pub(crate) struct Again {
     /// Windows' count of changes, and the devices themselves, as opening one can move the count.
     count: u64,
     devices: Vec<io::Endpoint>,
-    at: Option<Instant>,
+    /// The output that would not open, or stopped by itself: the next try, what it was a try of, and
+    /// what the last one said.
+    retry: Retry,
+    /// `None`: whatever is wanted, not before the next try is due.
+    wanted: Option<Wanted>,
+    why: String,
+    /// The devices are others now: when that is followed next, and when one was last opened or tried.
+    moves: Retry,
+    last: Option<Instant>,
+    /// Crucible is behind another program's window: from when on it lets go of its device. `None`: in
+    /// front, or nobody says so (the command line).
+    away: Option<Instant>,
+    /// Let go for that reason.
+    resting: bool,
+    /// The song has stopped, and until then what still sounds keeps the device.
+    rings_until: Option<Instant>,
+    /// It has played to its end, or gave way to another project (`stop_for`), and the next `transport.status`
+    /// says so.
+    ended: Option<Reply>,
+    /// Keys pressed on the keyboards, and what was played into the inputs, as of the last look.
+    pressed: (u64, u64),
+    /// When `Engine::tend` last ran.
+    tended: Option<Instant>,
+    /// Tests put the clock forward by this much.
+    #[cfg(test)]
+    pub(crate) ahead: Duration,
 }
 
-/// How long a device must have worked to be tried again by itself, and how soon it is. One that stops
-/// right after it was opened would otherwise go round for ever.
-const LASTED: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
-const MOMENT: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(1) };
+/// What an open device is for: with another output, rate or inputs it is another try.
+type Wanted = (OutputChoice, u32, bool);
 
-impl Again {
-    /// Try at the next look.
-    pub(crate) fn soon(&mut self) {
-        self.at = Some(Instant::now());
-    }
+fn request(choice: &OutputChoice, rate: u32, input: Option<Arc<io::Capture>>, input_of: Option<String>) -> io::OutputRequest {
+    io::OutputRequest { driver: choice.driver, device: choice.device.clone(), sample_rate: rate, buffer_frames: choice.buffer, channels: 2, input, input_of }
+}
 
-    /// The device opened then, or its inputs, stopped by themselves. Its driver may only have been
-    /// reset (another buffer size in its own panel): Windows reports nothing then, so it is tried in a
-    /// moment. Said once the device is closed, which can take a while itself.
-    fn died(&mut self, opened: Instant) {
-        if opened.elapsed() >= LASTED {
-            self.at = Some(Instant::now() + MOMENT);
+/// How the inputs went, for the log; and whose they are, so that no other's are heard in their place.
+fn tell_inputs(e: &mut Engine, out: &io::Output) {
+    match (&out.input, &out.input_error) {
+        (Some(i), _) => {
+            diag::event("AUDIO", format!("inputs open | {} [{}, {} channel(s), {}]{}", i.device, i.driver, i.channels, i.format, if i.names.is_empty() { String::new() } else { format!(" | the driver calls them: {}", i.names.join("; ")) }));
+            e.inputs_on = Some(i.device.clone());
         }
+        (None, Some(err)) => diag::warn(err.code, format!("the inputs cannot be heard: {}", err.message)),
+        _ => {}
     }
 }
 
@@ -687,17 +1027,34 @@ impl Rig {
     /// track that listens (D-057). What `heal` goes by is noted first, so that a change which comes
     /// while the device opens is not missed.
     fn open(e: &mut Engine, choice: &OutputChoice, inputs: bool) -> Result<Rig, DawError> {
-        let count = crate::devices::generation(e);
-        let mut devices = crate::devices::present();
+        e.again.resting = false;
+        let began = e.now();
+        let done = Rig::open_now(e, choice, inputs);
+        let now = e.now(); // it can have taken seconds
+        e.again.last = Some(now);
+        (e.again.retry.took, e.again.moves.took) = (now - began, now - began);
+        e.again.moves.opened();
+        match &done {
+            Ok(_) => e.again.retry.opened(),
+            Err(err) => {
+                e.again.retry.failed(now);
+                (e.again.wanted, e.again.why) = (Some((choice.clone(), e.project.sample_rate, inputs)), err.to_string());
+            }
+        }
+        done
+    }
+
+    fn open_now(e: &mut Engine, choice: &OutputChoice, inputs: bool) -> Result<Rig, DawError> {
+        e.again.count = crate::devices::generation(e);
+        let devices = crate::devices::present();
         let others = crate::devices::others_on(&devices, choice.device.as_deref());
-        devices.iter_mut().for_each(|d| d.used_by.clear());
-        e.again = Again { count, devices, at: None };
+        e.again.devices = crate::devices::plain(devices);
         let rate = e.project.sample_rate;
         let capture = inputs.then(io::Capture::new);
         // Keys that nobody heard while no device was open must not sound now, all at once.
         while e.rack.keys.pop().is_some() {}
-        let stage = Stage::new(e.rack.keys.clone(), capture.clone());
-        let req = io::OutputRequest { driver: choice.driver, device: choice.device.clone(), sample_rate: rate, buffer_frames: choice.buffer, channels: 2, input: capture, input_of: e.inputs_on.clone() };
+        let stage = Stage::new(e.rack.keys.clone(), e.metro.clone(), capture.clone());
+        let req = request(choice, rate, capture, e.inputs_on.clone());
         diag::event("AUDIO", format!("opening the output | asked for: {}", choice.text()));
         if !others.is_empty() {
             diag::event("AUDIO", format!("other programs with sound on this output: {}", others.join(", ")));
@@ -707,7 +1064,14 @@ impl Rig {
         let open = io::open_stand_in;
         #[cfg(not(test))]
         let open = io::open_output;
-        let mut out = open(&req, &mut || stage.callback()).map_err(|mut e| {
+        let slow = slowest(&at_work(&e.project, &e.rack));
+        let mut out = open(&req, &mut || stage.callback(f64::from(rate))).map_err(|mut e| {
+            // Its last call is still inside a plugin: no fault of the driver's. Another kind of driver finds the
+            // device in use then, by that call. What it said is for the log: it blames another program.
+            if matches!(e.code, Code::DriverHangs | Code::DeviceInUse) && let Some(who) = &slow {
+                diag::warn(e.code, &e.message);
+                return DawError::new(Code::PluginProcessFailed, format!("{who} has not come back from making sound, and {} still waits for it. If that does not end, close Crucible and start it again", choice.device.as_deref().unwrap_or("the audio device")));
+            }
             // "In use" is far more useful with a name beside it.
             if e.code == Code::DeviceInUse && !others.is_empty() {
                 e.message.push_str(&format!(" Programs with sound on it now: {}.", others.join(", ")));
@@ -720,20 +1084,51 @@ impl Rig {
         for n in &out.notes {
             diag::info(format!("playback: {n}"));
         }
-        match (&out.input, &out.input_error) {
-            (Some(i), _) => {
-                diag::event("AUDIO", format!("inputs open | {} [{}, {} channel(s), {}]{}", i.device, i.driver, i.channels, i.format, if i.names.is_empty() { String::new() } else { format!(" | the driver calls them: {}", i.names.join("; ")) }));
-                e.inputs_on = Some(i.device.clone());
-            }
-            (None, Some(err)) => diag::warn(err.code, format!("the inputs cannot be heard: {}", err.message)),
-            _ => {}
+        let (mut hear, now) = (Retry::default(), e.now());
+        tell_inputs(e, &out);
+        if out.input_error.is_some() {
+            hear.failed(now);
         }
         e.rack.silent = None;
         let crew = if choice.spread { Crew::new(crew::hands(), true).map(Arc::new) } else { None };
         if let Some(c) = &crew {
             diag::event("AUDIO", format!("instruments played live are mixed on {} threads (audio.output --spread on)", c.size() + 1));
         }
-        Ok(Rig { out, opened: Instant::now(), stage, choice: choice.clone(), rate, held: Held::new(), meters: Vec::new(), levels: Vec::new(), crew, live: false, told: Vec::new(), told_gone: false })
+        Ok(Rig { out, opened: now, stage, choice: choice.clone(), outdated: false, rate, held: Held::new(), meters: Vec::new(), levels: Vec::new(), crew, live: false, told: Vec::new(), told_gone: false, hear, heard_since: now, looked: (0, now), quiet: Duration::ZERO, told_slow: false, _full_speed: io::hold(io::Need::FullSpeed) })
+    }
+
+    /// `Stage::settle` for this device: it gets the time of four of its own buffers.
+    fn settle(&self, rounds: u64) -> bool {
+        self.stage.settle(rounds, Duration::from_millis(250).max(Duration::from_secs_f64(self.out.info().buffer_ms * 4.0 / 1000.0)))
+    }
+
+    /// Give up on a device that says nothing and asks for nothing.
+    fn dead(&self) {
+        self.out.give_up(DawError::new(Code::StreamStopped, format!("{} stopped asking for sound, and its driver does not say why. Is it switched on and connected?", self.out.info().device)));
+    }
+
+    /// Has it asked for sound since the last look? A driver can stop without a word: after the computer
+    /// slept, when an interface's clock goes. Until 2026-12-28 the song then stood still, "playing", and
+    /// neither Stop nor Play got out of it. True: it has asked, and an instrument holds it up (`held_up`).
+    fn look(&mut self, now: Instant) -> bool {
+        let seen = self.stage.calls.load(Relaxed) + self.stage.ends.load(Relaxed);
+        // However long ago the last look was, it is half a second: nobody was asked meanwhile, and after
+        // a sleep the driver may only be a little behind.
+        let since = now.saturating_duration_since(self.looked.1).min(Duration::from_millis(500));
+        if seen == self.looked.0 {
+            self.quiet += since;
+        } else {
+            (self.quiet, self.told_slow) = (Duration::ZERO, false);
+        }
+        self.looked = (seen, now);
+        if self.quiet < DEAD_AFTER.max(Duration::from_secs_f64(self.out.info().buffer_ms * 20.0 / 1000.0)) {
+            return false;
+        }
+        let held_up = self.stage.inside();
+        if !held_up {
+            self.dead();
+        }
+        held_up
     }
 
     /// The device's inputs stopped by themselves while its output runs on (shared mode, where they
@@ -752,12 +1147,13 @@ impl Rig {
         self.inputs() && (self.out.input_error.is_some() || self.input_gone())
     }
 
-    /// It was to be the system's default output, and that is another one now. (An ASIO driver never
-    /// was: the first one installed is taken.)
+    /// It was to be the system's default output, and that is another one now. The system's names are
+    /// compared whole: "Speakers (Realtek)" and "Headphones (Realtek)" are one chip and two outputs, and
+    /// until 2026-12-28 the sound stayed on the one it was on. An ASIO driver has a name of its own.
     fn moved(&self, devices: &[io::Endpoint]) -> bool {
-        self.choice.device.is_none()
-            && self.out.driver() != io::Driver::Asio
-            && devices.iter().any(|d| !d.input && d.default && !io::same_device(&d.name, &self.out.info().device))
+        let mine = &self.out.info().device;
+        let same = |d: &io::Endpoint| if self.out.driver() == io::Driver::Asio { io::same_device(&d.name, mine) } else { d.name == *mine };
+        self.choice.device.is_none() && devices.iter().any(|d| !d.input && d.default && !same(d))
     }
 
     fn close(self, why: &str) -> Result<(), DawError> {
@@ -789,13 +1185,35 @@ impl Rig {
     }
 }
 
+impl Session {
+    /// What the feeder does not come back from: a clip's file, or an instrument.
+    fn stuck_at(&self) -> (Code, String) {
+        let clips = self.sh.clips.lock().unwrap_or_else(|p| p.into_inner());
+        match clips.get(self.sh.at.load(Relaxed)) {
+            Some(Src::File(f)) if self.sh.reading.load(Acquire) => (Code::SlowDisk, format!("reading {} from {}", f.file_name().unwrap_or_default().display(), place_of(&f.to_string_lossy()))),
+            _ => (Code::PluginProcessFailed, slowest(&self.plugins).unwrap_or("an instrument".to_string())),
+        }
+    }
+}
+
+/// The feeder ends between two blocks. One that is stuck in the middle of one is waited for no longer than a
+/// driver would be, as whoever waits has the engine: it is left to itself, with a mixer of its own, and
+/// ends when it comes back. Until 2026-12-28 Stop waited for as long as that took.
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.tx.send(Msg::Quit);
-        if let Some(f) = self.feeder.take() {
+        let Some(f) = self.feeder.take() else { return };
+        let t0 = Instant::now();
+        while !f.is_finished() {
+            if t0.elapsed() >= LEFT_AFTER {
+                self.sh.left.store(true, Release);
+                let (code, at) = self.stuck_at();
+                return diag::warn(code, format!("the mixing thread has not come back for {} s and is left to itself; it is at: {at}", LEFT_AFTER.as_secs()));
+            }
             f.thread().unpark();
-            let _ = f.join();
+            std::thread::sleep(Duration::from_millis(1));
         }
+        let _ = f.join();
     }
 }
 
@@ -804,6 +1222,24 @@ impl Shared {
     /// largest requests if that is more, within what the queue can hold.
     fn want(&self) -> usize {
         self.ahead.load(Relaxed).max(3 * self.asked.load(Relaxed)).min(self.ring.buf.len() - BLOCK * 4)
+    }
+
+    /// So much of the count is left that nothing of the song is mixed yet: what is muted, deleted or turned down in
+    /// the count must not be heard when the song begins, and a note that an instrument was given cannot be taken
+    /// back. The last quarter of a second is for mixing; or as much as the queue holds, with a device that takes
+    /// more at once. (An edit while the song plays comes no sooner either.)
+    fn too_early(&self) -> bool {
+        self.hold.load(Relaxed) > (self.rate as u64 / 4).max(self.want() as u64 / 2)
+    }
+
+    /// The mixing thread goes on at frame `frame` of the song, at a tempo of `fpt`: what is queued so far is not
+    /// played any more. The place in the queue is written first: a callback that comes in the middle and has the
+    /// new frame already has that place, too.
+    fn jump(&self, frame: u64, fpt: u64) {
+        self.skip_to.store(self.ring.head.load(Relaxed), Relaxed);
+        self.seek_fpt.store(fpt, Release);
+        self.seek_frame.store(frame, Release);
+        self.jumps.fetch_add(1, Release); // after those it goes with (review A6)
     }
 
     /// Something playback has to do without, for the window. Once each.
@@ -827,85 +1263,118 @@ impl Shared {
 
 /// The feeder thread. Owns the mixer and the open clip files. A clip whose file cannot be read is
 /// silent until the next edit or jump, and the song goes on (until 2026-12-22 all of it fell silent).
-fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared, files: &Sources) {
+/// At the end of `lap` it goes on with that loop's start (`laps.rs`).
+fn feed(mut m: Mixer, from: u64, mut lap: LapFrames, rx: mpsc::Receiver<Msg>, sh: &Shared, files: &Sources) {
     let _priority = io::AudioPriority::join();
     sh.note(|| format!("the mixing thread has {} more threads for the tracks' instruments and effects", m.crew.as_ref().map_or(0, |c| c.size())));
-    let mut pos = from;
+    // Where the next block begins, where the last one ended, and how far the loop has gone back since a jump.
+    let (mut pos, mut ended, mut turned) = (from, from, 0u64);
+    // The loop's seam (`audio::Seam`), and how close to its start a clip is wanted again after the turn.
+    let fade = |(a, b): (u64, u64)| ((FADE_SECONDS * sh.rate) as u64).min((b - a) / 4);
+    let soon = sh.rate as u64;
     sh.note(|| format!("the mixing thread started at frame {from} with {} clips", m.voices.len()));
-    let open = |m: &Mixer| -> (Vec<Option<Reader>>, Vec<(u64, Src)>) { (m.voices.iter().map(|_| None).collect(), m.voices.iter().map(|v| (v.end(), v.src().clone())).collect()) };
+    // Where a clip begins, where it ends, and its sound.
+    type Span = (u64, u64, Src);
+    let open = |m: &Mixer| -> (Vec<Option<Reader>>, Vec<Span>) {
+        *sh.clips.lock().unwrap_or_else(|p| p.into_inner()) = m.voices.iter().map(|v| v.src().clone()).collect();
+        (m.voices.iter().map(|_| None).collect(), m.voices.iter().map(|v| (v.start(), v.end(), v.src().clone())).collect())
+    };
     let (mut readers, mut spans) = open(&m);
     let mut mute = vec![false; spans.len()];
     let (mut l, mut r, mut sl, mut sr) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK], vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
     let mut both = vec![0.0f32; BLOCK * 2];
     let mut peaks: Vec<(u32, f32, f32)> = Vec::new();
     let mut failed = false;
+    // Whether anything is mixed yet; and before that, in a count, how much of the clips' files is read.
+    let (mut mixed, mut read) = (false, 0u64);
     loop {
         loop {
-            match rx.try_recv() {
-                Ok(Msg::Mixer(mut new)) => {
+            let to = match rx.try_recv() {
+                Ok(Msg::Mixer(mut new, to, moved)) => {
                     new.inherit(&mut m);
-                    // Instruments the callback takes over (D-056): this is where the feeder lets go.
+                    // Instruments the callback takes over (D-056): this is where the feeder lets go. The
+                    // notes that sound in them are those of where it left off, also if it has jumped or turned
+                    // back since.
                     for h in &new.handovers {
-                        if h.compare_exchange(u64::MAX, pos, AcqRel, Relaxed).is_ok() {
+                        if h.let_go((sh.ring.head.load(Relaxed) / 2) as u64, ended) {
                             sh.note(|| format!("an instrument moved to the device's callback at frame {pos}"));
                         }
                     }
-                    m = *new;
+                    (m, lap) = (*new, moved);
                     (readers, spans) = open(&m);
-                    mute = vec![false; spans.len()];
+                    (mute, read) = (vec![false; spans.len()], 0);
                     sh.swapped_at.store(pos, Relaxed);
                     sh.swaps.fetch_add(1, Relaxed);
                     sh.note(|| format!("a new mixer took over at frame {pos} ({} clips)", m.voices.len()));
+                    to
                 }
-                Ok(Msg::Seek(frame)) => {
-                    sh.note(|| format!("jumped from frame {pos} to frame {frame}"));
-                    pos = frame;
-                    mute.fill(false);
-                    sh.seek_frame.store(frame, Relaxed);
-                    sh.skip_to.store(sh.ring.head.load(Relaxed), Relaxed);
-                    sh.jumps.fetch_add(1, Release); // after the two it goes with (review A6)
+                Ok(Msg::Lap(new, to)) => {
+                    lap = new;
+                    to
                 }
+                Ok(Msg::Seek(frame)) => Some(frame),
                 Ok(Msg::Quit) | Err(mpsc::TryRecvError::Disconnected) => {
                     // The callback has the instruments again after this: nothing left held.
-                    if !sh.paused.load(Acquire) {
+                    if !sh.paused.load(Acquire) && !sh.left.load(Acquire) {
                         m.let_go(pos);
                     }
                     return;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
+            };
+            if let Some(frame) = to {
+                sh.note(|| format!("jumped from frame {pos} to frame {frame}"));
+                (pos, turned, read) = (frame, 0, 0);
+                mute.fill(false);
+                sh.jump(frame, m.fpt);
             }
         }
-        if failed || sh.ring.fill() + BLOCK * 2 > sh.want() {
+        let early = sh.too_early();
+        if failed || early && read >= sh.want() as u64 / 2 || sh.ring.fill() + BLOCK * 2 > sh.want() || sh.marks.full() {
             std::thread::park_timeout(Duration::from_millis(1));
             continue;
         }
+        // Whole blocks, but one ends where the loop does, and one where its seam begins. A place at or beyond
+        // the end never turns back: the song plays on.
+        let turn = lap.filter(|(_, b)| pos < *b);
+        let seam = turn.map(|l| l.1 - fade(l)).filter(|s| pos >= *s);
+        let n = turn.map_or(BLOCK, |l| BLOCK.min((if seam.is_some() { l.1 } else { l.1 - fade(l) } - pos) as usize));
+        m.seam = turn.zip(seam).map(|(l, from)| audio::Seam { from, len: fade(l), back: l.1 - l.0 });
+        m.live.turned = turned;
         let t0 = Instant::now();
-        // Inside a block the feeder may be playing plugins; `pause_live` waits for it to be out.
-        sh.in_render.store(true, SeqCst);
-        m.live.paused = sh.paused.load(SeqCst);
-        m.live.keys.clear();
-        while m.live.keys.len() < m.live.keys.capacity()
-            && let Some(k) = sh.keys.pop()
-        {
-            m.live.keys.push(k);
-        }
-        let result = audio::render(&mut m, pos, &mut l, &mut r, (&mut sl, &mut sr), |i, at, a, b| {
+        // Files are read here, and one that takes half of what the queue holds can empty it.
+        let (long, dry) = (Duration::from_secs_f64(sh.want() as f64 / 4.0 / sh.rate), sh.underruns.load(Relaxed));
+        let mut slowest = (Duration::ZERO, 0usize); // a clip's file, by its number
+        let fetch = |i: usize, at: u64, a: &mut [f32], b: &mut [f32]| {
             let mut read = || {
                 if readers[i].is_none() {
-                    readers[i] = Some(Reader::open(&spans[i].1)?);
-                    sh.note(|| format!("opened {}", spans[i].1.name()));
+                    readers[i] = Some(Reader::open(&spans[i].2)?);
+                    sh.note(|| format!("opened {}", spans[i].2.name()));
                 }
+                #[cfg(test)]
+                std::thread::sleep(Duration::from_millis(sh.drag.swap(0, Relaxed)));
                 readers[i].as_mut().expect("opened above").read(at, a, b)
             };
+            sh.at.store(i, Relaxed);
+            sh.reading.store(true, Release);
+            let (began, result) = (Instant::now(), if mute[i] { Ok(()) } else { read() });
+            slowest = slowest.max((began.elapsed(), i));
+            if slowest.0 < long {
+                sh.reading.store(false, Relaxed);
+            }
+            // The instruments come next in a block, and are others' by now: notes struck here would sound on.
+            if sh.left.load(Acquire) {
+                return Err(DawError::new(Code::SlowDisk, "it was read when nobody waited for it any more"));
+            }
             if mute[i] {
                 a.fill(0.0);
                 b.fill(0.0);
-            } else if let Err(e) = read() {
+            } else if let Err(e) = result {
                 mute[i] = true;
                 a.fill(0.0);
                 b.fill(0.0);
                 if e.code == Code::AudioMissing
-                    && let Src::File(f) = &spans[i].1
+                    && let Src::File(f) = &spans[i].2
                 {
                     files.mark_gone(&f.to_string_lossy()); // the window shows its clips as missing
                 }
@@ -913,32 +1382,84 @@ fn feed(mut m: Mixer, from: u64, rx: mpsc::Receiver<Msg>, sh: &Shared, files: &S
                 sh.problem(e);
             }
             Ok(())
-        });
+        };
+        if early {
+            // The song is far off. The files get the time until then: a disk may have to wake up first.
+            let at = pos + read;
+            read += BLOCK as u64;
+            let _ = audio::read_ahead(&m, at, (&mut l, &mut r), (&mut sl, &mut sr), fetch); // fails only if left
+            sh.reading.store(false, Relaxed);
+            if sh.left.load(Acquire) {
+                return;
+            }
+            continue;
+        }
+        if !std::mem::replace(&mut mixed, true) {
+            m.settle();
+        }
+        // Inside a block the feeder may be playing plugins; `pause_live` waits for it to be out.
+        sh.in_render.store(true, SeqCst);
+        m.live.paused = sh.paused.load(SeqCst);
+        // Part of what waits in the queue is time for a plugin that a save, or its own window, keeps busy
+        // for a moment. (Until 2026-12-28 it got none, and each save cut a hole.) The rest is the
+        // driver's: its next request, and what two blocks take to mix.
+        let asked = sh.asked.load(Relaxed);
+        let spare = if asked == 0 { 0 } else { sh.ring.fill().saturating_sub(asked + 2 * (BLOCK * 2)) / 2 };
+        m.live.until = Some(t0 + Duration::from_secs_f64(spare as f64 / sh.rate));
+        m.live.keys.clear();
+        while m.live.keys.len() < m.live.keys.capacity()
+            && let Some(k) = sh.keys.pop()
+        {
+            m.live.keys.push(k);
+        }
+        let result = audio::render(&mut m, pos, &mut l[..n], &mut r[..n], (&mut sl, &mut sr), fetch);
         sh.in_render.store(false, SeqCst);
+        if sh.left.load(Acquire) {
+            return;
+        }
         if let Err(e) = result {
             // A plugin or an effect failed on a mixing thread. Silence from here on;
             // `transport.status` reports why.
             diag::error(e.code, format!("playback stopped feeding: {}", e.message));
             sh.problem(e);
             sh.waiting.store(true, Relaxed);
+            sh.reading.store(false, Relaxed);
             failed = true;
             continue;
         }
-        for (i, (until, _)) in spans.iter().enumerate() {
-            if *until <= pos + BLOCK as u64 {
+        (pos, ended) = (pos + n as u64, pos + n as u64);
+        // The files of clips that are over are closed, except those the loop comes back to in a moment: its
+        // turn is then no slower than any other block.
+        let again = |from: u64, until: u64| lap.is_some_and(|l| pos <= l.1 && from < l.0 + soon && until + fade(l) > l.0);
+        for (i, (from, until, _)) in spans.iter().enumerate() {
+            if *until <= pos && !again(*from, *until) {
                 readers[i] = None;
             }
         }
-        for k in 0..BLOCK {
+        for k in 0..n {
             (both[2 * k], both[2 * k + 1]) = (l[k], r[k]);
         }
-        sh.ring.push(&both);
-        pos += BLOCK as u64;
+        if let Some((a, _)) = lap.filter(|(_, b)| pos == *b) {
+            sh.marks.push(sh.ring.head.load(Relaxed) + 2 * n, a);
+            turned += pos - a;
+            pos = a;
+        }
+        sh.ring.push(&both[..2 * n]);
         let ns = t0.elapsed().as_nanos() as u64;
         sh.render_ns.fetch_add(ns, Relaxed);
-        sh.rendered.fetch_add(BLOCK as u64, Relaxed);
+        sh.rendered.fetch_add(n as u64, Relaxed);
         sh.worst_ns.fetch_max(ns, Relaxed);
         sh.worst_recent_ns.fetch_max(ns, Relaxed);
+        if slowest.0 >= long {
+            let now = sh.underruns.load(Relaxed);
+            if now > dry
+                && let Src::File(f) = &spans[slowest.1].2
+                && let Ok(mut s) = sh.slow.try_lock()
+            {
+                *s = Some((slowest.0, f.clone(), now));
+            }
+            sh.reading.store(false, Release); // after `slow`, for `watch`
+        }
         m.take_peaks(&mut peaks);
         if let Ok(mut t) = sh.tracks.try_lock() {
             for p in peaks.drain(..) {
@@ -989,7 +1510,7 @@ impl OutputChoice {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(fail)?;
         }
-        std::fs::write(&file, self.json().to_string()).map_err(fail)
+        diag::files::save(&file, self.json().to_string().as_bytes()).map_err(fail)
     }
 
     fn json(&self) -> serde_json::Value {
@@ -999,7 +1520,7 @@ impl OutputChoice {
     fn text(&self) -> String {
         format!(
             "driver {}, device {}, buffer {}, instruments played live on {}",
-            self.driver.map_or("auto (ASIO if installed, else exclusive, else shared)", io::Driver::name),
+            self.driver.map_or("auto (the output's own ASIO driver if it has one, else exclusive, else shared)", io::Driver::name),
             self.device.as_deref().unwrap_or("the system default"),
             self.buffer.map_or("the driver's own choice".to_string(), |b| format!("{b} frames")),
             if self.spread { "several cores" } else { "one core" }
@@ -1031,6 +1552,9 @@ pub(crate) struct Player {
     began: Instant,
     /// What the log has been told so far, so it hears of each dropout once (`watch`).
     told: Cell<Told>,
+    /// The computer does not go to sleep in the middle of the song. Windows sees to that for a program
+    /// that plays through Windows, which one with an ASIO driver does not.
+    _awake: io::Hold,
 }
 
 #[derive(Clone, Copy)]
@@ -1061,7 +1585,7 @@ fn health_every() -> Duration {
 
 impl Player {
     /// Start the song on an open device. On failure the device comes back with the error.
-    fn start(p: &Project, from: u64, mut rig: Rig, sources: &Sources, rack: &rack::Rack) -> Result<Player, Box<(DawError, Rig)>> {
+    fn start(p: &Project, start: Start, mut rig: Rig, sources: &Sources, rack: &rack::Rack) -> Result<Player, Box<(DawError, Rig)>> {
         // D-056: the callback keeps the instruments the keyboards play; the feeder mixes the rest
         // ahead. The callback gives those up before the feeder starts, so no plugin is ever
         // played by both.
@@ -1070,27 +1594,31 @@ impl Player {
             if let Err(e) = rig.restage(p, sources, rack, Some(&split)) {
                 return Err(Box::new((e, rig)));
             }
-            rig.stage.settle();
+            rig.settle(2);
         }
-        let session = match Session::start_with(p, from, sources, Some((rack, split))) {
+        let (from, hold) = (start.from, start.hold);
+        let session = match Session::start_with(p, start, sources, Some((rack, split))) {
             Ok(s) => s,
             Err(e) => return Err(Box::new((e, rig))),
         };
         let ahead = ((AHEAD_SECONDS * f64::from(p.sample_rate)) as usize).max(3 * rig.out.info().buffer_frames as usize);
         session.sh.ahead.store(2 * ahead, Relaxed);
+        session.sh.asked.fetch_max(2 * (rig.out.info().buffer_frames as usize).min(BIGGEST_REQUEST), Relaxed); // for its first request
         session.wake();
         rig.stage.peak[0].store(0, Relaxed);
         rig.stage.peak[1].store(0, Relaxed);
         drop(rig.stage.tape.put(Box::new(Tape { sh: Some(session.sh.clone()), next: None })));
-        let pl = Player { session, rig, began: Instant::now(), told: Cell::new(Told { at: Instant::now(), counts: (0, 0, 0), peak: 0.0, failed: false, warned: None, late: 0, told_asked: false, second: (0, 0, 0), ticked: false }) };
+        let pl = Player { session, rig, began: Instant::now(), told: Cell::new(Told { at: Instant::now(), counts: (0, 0, 0), peak: 0.0, failed: false, warned: None, late: 0, told_asked: false, second: (0, 0, 0), ticked: false }), _awake: io::hold(io::Need::Awake) };
         let rate = f64::from(p.sample_rate);
         diag::event(
             "AUDIO",
             format!(
-                "start | {} | queue {:.0} ms ahead | from {:.2} s | {} tracks, {} clips, {} effects | sound ends at {:.1} s",
+                "start | {} | queue {:.0} ms ahead | from {:.2} s{}{} | {} tracks, {} clips, {} effects | sound ends at {:.1} s",
                 pl.device_text(),
                 ahead as f64 * 1000.0 / rate,
                 from as f64 / rate,
+                if hold > 0 { format!(", {:.2} s counted in", hold as f64 / rate) } else { String::new() },
+                pl.session.lap.map_or(String::new(), |(_, (a, b))| format!(", looping {:.2} to {:.2} s", a as f64 / rate, b as f64 / rate)),
                 p.tracks.len(),
                 p.clips.len(),
                 p.tracks.iter().map(|t| t.effects.len()).sum::<usize>(),
@@ -1161,22 +1689,42 @@ impl Player {
         line
     }
 
+    /// Why the queue ran dry, in words. The files are read on the mixing thread, so a slow disk is a
+    /// dropout as well as slow mixing: which file it was, and where. `told`: the dropouts already told.
+    fn ran_dry(&self, times: u64, told: u64) -> (Code, String) {
+        let sh = &self.session.sh;
+        let (code, why) = match sh.slow.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            Some((took, file, by)) if by > told => {
+                (Code::SlowDisk, format!("reading {} from {} took {:.0} ms, and {:.0} ms are kept ready", file.file_name().unwrap_or_default().display(), place_of(&file.to_string_lossy()), took.as_secs_f64() * 1000.0, 1000.0 * sh.want() as f64 / 2.0 / sh.rate))
+            }
+            _ if sh.reading.load(Relaxed) => (Code::SlowDisk, "an audio file has still not been read".to_string()),
+            _ => (Code::Dropout, "mixing fell behind".to_string()),
+        };
+        (code, format!("the queue ran dry {times} time(s): {why}"))
+    }
+
     /// Keep the log informed while playing: dropouts when they are first seen, with their cause
     /// (one line a second at most, so a machine that cannot keep up does not flood the log); a
     /// device failure once; and a health line every ten seconds. `last` writes whatever is still
     /// unreported, for the end of playback. Called from
     /// `transport.status`, which the window runs many times a second, and from the one-shot
-    /// wait loop. Never from an audio thread: those only count (the real-time rule).
-    fn watch(&self, peak: Option<[f32; 2]>, last: bool) {
-        let mut t = self.told.get();
+    /// wait loop. Never from an audio thread: those only count (the real-time rule). What it said of
+    /// dropouts, if it did.
+    fn watch(&self, peak: Option<[f32; 2]>, last: bool) -> Option<(Code, String)> {
+        let (mut t, mut said) = (self.told.get(), None);
         if let Some(p) = peak {
             t.peak = t.peak.max(p[0]).max(p[1]);
         }
-        let now = self.counts();
+        let mut now = self.counts();
+        if !last && self.session.sh.reading.load(Acquire) {
+            now.0 = t.counts.0; // next time: which file it was shows when it has been read
+        }
         if now != t.counts && (last || t.warned.is_none_or(|w| w.elapsed() >= Duration::from_secs(1))) {
-            let mut why = Vec::new();
+            let (mut why, mut code) = (Vec::new(), Code::Dropout);
             if now.0 > t.counts.0 {
-                why.push(format!("the queue ran dry {} time(s): mixing fell behind", now.0 - t.counts.0));
+                let (its, words) = self.ran_dry(now.0 - t.counts.0, t.counts.0);
+                code = its;
+                why.push(words);
             }
             if now.1 > t.counts.1 {
                 why.push(format!("the driver reported {} overrun(s)", now.1 - t.counts.1));
@@ -1184,8 +1732,9 @@ impl Player {
             if now.2 > t.counts.2 {
                 why.push(format!("the driver did not ask for sound {} time(s)", now.2 - t.counts.2));
             }
-            diag::warn(Code::Dropout, format!("near {:.2} s of the song: {} | {}", self.seconds(), why.join("; "), self.health()));
-            (t.counts, t.warned) = (now, Some(Instant::now()));
+            let text = format!("near {:.2} s of the song: {} | {}", self.seconds(), why.join("; "), self.health());
+            diag::warn(code, &text);
+            (t.counts, t.warned, said) = (now, Some(Instant::now()), Some((code, text)));
         }
         // A late wake-up is a near miss: on record when it happens, but not a warning.
         let stats = self.rig.out.stats();
@@ -1215,6 +1764,7 @@ impl Player {
         if !t.ticked && t.at.elapsed() >= health_every() {
             diag::event("AUDIO", self.second());
         }
+        said
     }
 
     /// End playback: put the totals in the log and hand the device back, still open. The caller
@@ -1244,6 +1794,16 @@ impl Player {
         let (load, worst) = self.load();
         let late = self.rig.out.stats().late_wakeups;
         format!("{} dropouts, {late} late wake-ups; mixing used {load:.1}% of one core (slowest step {worst:.0}% of its time slot)", self.dropouts())
+    }
+}
+
+/// Where a file is, in words: a drive or a network share.
+fn place_of(file: &str) -> String {
+    let parts: Vec<&str> = file.split(['/', '\\']).collect();
+    match parts.as_slice() {
+        ["", "", server, share, ..] => format!("the network share {server}\\{share}"),
+        [drive, ..] if drive.len() == 2 && drive.ends_with(':') => format!("drive {drive}"),
+        _ => "its disk".to_string(),
     }
 }
 
@@ -1283,33 +1843,79 @@ pub(crate) fn keys_to(e: &Engine, track: u32) -> Arc<rack::Keys> {
 /// Keep the device for the instruments and the inputs, or let it go when nothing needs it.
 fn park(e: &mut Engine, rig: Rig, why: &str) -> Result<(), DawError> {
     // A device that went away is never kept: `heal` opens a fresh one when it is back.
-    if rig.out.failure().is_some() {
-        let opened = rig.opened;
-        let closed = rig.close(why);
-        e.again.died(opened);
-        return closed;
+    if died(e, &rig) {
+        return rig.close(why);
     }
     if e.rack.any_loaded() || listening(e) {
         diag::event("AUDIO", format!("the output stays open for the instruments or the inputs | {}", rig.device_text()));
         e.standby = Some(rig);
+        // From here on, not from when he went to the other program: the last chord still rings. (Until
+        // 2026-12-28 it was cut off if he had been gone for three seconds.)
+        let now = e.now();
+        (e.again.away, e.again.rings_until) = (e.again.away.map(|from| from.max(now + AWAY)), Some(now + RINGS_FOR));
         // Stopped: the callback mixes every instrument again (D-056).
         live_update(e);
         Ok(())
     } else {
+        // Not before the end of the song has faded out (`Tail`), and the last click has rung out, and both
+        // have left the driver's buffers.
+        let ms = if e.metro.is_on() { click::RINGS_MS } else { FADE_SECONDS * 1000.0 };
+        let fade = (ms / rig.out.info().buffer_ms.max(0.1)).ceil() as u64;
+        rig.settle(fade + 2);
         rig.close(why)
+    }
+}
+
+/// Whether the device stopped by itself; if so, when the next try is due.
+fn died(e: &mut Engine, rig: &Rig) -> bool {
+    let Some(err) = rig.out.failure() else { return false };
+    let now = e.now();
+    e.again.retry.died(rig.opened, now);
+    (e.again.wanted, e.again.why) = (Some((rig.choice.clone(), rig.rate, rig.inputs())), err.to_string());
+    true
+}
+
+/// The song stops: what was played while a take ran becomes clips, and lines in the crash journal,
+/// before anybody asks anything of the device again. A driver whose hardware has gone may never come
+/// back from being let go (`patience`), or take the program with it, and until 2026-12-28 the take was
+/// still in memory then. What to say about the take, if there was one.
+fn set_down(e: &mut Engine, pl: Player, why: &str) -> (Option<(String, serde_json::Value)>, Result<(), DawError>) {
+    let frame = pl.session.position();
+    let lost = crate::record::close(e, &pl.rig.stage.tap, frame);
+    let rig = pl.finish(why);
+    if died(e, &rig) {
+        // Its successor waits its turn. The clip is an edit, and opens nothing while this one is still
+        // held, whatever is wanted of a device by now (`live_update`).
+        let wanted = e.again.wanted.take();
+        let kept = crate::record::finish(e, frame, lost);
+        let closed = rig.close(why);
+        e.again.wanted = wanted;
+        return (kept, closed);
+    }
+    // Where the engine finds it: nobody opens another one for the clip either.
+    e.standby = Some(rig);
+    let kept = crate::record::finish(e, frame, lost);
+    let parked = e.standby.take().map_or(Ok(()), |rig| park(e, rig, why));
+    (kept, parked)
+}
+
+fn say(released: Result<(), DawError>) {
+    if let Err(err) = released {
+        diag::warn(err.code, format!("releasing the audio device: {}", err.message));
     }
 }
 
 /// `park`, where a device that will not be let go properly is worth a line in the log and no more.
 fn park_or_say(e: &mut Engine, rig: Rig, why: &str) {
-    if let Err(err) = park(e, rig, why) {
-        diag::warn(err.code, format!("releasing the audio device: {}", err.message));
-    }
+    let parked = park(e, rig, why);
+    say(parked);
 }
 
 /// The instruments or what they play changed: give the audio thread a new mixer for them, and
 /// open or release the device as instruments come and go. Never an error: instruments that
-/// cannot be heard say why in `instrument.status`.
+/// cannot be heard say why in `instrument.status`. A device that would not open just now is not
+/// tried again here, whatever is edited meanwhile: `heal` does that when it is due. (Until 2026-12-28
+/// every edit was another try, and with a slow driver every edit took seconds.)
 pub(crate) fn live_update(e: &mut Engine) {
     let inputs = listening(e);
     let want = e.rack.any_loaded() || inputs;
@@ -1320,7 +1926,7 @@ pub(crate) fn live_update(e: &mut Engine) {
     }
     if e.player.is_none() {
         let (rate, choice) = (e.project.sample_rate, e.output().clone());
-        if let Some(r) = e.standby.take_if(|r| !want || r.rate != rate || r.choice != choice || r.inputs() != inputs || r.out.failure().is_some())
+        if let Some(r) = e.standby.take_if(|r| !want || r.rate != rate || r.choice != choice || r.outdated || r.inputs() != inputs || r.out.failure().is_some())
             && let why = if !want { "nothing needs it: no instrument is loaded and no track has an input" } else if r.inputs() != inputs { "the inputs are opened or closed" } else { "the output or the rate changed" }
             && let Err(err) = r.close(why)
         {
@@ -1337,13 +1943,23 @@ pub(crate) fn live_update(e: &mut Engine) {
             return;
         }
         if e.standby.is_none() {
+            if e.again.resting {
+                return; // for another program's sake, until the person is back (`rest`)
+            }
+            let now = e.now();
+            if e.again.retry.waits() && !e.again.retry.due(now) && e.again.wanted.as_ref().is_none_or(|w| *w == (choice.clone(), rate, inputs)) {
+                if e.rack.silent.is_none() {
+                    e.rack.silent = Some(e.again.why.clone());
+                }
+                return;
+            }
             match Rig::open(e, &choice, inputs) {
                 Ok(r) => {
                     diag::event("AUDIO", format!("output open for the instruments or the inputs | {}", r.device_text()));
                     e.standby = Some(r);
                 }
                 Err(err) => {
-                    let why = err.to_string();
+                    let why = err.in_words();
                     if e.rack.silent.as_ref() != Some(&why) {
                         diag::warn(err.code, format!("the instruments cannot be heard: {}", err.message));
                     }
@@ -1365,11 +1981,16 @@ pub(crate) fn live_update(e: &mut Engine) {
         if !joined.is_empty() {
             for t in &joined {
                 split.live.push(*t);
-                split.handovers.push((*t, Arc::new(AtomicU64::new(u64::MAX))));
+                split.handovers.push((*t, Arc::new(HandOver::new())));
             }
             diag::event("AUDIO", format!("the keyboards now play track(s) {joined:?}: their instruments move from the mixing thread to the device's callback"));
             if let Err(err) = pl.session.update(&e.project, &e.sources, Some(&e.rack)) {
                 diag::warn(err.code, format!("the instruments keep their old places: {}", err.message));
+            }
+            // While a bar is counted in nobody has heard any of the queue. Mixed again, the instrument changes
+            // hands at once, not 40 ms into the song.
+            if pl.session.sh.hold.load(Relaxed) > 0 {
+                pl.session.seek(pl.session.position());
             }
         }
     }
@@ -1397,15 +2018,10 @@ fn drop_dead(e: &mut Engine) -> bool {
     if let Some(err) = e.player.as_ref().and_then(|pl| pl.rig.out.failure())
         && let Some(pl) = e.player.take()
     {
-        let frame = pl.session.position();
-        let lost = crate::record::close(e, &pl.rig.stage.tap, frame);
-        let rig = pl.finish("the audio device stopped");
-        let opened = rig.opened;
-        let _ = rig.close("the audio device stopped");
-        e.again.died(opened);
-        e.rack.silent = Some(err.to_string());
-        let mut why = format!("the audio device stopped: {}", err.message);
-        if let Some((kept, _)) = crate::record::finish(e, frame, lost) {
+        let (kept, _) = set_down(e, pl, "the audio device stopped");
+        e.rack.silent = Some(err.in_words());
+        let mut why = if err.code == Code::PluginProcessFailed { err.message } else { format!("the audio device stopped: {}", err.message) };
+        if let Some((kept, _)) = kept {
             why.push_str(&format!("\n{kept}"));
         }
         e.stop_note = Some(why);
@@ -1415,12 +2031,128 @@ fn drop_dead(e: &mut Engine) -> bool {
         && let Some(r) = e.standby.take()
     {
         diag::warn(err.code, format!("the audio device the instruments or inputs had stopped: {}", err.message));
-        let opened = r.opened;
+        died(e, &r);
         let _ = r.close("the audio device stopped");
-        e.again.died(opened);
-        e.rack.silent = Some(err.to_string());
+        e.rack.silent = Some(err.in_words());
     }
     stopped
+}
+
+/// The device that is open now, playing or not.
+fn open_rig(e: &mut Engine) -> Option<&mut Rig> {
+    e.player.as_mut().map(|p| &mut p.rig).or(e.standby.as_mut())
+}
+
+/// Inputs that are a stream of their own (shared mode) and would not open, or have stopped, are tried
+/// again by themselves, a little later each time, while the output plays on: a track with an input
+/// must not cost a gap in what the keyboards play. With ASIO they are the output's own driver.
+fn hear_again(e: &mut Engine, now: Instant) {
+    let of = e.inputs_on.clone();
+    let Some(r) = open_rig(e).filter(|r| r.deaf() && r.out.driver() != io::Driver::Asio) else { return };
+    if r.input_gone() && !std::mem::replace(&mut r.told_gone, true) {
+        diag::warn(Code::StreamStopped, "the inputs stopped by themselves while the output runs on; they are tried again in a moment");
+        r.hear.died(r.heard_since, now);
+    }
+    if !r.hear.due(now) {
+        return;
+    }
+    let before = r.out.input_error.take().map(|err| err.to_string());
+    let req = request(&r.choice, r.rate, r.stage.capture.clone(), of);
+    let began = Instant::now();
+    r.out.open_inputs(&req);
+    r.hear.took = began.elapsed();
+    let now = now + r.hear.took;
+    match r.out.input_error.as_ref().map(|err| err.to_string()) {
+        Some(why) => {
+            r.hear.failed(now);
+            if before.as_ref() != Some(&why) {
+                diag::warn(Code::StreamStopped, format!("the inputs still cannot be heard: {why}"));
+            }
+        }
+        None => {
+            r.hear.opened();
+            (r.told_gone, r.heard_since) = (false, now);
+            if let Some(i) = r.out.input.clone() {
+                diag::event("AUDIO", format!("inputs open again | {} [{}, {} channel(s), {}]", i.device, i.driver, i.channels, i.format));
+                e.inputs_on = Some(i.device);
+            }
+        }
+    }
+}
+
+/// The person has gone to another program and the song is stopped: a device that nobody else can use
+/// meanwhile is let go, and taken again when he is back or plays a key. Whether it is let go.
+fn rest(e: &mut Engine, now: Instant) -> bool {
+    let Some(from) = e.again.away else { return false };
+    let pressed = played_on(e);
+    let was = std::mem::replace(&mut e.again.pressed, pressed);
+    if pressed.0 > was.0 || pressed.1 > was.1 {
+        e.again.away = Some(now + AWAY_PLAYING);
+        wake(e, now);
+        return false;
+    }
+    let loud = e.standby.as_ref().is_some_and(|r| f32::from_bits(r.stage.rings.swap(0, Relaxed)) > RUNG_OUT);
+    if loud && e.again.rings_until.is_some_and(|t| now < t) {
+        e.again.away = Some(from.max(now + AWAY));
+        return false;
+    }
+    if now < from || e.take.is_some() {
+        return e.again.resting;
+    }
+    if let Some(r) = e.standby.take_if(|r| r.out.driver() != io::Driver::Shared) {
+        e.again.resting = true;
+        e.rack.silent = None;
+        say(r.close("another program is in front, and may want to be heard"));
+    } else if e.standby.is_none() && e.output().driver != Some(io::Driver::Shared) {
+        e.again.resting = true; // nor is one opened that is not open yet, or would not open
+    }
+    e.again.resting
+}
+
+/// Moves while somebody plays: on a keyboard, or into an input that is open (a guitar, with the notes
+/// for it in the browser).
+fn played_on(e: &Engine) -> (u64, u64) {
+    (e.rack.pressed(), e.standby.as_ref().and_then(|r| r.stage.capture.as_ref()).map_or(0, |c| c.played()))
+}
+
+/// The device is wanted again: one that was let go, at once. One that would not open keeps its own time
+/// (`again.rs`), or every glance at another program would be a try that holds the engine for seconds.
+fn wake(e: &mut Engine, now: Instant) {
+    if std::mem::take(&mut e.again.resting) && !e.again.retry.waits() {
+        e.again.retry.soon(now);
+    }
+}
+
+/// An instrument and whose it is, in words, and what it is at.
+type AtWork = (String, Arc<crucible_plugin_host::instance::Counters>);
+
+fn at_work(p: &Project, rack: &rack::Rack) -> Vec<AtWork> {
+    p.tracks.iter().filter_map(|t| rack.loaded(t.id).map(|i| (format!("{} on '{}'", i.info().name, t.name), i.counters().clone()))).collect()
+}
+
+/// The one that has been at one block of sound for longest, and for more than a second.
+fn slowest(all: &[AtWork]) -> Option<String> {
+    all.iter().filter_map(|(who, c)| Some((c.at_a_block()?, who))).max().filter(|(long, _)| *long >= DEAD_AFTER).map(|(_, who)| who.clone())
+}
+
+/// The driver has asked for sound, and an instrument takes seconds over it: it reads from a slow disk,
+/// loads another patch, or hangs. A gap, then, and no fault of the device's: it is named once, and the
+/// song goes on when it is back. After `HANGS_AFTER` it is taken not to come back, and the device goes
+/// with it, as that waits in the middle of the call. (Until 2026-12-28 one second of it was a dead driver,
+/// which ended the song and the take.)
+fn held_up(e: &mut Engine) {
+    let who = slowest(&at_work(&e.project, &e.rack)).unwrap_or("an instrument".to_string());
+    let Some(r) = open_rig(e) else { return };
+    if r.quiet >= HANGS_AFTER {
+        let long = HANGS_AFTER.as_secs();
+        r.out.give_up(DawError::new(Code::PluginProcessFailed, format!("{who} has not come back from making sound for {long} s, and {} waits for it. If that does not end, close Crucible and start it again", r.out.info().device)));
+    } else if !std::mem::replace(&mut r.told_slow, true) {
+        let p = DawError::new(Code::Dropout, format!("{who} takes more than a second over a moment of sound, and all other sound waits for it. The song goes on when it is done"));
+        diag::warn(p.code, &p.message);
+        if let Some(pl) = &e.player {
+            pl.session.sh.problem(p);
+        }
+    }
 }
 
 /// For the status commands the window asks many times a second: a device that went away is let go
@@ -1428,38 +2160,49 @@ fn drop_dead(e: &mut Engine) -> bool {
 /// one, once the devices are not what they were when it was last opened or tried: it was not there or
 /// would not open, its inputs were not there, or the system's default is another one now.
 pub(crate) fn heal(e: &mut Engine) {
+    if open_rig(e).is_some_and(|r| r.look(Instant::now())) {
+        held_up(e);
+    }
     drop_dead(e);
-    if let Some(r) = e.player.as_mut().map(|p| &mut p.rig).or(e.standby.as_mut())
-        && r.input_gone()
-        && !std::mem::replace(&mut r.told_gone, true)
-    {
-        diag::warn(Code::StreamStopped, "the inputs stopped by themselves while the output runs on; they are opened again when the song is stopped");
-        e.again.died(r.opened);
-    }
-    if e.player.is_some() || !(e.rack.any_loaded() || listening(e)) {
+    let now = e.now();
+    hear_again(e, now);
+    if e.player.is_some() || !(e.rack.any_loaded() || listening(e)) || rest(e, now) {
         return;
     }
-    let (count, due) = (crate::devices::generation(e), e.again.at.is_some_and(|at| Instant::now() >= at));
-    if count == e.again.count && !due {
+    let (count, due) = (crate::devices::generation(e), e.again.retry.due(now));
+    let mut news = e.again.moves.due(now);
+    if count == e.again.count && !due && !news {
         return;
     }
-    let mut devices = crate::devices::present();
-    devices.iter_mut().for_each(|d| d.used_by.clear());
-    let news = devices != e.again.devices;
+    let devices = crate::devices::plain(crate::devices::present());
+    news |= devices != e.again.devices;
     (e.again.count, e.again.devices) = (count, devices);
-    if due {
-        e.again.at = None;
-    } else if !news {
+    if !due && !news {
         return; // a setting that does not matter here; opening a device can touch some
     }
-    let why = match &e.standby {
+    let why = match &mut e.standby {
         None => "",
-        Some(r) if r.deaf() => "its inputs are not open, and are tried again",
+        // The interface is back, say. Those of a stream of their own are tried alone (`hear_again`).
+        Some(r) if r.deaf() && r.out.driver() == io::Driver::Asio => "its inputs are not open, and are tried again",
         Some(r) if r.moved(&e.again.devices) => "the system's default output is another one now",
-        Some(_) => return,
+        Some(r) => {
+            if news && r.deaf() {
+                r.hear.soon(now);
+            }
+            e.again.retry.opened();
+            e.again.moves.opened();
+            return;
+        }
     };
+    if news {
+        // A reason to try, whatever the last try said, but not at every turn.
+        if e.again.last.is_some_and(|last| !e.again.moves.may_move(last, now)) {
+            return;
+        }
+        e.again.retry.soon(now);
+    }
     if let Some(r) = e.standby.take() {
-        let _ = r.close(why);
+        say(r.close(why));
     }
     live_update(e);
 }
@@ -1470,6 +2213,7 @@ pub(crate) fn heal(e: &mut Engine) {
 fn reopen_with_inputs(e: &mut Engine) {
     let Some(pl) = e.player.take() else { return };
     let at = pl.session.position();
+    let lap = lap_of(e);
     let rig = pl.finish("a track now hears an input");
     let (choice, rate) = (rig.choice.clone(), rig.rate);
     if let Err(err) = rig.close("opened again with its inputs") {
@@ -1483,7 +2227,7 @@ fn reopen_with_inputs(e: &mut Engine) {
             return;
         }
     };
-    match Player::start(&e.project, at, rig, &e.sources, &e.rack) {
+    match Player::start(&e.project, Start { from: at, lap, hold: 0 }, rig, &e.sources, &e.rack) {
         Ok(pl) => {
             diag::event("AUDIO", format!("playing on from {:.2} s with the inputs open", at as f64 / f64::from(rate)));
             e.player = Some(pl);
@@ -1512,10 +2256,22 @@ pub(crate) fn pause_live(e: &Engine, on: bool) {
     let Some(stage) = e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()).map(|r| r.stage.clone()) else { return };
     stage.paused.store(on, Relaxed);
     if on {
-        let (seen, t0) = (stage.calls.load(Relaxed), Instant::now());
-        while stage.calls.load(Relaxed) < seen + 2 && t0.elapsed() < Duration::from_millis(250) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        stage.settle(2, Duration::from_millis(250));
+    }
+}
+
+/// An export has been under way for `long`. Nobody can say meanwhile that he has gone to another program, as
+/// the export has the engine; so a device that other programs cannot share, and that plays nothing now, is
+/// let go after the same time, and taken again when the window is found in front (`wake`). Not on the
+/// command line, where nobody looks.
+pub(crate) fn lend(e: &mut Engine, long: Duration) {
+    if long >= AWAY
+        && e.player.is_none()
+        && e.again.tended.is_some()
+        && let Some(r) = e.standby.take_if(|r| r.stage.paused.load(Relaxed) && r.out.driver() != io::Driver::Shared)
+    {
+        e.again.resting = true;
+        say(r.close("a long export has the instruments, and another program may want to be heard"));
     }
 }
 
@@ -1534,13 +2290,14 @@ pub(crate) fn live_levels(e: &Engine) -> LiveLevels {
     }
 }
 
-/// Why a track that listens to its input is not heard, if something stands in the way (D-057).
+/// Why a track that listens to its input is not heard, if something stands in the way (D-057). That the
+/// device was let go for another program is no fault (`rest`): until 2026-12-28 the console said it was.
 pub(crate) fn input_trouble(e: &Engine) -> Option<String> {
     match e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()) {
-        None => Some(e.rack.silent.clone().unwrap_or_else(|| "the audio device is not open".to_string())),
+        None => e.rack.silent.clone().or_else(|| (!e.again.resting).then(|| "the audio device is not open".to_string())),
         Some(r) if !r.inputs() => Some("the device was opened without its inputs".to_string()),
         Some(r) if r.input_gone() => Some("the inputs stopped by themselves: unplugged, or taken by another program".to_string()),
-        Some(r) => r.out.input_error.as_ref().map(|err| err.to_string()),
+        Some(r) => r.out.input_error.as_ref().map(|err| err.in_words()),
     }
 }
 
@@ -1558,6 +2315,7 @@ pub(crate) fn input_levels(e: &Engine) -> InputLevels {
         master: (stopped && !e.rack.any_loaded()).then(|| [r.stage.peak[0].swap(0, Relaxed), r.stage.peak[1].swap(0, Relaxed)]),
         device: r.out.input.as_ref().filter(|_| !r.input_gone()).map(|i| format!("{} [{}, {} channel(s), {}, buffer {} frames]", i.device, i.driver, i.channels, i.format, c.map_or(0, |c| c.period()))),
         trouble: input_trouble(e),
+        channels: c.filter(|_| !r.deaf()).map_or(0, |c| c.channels()),
         names: r.out.input.as_ref().map(|i| i.names.clone()).unwrap_or_default(),
         inputs: c.map(|c| c.take_peaks()).unwrap_or_default(),
         short: r.stage.in_short.load(Relaxed),
@@ -1573,6 +2331,8 @@ pub(crate) struct InputLevels {
     pub master: Option<[u32; 2]>,
     pub device: Option<String>,
     pub trouble: Option<String>,
+    /// The device's inputs, while they are open; 0 otherwise.
+    pub channels: usize,
     /// What the driver calls each input, if it says.
     pub names: Vec<String>,
     pub inputs: Vec<f32>,
@@ -1591,8 +2351,9 @@ pub(crate) struct LiveLevels {
 
 /// The program is closing or the project is going: let the device go.
 pub(crate) fn release(e: &mut Engine, why: &str) {
-    // A take that was never stopped goes with the project it was played into.
-    if let Some(t) = e.take.take() {
+    // A take that was never stopped goes with the project it was played into. (One that is only counted in
+    // so far has nothing in it.)
+    if let Some(t) = e.take.take().filter(|t| !t.counting) {
         diag::warn(Code::NothingToRecord, format!("a take of {} keys was not kept: the device was released before Stop ({why})", t.presses()));
     }
     if let Some(pl) = e.player.take() {
@@ -1618,6 +2379,7 @@ fn note_take(e: &mut Engine) {
 /// Called by the engine after every command that is not a read. `plugins`: an instrument was
 /// loaded or taken down. `levels`: the command can only have moved a gain or a pan.
 pub(crate) fn after_command(e: &mut Engine, file: bool, changed: bool, plugins: bool, levels: bool) {
+    e.metro.set_meter(e.project.time_signature);
     note_take(e);
     if levels && !file && !plugins {
         if changed {
@@ -1625,7 +2387,7 @@ pub(crate) fn after_command(e: &mut Engine, file: bool, changed: bool, plugins: 
         }
         return;
     }
-    after_command_playing(e, file, changed);
+    after_command_playing(e, changed);
     if file || changed || plugins {
         live_update(e);
     }
@@ -1649,14 +2411,20 @@ fn set_levels(e: &mut Engine) {
     }
 }
 
-fn after_command_playing(e: &mut Engine, file: bool, changed: bool) {
+/// The song stops at the person's word, for another project or another sample rate: before its instruments
+/// are taken down and the next ones load, which can take a minute. Until 2026-12-29 it stopped after that,
+/// and the rest of it played on without them.
+pub(crate) fn stop_for(e: &mut Engine, why: &str) {
+    if let Some(pl) = e.player.take() {
+        say(set_down(e, pl, why).1);
+        e.again.ended = Some(Reply::new(format!("Stopped: {why}"), json!({ "playing": false, "asked": true, "stopped_because": why })).logged());
+    }
+}
+
+fn after_command_playing(e: &mut Engine, changed: bool) {
     let Some(pl) = &mut e.player else { return };
-    let stop_because = if file {
-        Some("another project was loaded".to_string())
-    } else if !changed {
+    let stop_because = if !changed {
         None
-    } else if e.project.sample_rate != pl.session.rate {
-        Some("the project's sample rate changed".to_string())
     } else {
         let t0 = Instant::now();
         let result = pl.session.update(&e.project, &e.sources, Some(&e.rack));
@@ -1667,13 +2435,10 @@ fn after_command_playing(e: &mut Engine, file: bool, changed: bool) {
     };
     if let Some(mut why) = stop_because {
         if let Some(pl) = e.player.take() {
-            let frame = pl.session.position();
-            let lost = crate::record::close(e, &pl.rig.stage.tap, frame);
-            let rig = pl.finish(&why);
-            park_or_say(e, rig, &why);
-            // A take under way ends here too, and keeps what was played. (Another project: `reset`
-            // has dropped it, so it can never land in the wrong one.)
-            if let Some((kept, _)) = crate::record::finish(e, frame, lost) {
+            // A take under way ends here too, and keeps what was played.
+            let (kept, parked) = set_down(e, pl, &why);
+            say(parked);
+            if let Some((kept, _)) = kept {
                 why.push_str(&format!("\n{kept}"));
             }
         }
@@ -1691,14 +2456,15 @@ pub(crate) fn alive(e: &Engine) -> Option<String> {
     Some(pl.second())
 }
 
-/// The device that is open right now, playing or not: its driver and its name.
-pub(crate) fn open_device(e: &Engine) -> Option<(io::Driver, &str)> {
-    e.player.as_ref().map(|p| &p.rig).or(e.standby.as_ref()).map(|r| (r.out.driver(), r.out.info().device.as_str()))
-}
-
 /// This machine's output choice as data, for the device list.
 pub(crate) fn choice_json(e: &mut Engine) -> serde_json::Value {
     e.output().json()
+}
+
+/// The same as the drivers are asked for it.
+pub(crate) fn choice_request(e: &mut Engine) -> io::OutputRequest {
+    let c = e.output();
+    io::OutputRequest { driver: c.driver, device: c.device.clone(), ..Default::default() }
 }
 
 /// One phrase for the log: where playback is, or that it is not running. `ago` moves the
@@ -1712,7 +2478,7 @@ pub(crate) fn where_now(e: &Engine, ago: f64) -> String {
 
 /// This machine's output choice and the ASIO drivers installed, for the log.
 pub(crate) fn output_text(e: &mut Engine) -> String {
-    let asio = crate::devices::asio_drivers(e);
+    let asio = io::asio_drivers();
     format!("{} | ASIO drivers installed: {}", e.output().text(), if asio.is_empty() { "none".to_string() } else { asio.join("; ") })
 }
 
@@ -1725,7 +2491,26 @@ fn refuse_move_while_recording(e: &Engine) -> Result<(), DawError> {
     }
 }
 
+/// The loop as playback has it: none while a take runs, or each lap would be recorded over the one before.
+fn lap_of(e: &Engine) -> Option<(i64, i64)> {
+    e.lap.runs().filter(|_| e.take.is_none())
+}
+
+/// The loop was set or switched. `pull`: from behind it the song goes to its start.
+pub(crate) fn follow_loop(e: &mut Engine, pull: bool) {
+    let lap = lap_of(e);
+    if let Some(pl) = &mut e.player {
+        pl.session.set_lap(&e.project, lap, pull);
+    }
+}
+
 fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    begin(e, a, None)
+}
+
+/// Start the song. For a `take` it plays straight on, loop or not, after a bar that is counted in if that
+/// says so. (`Engine::take` is there only when this has returned.)
+fn begin(e: &mut Engine, a: &Args, take: Option<bool>) -> Result<Reply, DawError> {
     let died = drop_dead(e).then(|| e.stop_note.take()).flatten();
     let fpb = frames_per_beat(&e.project);
     let from = a.number("from").map(|b| (b.max(0.0) * fpb).round() as u64);
@@ -1748,21 +2533,27 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if let Some(old) = e.player.take() {
         e.standby = Some(old.finish("starting again"));
     }
-    e.stop_note = None;
+    (e.stop_note, e.again.ended) = (None, None);
     audio::refresh_all(e);
     // The device the instruments already have open is used as it is; anything else is opened.
     let (choice, rate) = (e.output().with(a), e.project.sample_rate);
     let inputs = listening(e);
-    if let Some(r) = e.standby.take_if(|r| r.choice != choice || r.rate != rate || r.inputs() != inputs || r.deaf())
-        && let Err(err) = r.close("another output was asked for, or the inputs are opened or closed")
-    {
-        diag::warn(err.code, format!("releasing the audio device: {}", err.message));
+    let present = if e.standby.is_some() { crate::devices::present() } else { Vec::new() };
+    if let Some(r) = e.standby.take_if(|r| r.choice != choice || r.outdated || r.rate != rate || r.inputs() != inputs || r.deaf() || r.moved(&present) || !(r.settle(2) || r.stage.inside())) {
+        say(r.close("another output was asked for, the inputs are opened or closed, or it does not answer"));
     }
     let rig = match e.standby.take() {
         Some(r) => r,
         None => Rig::open(e, &choice, inputs)?,
     };
-    let pl = match Player::start(&e.project, from.unwrap_or(0), rig, &e.sources, &e.rack) {
+    let from = from.unwrap_or(0);
+    let start = Start {
+        from,
+        // Whoever waits for the end of the song gets there.
+        lap: if take.is_none() && a.flag("wait") != Some(true) { lap_of(e) } else { None },
+        hold: if take == Some(true) { laps::count_in(&e.project, from) } else { 0 },
+    };
+    let pl = match Player::start(&e.project, start, rig, &e.sources, &e.rack) {
         Ok(pl) => pl,
         Err(failed) => {
             let (err, rig) = *failed;
@@ -1782,12 +2573,12 @@ fn transport_play(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let Some(pl) = e.player.take() else { return Ok(Reply::text(text)) };
     // One-shot use: stay here until the end of the song, then stop.
     let (end, t0) = (pl.session.end, Instant::now());
-    let limit = Duration::from_secs_f64((end.saturating_sub(from.unwrap_or(0)) as f64 / f64::from(pl.session.rate)) * 1.5 + 5.0);
+    let limit = Duration::from_secs_f64((end.saturating_sub(from) as f64 / f64::from(pl.session.rate)) * 1.5 + 5.0);
     while pl.session.position() < end && pl.rig.out.failure().is_none() && t0.elapsed() < limit {
         std::thread::sleep(Duration::from_millis(20));
         pl.watch(Some(pl.take_peak()), false);
     }
-    let played = pl.session.position().saturating_sub(from.unwrap_or(0)) as f64 / f64::from(pl.session.rate);
+    let played = pl.session.position().saturating_sub(from) as f64 / f64::from(pl.session.rate);
     let (summary, dropouts, failure) = (pl.summary(), pl.dropouts(), pl.rig.out.failure());
     let data = json!({ "playing": false, "seconds": played, "dropouts": dropouts, "load_percent": pl.load().0, "worst_step_percent": pl.load().1, "device": pl.rig.out.info(), "driver": pl.rig.out.driver().name() });
     let why = if failure.is_some() { "the device failed" } else { "the end of the song" };
@@ -1806,19 +2597,31 @@ fn transport_record(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if e.take.is_some() {
         return Ok(Reply::new("Already recording", json!({ "playing": true, "recording": true })));
     }
-    if !e.rack.any_loaded() {
-        // Said before the device is opened for nothing.
-        return Err(DawError::new(Code::NothingToRecord, "no instrument is loaded. Give a track an instrument; then Record takes what the keyboards play on it."));
-    }
-    let started = if e.player.is_none() { Some(transport_play(e, a)?) } else { None };
-    let Some(pl) = &e.player else { return Err(DawError::new(Code::StreamStartFailed, "playback did not start, so nothing is recorded")) };
+    crate::record::possible(e)?; // said before the device is opened for nothing
+    let count = a.flag("count-in").unwrap_or(e.metro.counts_in());
+    let started = if e.player.is_none() { Some(begin(e, a, Some(count))?) } else { None };
+    let Some(pl) = &mut e.player else { return Err(DawError::new(Code::StreamStartFailed, "playback did not start, so nothing is recorded")) };
+    pl.session.set_lap(&e.project, None, false);
     let (stage, from) = (pl.rig.stage.clone(), pl.session.position());
-    crate::record::begin(e, &stage.tap, from)?;
-    let mut text = format!("Recording the keyboards from beat {:.2}", from as f64 / frames_per_beat(&e.project));
+    let count_in = counting(&e.project, pl);
+    crate::record::begin(e, &stage.tap, from, !count_in.is_null())?;
+    let mut text = format!("Recording the keyboards from beat {:.2}{}", from as f64 / frames_per_beat(&e.project), if count_in.is_null() { "" } else { ", after one bar is counted in" });
     if let Some(r) = started {
         text.push_str(&format!("\n{}", r.text));
     }
-    Ok(Reply::new(text, json!({ "playing": true, "recording": true, "from_beat": from as f64 / frames_per_beat(&e.project) })).logged())
+    Ok(Reply::new(text, json!({ "playing": true, "recording": true, "from_beat": from as f64 / frames_per_beat(&e.project), "count_in": count_in })).logged())
+}
+
+/// The bar that is counted before a take: how many beats it has, how many are to come with the one that
+/// sounds, and when the song begins. Null at any other time.
+fn counting(p: &Project, pl: &Player) -> serde_json::Value {
+    let hold = pl.session.sh.hold.load(Relaxed);
+    if hold == 0 {
+        return serde_json::Value::Null;
+    }
+    let [beats, unit] = p.time_signature;
+    let beat = click::beat_ticks(unit) as f64 * p.frames_per_tick();
+    json!({ "beats": beats, "beats_left": (((hold - 1) as f64 / beat) as u64 + 1).min(u64::from(beats)), "seconds_left": hold as f64 / f64::from(pl.session.rate) })
 }
 
 fn transport_stop(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
@@ -1833,16 +2636,35 @@ fn transport_stop(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let fpb = frames_per_beat(&e.project);
     let (frame, summary) = (pl.session.position(), pl.summary());
     let mut data = json!({ "playing": false, "frame": frame, "beat": frame as f64 / fpb, "dropouts": pl.dropouts() });
-    let lost = crate::record::close(e, &pl.rig.stage.tap, frame);
-    let rig = pl.finish("transport.stop");
     // Whatever the device does on being let go: it has stopped, and the take is kept.
-    park_or_say(e, rig, "transport.stop");
+    let (kept, parked) = set_down(e, pl, "transport.stop");
+    say(parked);
     let mut text = format!("Stopped at beat {:.2}: {summary}", frame as f64 / fpb);
-    if let Some((said, recorded)) = crate::record::finish(e, frame, lost) {
+    if let Some((said, recorded)) = kept {
         text = format!("{said}\n{text}");
         data["recorded"] = recorded;
     }
     Ok(Reply::new(text, data).logged())
+}
+
+/// Every key up on every instrument, whoever plays it now, whether anybody knows that it is down or not.
+fn transport_panic(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
+    use crucible_plugin_host::Midi;
+    let tracks: Vec<u32> = e.project.tracks.iter().map(|t| t.id).filter(|t| e.rack.loaded(*t).is_some()).collect();
+    for &track in &tracks {
+        let keys = keys_to(e, track);
+        // "All sound off" and "all notes off" for whoever knows them; a release for every other one.
+        let all = (0..16u8).flat_map(|c| [rack::PEDAL, 120, rack::ALL_OFF].map(|k| rack::control(c, k))).chain((0..128).map(|k| Midi::note_off(0, 0, k)));
+        let t0 = Instant::now();
+        for midi in all {
+            // The device takes them as they come. With none open nothing sounds, and whoever plays the
+            // instrument next lets go of everything first (`InstSource::fresh`).
+            while !keys.push(rack::Key { track, source: 0, midi }) && t0.elapsed() < Duration::from_millis(100) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    Ok(Reply::new(format!("Every key is up on {}", crate::clips::plural(tracks.len(), "instrument")), json!({ "instruments": tracks.len() })).logged())
 }
 
 fn transport_seek(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -1855,20 +2677,39 @@ fn transport_seek(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     Ok(Reply::text(format!("Playing from beat {beat:.2}")))
 }
 
+/// The end of the song: stop there (D-043). Before 2026-11-26 playback ran on in silence
+/// until Stop. A project with nothing in it has no end and plays until stopped.
+/// A take runs past the end: a recording into empty space has no end to stop at. So does a loop that ends
+/// there or later: it plays its silence and turns back.
+fn stop_at_the_end(e: &mut Engine) {
+    if e.take.is_none()
+        && e.player.as_ref().is_some_and(|pl| pl.session.end > 0 && pl.session.position() >= pl.session.end && pl.session.turns_back().is_none())
+        && let Some(pl) = e.player.take()
+    {
+        let (end_beat, summary) = (pl.session.end as f64 / frames_per_beat(&e.project), pl.summary());
+        let rig = pl.finish("the end of the song");
+        park_or_say(e, rig, "the end of the song");
+        e.again.ended = Some(Reply::new(format!("Stopped at the end of the song, beat {end_beat:.2}: {summary}"), json!({ "playing": false, "ended": true, "beat": end_beat, "stopped_because": null })).logged());
+    }
+}
+
+/// The loop the song will turn back in, in beats.
+fn turns(pl: &Player, fpb: f64) -> serde_json::Value {
+    json!(pl.session.turns_back().map(|(a, b)| json!({ "start": a as f64 / fpb, "end": b as f64 / fpb })))
+}
+
+/// The beat the song is at, while it plays, and the loop it will turn back in.
+pub(crate) fn whereabouts(e: &Engine) -> Option<(f64, serde_json::Value)> {
+    let fpb = frames_per_beat(&e.project);
+    e.player.as_ref().map(|pl| (pl.session.position() as f64 / fpb, turns(pl, fpb)))
+}
+
 fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let fpb = frames_per_beat(&e.project);
     heal(e);
-    // The end of the song: stop there (D-043). Before 2026-11-26 playback ran on in silence
-    // until Stop. A project with nothing in it has no end and plays until stopped.
-    // A take runs past the end: a recording into empty space has no end to stop at.
-    if e.take.is_none()
-        && e.player.as_ref().is_some_and(|pl| pl.session.end > 0 && pl.session.position() >= pl.session.end)
-        && let Some(pl) = e.player.take()
-    {
-        let (end_beat, summary) = (pl.session.end as f64 / fpb, pl.summary());
-        let rig = pl.finish("the end of the song");
-        park_or_say(e, rig, "the end of the song");
-        return Ok(Reply::new(format!("Stopped at the end of the song, beat {end_beat:.2}: {summary}"), json!({ "playing": false, "ended": true, "beat": end_beat, "stopped_because": null })).logged());
+    stop_at_the_end(e);
+    if let Some(ended) = e.again.ended.take() {
+        return Ok(ended);
     }
     let Some(pl) = &e.player else {
         // Said once: why playback ended by itself, if it did.
@@ -1886,7 +2727,8 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
     let (beat, seconds) = (frame as f64 / fpb, frame as f64 / f64::from(pl.session.rate));
     let peak = pl.take_peak();
     pl.watch(Some(peak), false);
-    let mut levels = std::mem::take(&mut *sh.tracks.lock().unwrap_or_else(|p| p.into_inner()));
+    // Those of the song's first blocks, mixed near the end of a count, wait until these are heard.
+    let mut levels = if sh.hold.load(Relaxed) > 0 { Vec::new() } else { std::mem::take(&mut *sh.tracks.lock().unwrap_or_else(|p| p.into_inner())) };
     // The callback's come from the audio thread itself. A track can be in both: its clips are the
     // feeder's (2026-12-23: its meter showed the callback's half alone).
     for m in &pl.rig.meters {
@@ -1913,11 +2755,26 @@ fn transport_status(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
             "edits_taken_over": sh.swaps.load(Relaxed),
             "peak": [db(peak[0]), db(peak[1])], "tracks": tracks,
             "recording": recording, "problems": problems,
+            // Only if the song will turn back; the places as they are played.
+            "loop": turns(pl, fpb),
+            "count_in": counting(&e.project, pl),
         }),
     ))
 }
 
 fn audio_output(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    #[cfg(not(test))]
+    let try_asio_again = io::try_asio_again;
+    #[cfg(test)]
+    let try_asio_again = io::stand_in::try_asio_again;
+    // The same choice once more is another one all the same, if a driver was left out of it (E2023).
+    let anew = (a.text("driver").is_some() || a.text("device").is_some()) && try_asio_again();
+    if anew {
+        e.try_again();
+        if let Some(r) = open_rig(e) {
+            r.outdated = true;
+        }
+    }
     let new = e.output().with(a);
     let changed = new != *e.output();
     if changed {
@@ -1928,11 +2785,11 @@ fn audio_output(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         e.output = Some(new.clone());
     }
     let mut text = format!("Audio output{}: {}", if changed { " set" } else { "" }, new.text());
-    let asio = crate::devices::asio_drivers(e);
+    let asio = io::asio_drivers();
     text.push_str(&if asio.is_empty() { "\nASIO drivers installed: none".to_string() } else { format!("\nASIO drivers installed: {}", asio.join("; ")) });
-    if changed && e.player.is_some() {
+    if (changed || anew) && e.player.is_some() {
         text.push_str("\nPlayback keeps its current device until it is stopped and started again.");
-    } else if changed {
+    } else if changed || anew {
         live_update(e); // the instruments move to the new output now
     }
     Ok(Reply::new(text, json!({ "choice": new.json(), "asio_drivers": asio })))
@@ -1941,6 +2798,49 @@ fn audio_output(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 impl Engine {
     pub(crate) fn output(&mut self) -> &OutputChoice {
         self.output.get_or_insert_with(OutputChoice::load)
+    }
+
+    /// The time, as far as devices and keyboards are concerned: tests put it forward.
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + self.again.ahead;
+        #[cfg(not(test))]
+        Instant::now()
+    }
+
+    /// The person has chosen something anew: a device or inputs that were refused are tried at once.
+    pub(crate) fn try_again(&mut self) {
+        let now = self.now();
+        if let Some(r) = open_rig(self) {
+            r.hear.soon(now);
+        }
+        self.again.retry.soon(now);
+    }
+
+    /// For a front end with a window, to say whether one of the program's windows is in front, a
+    /// plugin's among them. While none is and the song is stopped, a device that other programs cannot
+    /// share is let go after three seconds; it is opened again when one is, or when a key is played.
+    pub fn in_front(&mut self, front: bool) {
+        let now = self.now();
+        if front {
+            self.again.away = None;
+            wake(self, now);
+        } else if self.again.away.is_none() {
+            (self.again.away, self.again.pressed) = (Some(now + AWAY), played_on(self));
+        }
+    }
+
+    /// For a front end to call a few times a second, whatever its window shows or asks for: looks after
+    /// the audio device and the keyboards, has a take written down, and stops the song at its end. (Until
+    /// 2026-12-28 only the window's own questions did, and a minimised window asks none.)
+    pub fn tend(&mut self) {
+        let now = self.now();
+        // Nobody has come by for a while: the computer slept, or something long ran.
+        let slept = self.again.tended.replace(now).is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(10));
+        note_take(self);
+        rack::look_for_keyboards(self, slept);
+        heal(self);
+        stop_at_the_end(self);
     }
 }
 
@@ -1951,12 +2851,17 @@ pub(crate) fn stand_in(e: &Engine) -> Option<&io::Output> {
 }
 
 #[cfg(test)]
-mod tests {
+mod loops;
+#[cfg(test)]
+mod manners;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use crucible_project::Content;
     use std::path::Path;
 
-    fn run(e: &mut Engine, line: &str) -> Reply {
+    pub(super) fn run(e: &mut Engine, line: &str) -> Reply {
         let mut last = None;
         for tokens in crate::command::split_statements(line).unwrap() {
             last = Some(e.execute(&tokens).unwrap_or_else(|err| panic!("{line}: {err}")));
@@ -1965,7 +2870,7 @@ mod tests {
     }
 
     /// A saved project in a temp folder: two tracks of noise, a reverb and an echo.
-    fn song(name: &str) -> (Engine, PathBuf) {
+    pub(super) fn song(name: &str) -> (Engine, PathBuf) {
         let dir = crucible_diagnostics::test_folder(&format!("play-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1990,7 +2895,7 @@ mod tests {
         (e, dir)
     }
 
-    fn export(e: &mut Engine, dir: &Path, name: &str) -> Vec<f32> {
+    pub(super) fn export(e: &mut Engine, dir: &Path, name: &str) -> Vec<f32> {
         let f = dir.join(name);
         run(e, &format!("project.export \"{}\" --bits 32f", f.display().to_string().replace('\\', "/")));
         hound::WavReader::open(f).unwrap().samples::<f32>().map(Result::unwrap).collect()
@@ -1998,20 +2903,25 @@ mod tests {
 
     /// Stand in for the audio device: pull `frames` stereo frames through the callback in
     /// uneven pieces, waiting for the feeder like a (very patient) driver would: until it has made
-    /// every jump it was asked for, and has the sound from there.
-    fn pull(s: &Session, cb: &mut io::OutputCallback, frames: usize) -> Vec<f32> {
+    /// every jump it was asked for, and has the sound from there, with a request to spare (`tape`). In a count
+    /// there is no sound to wait for until the song is near.
+    pub(crate) fn pull(s: &Session, cb: &mut io::OutputCallback, frames: usize) -> Vec<f32> {
         let mut out = Vec::with_capacity(frames * 2);
         let mut k = 0usize;
         let ready = || {
             let jumped = s.sh.jumps.load(Acquire) >= s.jump.get().0;
             let tail = s.sh.ring.tail.load(Relaxed).max(s.sh.skip_to.load(Relaxed));
-            if jumped { s.sh.ring.head.load(Acquire).saturating_sub(tail) } else { 0 }
+            match jumped {
+                true if s.sh.too_early() => usize::MAX,
+                true => s.sh.ring.head.load(Acquire).saturating_sub(tail),
+                false => 0,
+            }
         };
         while out.len() < frames * 2 {
             let n = ([333usize, 64, 480, 1][k % 4] * 2).min(frames * 2 - out.len());
             k += 1;
             let t0 = Instant::now();
-            while ready() < n {
+            while ready() < n + s.sh.asked.load(Relaxed) {
                 // The driver comes and the jump is followed, which makes room behind it: with the
                 // queue full of what was before, the feeder has none (2026-12-23).
                 if s.sh.jumps.load(Acquire) != s.sh.seen.load(Acquire) {
@@ -2171,7 +3081,7 @@ mod tests {
     }
 
     /// Stop the feeder where it is and empty its queue: the test queues the song itself from here on.
-    fn by_hand(s: &mut Session) {
+    pub(super) fn by_hand(s: &mut Session) {
         let _ = s.tx.send(Msg::Quit);
         s.wake();
         s.feeder.take().unwrap().join().unwrap();
@@ -2187,12 +3097,12 @@ mod tests {
         let mut s = Session::start(e.project(), 0, &e.sources).unwrap();
         by_hand(&mut s);
         let sh = &s.sh;
-        let (mut buf, mut burst) = ([0.0f32; 64], (0, Instant::now()));
+        let (mut buf, mut burst, mut tail, mut turned, mut runs) = ([0.0f32; 64], Burst::default(), Tail::new(48_000.0), 0, Runs::new());
         for to in [1_000, 2_000, 500] {
-            sh.seek_frame.store(to, Relaxed);
-            sh.skip_to.store(sh.ring.head.load(Relaxed), Relaxed);
-            sh.jumps.fetch_add(1, Release);
-            assert_eq!(tape(sh, &mut buf, &mut burst), (to, 0));
+            sh.jump(to, sh.seek_fpt.load(Relaxed));
+            tape(sh, &mut buf, Instant::now(), &mut burst, &mut tail, &mut turned, &mut runs);
+            let [run] = runs.all() else { panic!("one stretch") };
+            assert_eq!((run.what, run.at, run.frames), (What::Dry, to as i64, 32));
         }
         assert_eq!(sh.underruns.load(Relaxed), 0, "an empty queue after a jump is no dropout");
         let _ = std::fs::remove_dir_all(dir);
@@ -2250,32 +3160,32 @@ mod tests {
     // ---- instruments (D-044), on the test instrument: one sine per key, velocity/127 * 0.25 loud
 
     /// Stands in for the open device: a stage, its callback, and what its mixer holds.
-    struct Desk {
-        stage: Arc<Stage>,
-        cb: io::OutputCallback,
-        held: Held,
+    pub(super) struct Desk {
+        pub(super) stage: Arc<Stage>,
+        pub(super) cb: io::OutputCallback,
+        pub(super) held: Held,
     }
 
     impl Desk {
-        fn new(e: &Engine) -> Desk {
-            let stage = Stage::new(e.rack.keys.clone(), None);
-            let mut d = Desk { cb: stage.callback(), stage, held: Held::new() };
+        pub(super) fn new(e: &Engine) -> Desk {
+            let stage = Stage::new(e.rack.keys.clone(), e.metro.clone(), None);
+            let mut d = Desk { cb: stage.callback(48_000.0), stage, held: Held::new() };
             d.restage(e);
             d
         }
         /// A desk whose device has inputs (D-057): the test writes into `cap` as the input stream would.
-        fn with_input(e: &Engine, cap: Arc<io::Capture>) -> Desk {
-            let stage = Stage::new(e.rack.keys.clone(), Some(cap));
-            let mut d = Desk { cb: stage.callback(), stage, held: Held::new() };
+        pub(super) fn with_input(e: &Engine, cap: Arc<io::Capture>) -> Desk {
+            let stage = Stage::new(e.rack.keys.clone(), e.metro.clone(), Some(cap));
+            let mut d = Desk { cb: stage.callback(48_000.0), stage, held: Held::new() };
             d.restage(e);
             d
         }
         /// What `live_update` does after a command, when a device is open.
-        fn restage(&mut self, e: &Engine) {
+        pub(super) fn restage(&mut self, e: &Engine) {
             self.held = self.stage.restage(&self.held, e.project(), &e.sources, &e.rack, None, None).unwrap().held;
         }
         /// `frames` of stereo sound with the song stopped, in pieces of uneven size.
-        fn hear(&mut self, frames: usize) -> Vec<f32> {
+        pub(super) fn hear(&mut self, frames: usize) -> Vec<f32> {
             let mut out = Vec::new();
             for (k, n) in [300usize, 1500, 64].iter().cycle().enumerate() {
                 let n = (*n).min(frames - out.len() / 2);
@@ -2290,7 +3200,7 @@ mod tests {
         }
     }
 
-    fn rms(x: &[f32]) -> f64 {
+    pub(super) fn rms(x: &[f32]) -> f64 {
         (x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64).sqrt()
     }
 
@@ -2298,7 +3208,7 @@ mod tests {
     const KEY: f64 = 0.25 * std::f64::consts::FRAC_1_SQRT_2;
 
     /// An engine with the test instrument on a track named Keys (track id 1).
-    fn band() -> Engine {
+    pub(super) fn band() -> Engine {
         let synth = rack::test_synth();
         let mut e = Engine::new();
         run(&mut e, &format!("project.new Band --discard; track.add Keys --kind instrument; instrument.set Keys \"{synth}\""));
@@ -2345,6 +3255,28 @@ mod tests {
         let mut buf = vec![0.0f32; 960];
         assert_eq!(crate::alloc_count::during(|| (d.cb)(&mut buf)), 0, "the callback allocated");
         assert!(rms(&buf) > 0.01);
+        e.close();
+    }
+
+    /// A note dragged up and back in the piano roll: the first press' release came in the middle of the second.
+    #[test]
+    fn a_key_pressed_again_sounds_for_as_long_as_the_second_press_says() {
+        let mut e = band();
+        let mut d = Desk::new(&e);
+        run(&mut e, "instrument.note Keys 60 --seconds 0.15");
+        assert!(rms(&d.hear(2_000)) > 0.01);
+        run(&mut e, "instrument.note Keys 60 --seconds 20");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(rms(&d.hear(4_800)) > 0.01, "the first press took the second one's sound away");
+        run(&mut e, "instrument.note Keys 60 --off");
+        d.hear(2_000);
+        assert_eq!(rms(&d.hear(2_000)), 0.0, "one release is enough for both");
+        run(&mut e, "instrument.note Keys 62 --seconds 0.05");
+        let t0 = Instant::now();
+        while rms(&d.hear(2_000)) > 0.0 {
+            assert!(t0.elapsed().as_secs() < 10, "it never ended by itself");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         e.close();
     }
 
@@ -2395,7 +3327,7 @@ mod tests {
     }
 
     /// What `live_update` does while the song plays: the callback's instruments, as the split says.
-    fn restage_split(d: &mut Desk, e: &Engine, split: Option<&Split>, crew: Option<&Arc<Crew>>) {
+    pub(super) fn restage_split(d: &mut Desk, e: &Engine, split: Option<&Split>, crew: Option<&Arc<Crew>>) {
         d.held = d.stage.restage(&d.held, e.project(), &e.sources, &e.rack, split, crew).unwrap().held;
     }
 
@@ -2423,7 +3355,7 @@ mod tests {
         assert!(rms(&got[2 * 13_000..2 * 30_000]) > 0.05, "the first note sounds, mixed ahead");
 
         // The keyboards take the track: what `live_update` does.
-        let at = Arc::new(AtomicU64::new(u64::MAX));
+        let at = Arc::new(HandOver::new());
         // Where the feeder had got to: the listener plus what waits in the queue.
         let ahead_of_us = s.sh.played.load(Relaxed) + s.sh.ring.fill() as u64 / 2;
         let split = s.split.as_mut().unwrap();
@@ -2432,12 +3364,12 @@ mod tests {
         s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
         restage_split(&mut d, &e, s.split.as_ref(), None);
         got.extend(pull(&s, &mut d.cb, want.len() / 2 - got.len() / 2));
-        let h = at.load(Relaxed);
+        let (_, h) = at.done().expect("it let go");
         // The feeder lets go no earlier than where it had got to: what it mixed stays mixed. How
         // much further it gets first depends on the machine (a test pulls faster than real time,
         // so the feeder is not held to the 40 ms it keeps ahead of a real device). The seam is
         // what matters, and the comparison below finds it at any frame.
-        assert!(h >= ahead_of_us && h != u64::MAX, "the feeder let go at {h}, it had got to {ahead_of_us}");
+        assert!(h >= ahead_of_us, "the feeder let go at {h}, it had got to {ahead_of_us}");
         if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
             panic!("the hand-over at frame {h} changed the sound: first at frame {} ({} vs {})", i / 2, got[i], want[i]);
         }
@@ -2445,6 +3377,58 @@ mod tests {
         drop(s);
         e.close();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A plugin kept busy, as a save does that asks for its settings, or its own window while it opens. The
+    /// queue is of the usual length and the driver comes for its sound at the pace of a real one, in
+    /// small pieces and in large ones. A short moment is waited for, and nothing is missing from the
+    /// instrument's sound. A long one costs that instrument a gap, as it always did, and the rest of the
+    /// song nothing: what the mixer spends on waiting is never what the driver needs next, and it waits
+    /// once, not at every block, so the queue is full again long before the plugin is back.
+    #[test]
+    fn a_busy_plugin_costs_the_rest_of_the_song_nothing() {
+        let mut e = band();
+        run(&mut e, "clip.add Keys 0 8; note.add 1 60 0 8");
+        let plugin = crate::rack::test_instance(&e, 1);
+        let lost = || plugin.counters().busy.load(Relaxed);
+        // Dropouts, how full the queue was at least once the plugin had been busy for 100 ms, blocks the
+        // plugin missed, and whether the note sounds without a hole.
+        let play = |frames: usize, held: u64| {
+            let s = Session::start_with(e.project(), 0, &e.sources, Some((&e.rack, Split::default()))).unwrap();
+            s.sh.ahead.store(2 * (3 * frames).max((AHEAD_SECONDS * 48_000.0) as usize), Relaxed); // as `Player::start` has it
+            let (mut cb, before) = (s.callback(), lost());
+            let mut request = |times: usize| -> Vec<f32> {
+                (0..times).flat_map(|_| {
+                    let mut buf = vec![0.0f32; 2 * frames];
+                    cb(&mut buf);
+                    s.wake(); // it sees the room at once, not when its nap is over
+                    std::thread::sleep(Duration::from_secs_f64(frames as f64 / 48_000.0));
+                    buf
+                }).collect()
+            };
+            until("the queue is full", || s.sh.ring.fill() + BLOCK * 2 > s.sh.want());
+            request(4);
+            let (held_by, (tx, rx)) = (plugin.clone(), mpsc::channel());
+            let busy = std::thread::spawn(move || held_by.hold_for_test(Duration::from_millis(held), tx));
+            rx.recv().unwrap();
+            let mut got = request(4_800 / frames + 1);
+            s.sh.low.store(usize::MAX, Relaxed);
+            got.extend(request(9_600 / frames));
+            let full = s.sh.low.load(Relaxed) as f64 / s.sh.want() as f64;
+            busy.join().unwrap();
+            (s.sh.underruns.load(Relaxed), full, lost() - before, got.chunks(2 * 64).all(|c| rms(c) > 0.001))
+        };
+        for (frames, held) in [(128, 10), (480, 300), (640, 300), (1_024, 300), (2_048, 300)] {
+            // A computer busy with something else can empty any queue; a fault does it every time.
+            let mut seen = Vec::new();
+            let good = (0..5).any(|_| {
+                let (dropouts, full, lost, whole) = play(frames, held);
+                seen.push((dropouts, full, lost, whole));
+                dropouts == 0 && full > 0.75 && (held > 10 || (lost == 0 && whole))
+            });
+            assert!(good, "requests of {frames} frames, busy for {held} ms: {seen:?}");
+        }
+        e.close();
     }
 
     /// D-056: Stop in the middle of a note, whether the feeder or the callback (after taking the
@@ -2464,7 +3448,7 @@ mod tests {
             if handover {
                 let split = s.split.as_mut().unwrap();
                 split.live.push(1);
-                split.handovers.push((1, Arc::new(AtomicU64::new(u64::MAX))));
+                split.handovers.push((1, Arc::new(HandOver::new())));
                 s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
                 restage_split(&mut d, &e, s.split.as_ref(), None);
                 pull(&s, &mut d.cb, 20_000);
@@ -2474,7 +3458,7 @@ mod tests {
             drop(d.stage.tape.put(Box::new(Tape { sh: None, next: None })));
             drop(s);
             restage_split(&mut d, &e, None, None);
-            d.hear(64);
+            d.hear(480); // it fades out (`Tail`)
             assert_eq!(rms(&d.hear(4_000)), 0.0, "a note rang on after Stop (hand-over: {handover})");
             e.close();
         }
@@ -2549,10 +3533,20 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(1));
         }
-        (d.cb)(&mut [0.0f32; 2]);
-        // A jump lands inside the note: it does not sound (notes start at their start), and the
-        // next one does.
-        assert_eq!(rms(&pull(&s, &mut d.cb, 2_000)), 0.0);
+        assert_eq!(crate::alloc_count::during(|| (d.cb)(&mut [0.0f32; 2])), 0, "the jump allocated");
+        // A jump lands inside the note: it sounds from there on. Another note added meanwhile neither
+        // cuts it off nor strikes it again: it stays one unbroken sine, each sample as the two before
+        // it say. (Until 2026-12-28 both the jump and the edit silenced it.)
+        let mut held = pull(&s, &mut d.cb, 2_000);
+        run(&mut e, "note.add 1 72 1.9 0.05");
+        restage_split(&mut d, &e, None, None);
+        held.extend(pull(&s, &mut d.cb, 2_000));
+        assert!(rms(&held[..200]) > 0.05 && rms(&held[held.len() - 200..]) > 0.05);
+        let turn = 2.0 * (std::f64::consts::TAU * 440.0 * 2f64.powf((67.0 - 69.0) / 12.0) / 48_000.0).cos();
+        let left: Vec<f64> = held.iter().step_by(2).map(|x| f64::from(*x)).collect();
+        if let Some(k) = left.windows(3).position(|w| (w[0] + w[2] - turn * w[1]).abs() > 1e-5) {
+            panic!("the held note broke at frame {k} of {}", left.len());
+        }
         s.seek(6_000);
         let t0 = Instant::now();
         while s.sh.seek_frame.load(Relaxed) != 6_000 {
@@ -2569,12 +3563,201 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A clip muted while it plays is gone at the next change of mixers, whoever mixes it, and from there on
+    /// the sound is what an export holds. Unmuted it is there again, also a note that began before.
+    #[test]
+    fn a_clip_muted_while_it_plays() {
+        let (mut e, dir) = song("mute");
+        run(&mut e, "fx.remove One 1; fx.remove Two 1");
+        let whole = export(&mut e, &dir, "whole.wav");
+        let mut s = Session::start(e.project(), 0, &e.sources).unwrap();
+        let mut cb = s.callback();
+        let mut got = pull(&s, &mut cb, 3_000);
+        run(&mut e, "clip.mute 1");
+        s.update(e.project(), &e.sources, None).unwrap();
+        let without = export(&mut e, &dir, "without.wav");
+        until("the feeder has it", || s.sh.swaps.load(Relaxed) == 1);
+        let off = s.sh.swapped_at.load(Relaxed) as usize * 2;
+        got.extend(pull(&s, &mut cb, off / 2 + 3_000 - got.len() / 2));
+        run(&mut e, "clip.mute 1 --state off");
+        s.update(e.project(), &e.sources, None).unwrap();
+        until("the feeder has it", || s.sh.swaps.load(Relaxed) == 2);
+        let on = s.sh.swapped_at.load(Relaxed) as usize * 2;
+        got.extend(pull(&s, &mut cb, whole.len() / 2 - got.len() / 2));
+        assert!(0 < off && off < on && on < whole.len(), "muted at {off}, unmuted at {on} of {}", whole.len());
+        let as_should = [&whole[..off], &without[off..on], &whole[on..]].concat();
+        if let Some(k) = (0..whole.len()).find(|&k| got[k] != as_should[k]) {
+            panic!("sample {k} is {}, not {} (muted at {off}, unmuted at {on})", got[k], as_should[k]);
+        }
+        assert!(whole[off..on] != without[off..on], "the clip must be audible for this test to mean anything");
+        drop(s);
+        e.close();
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A held note, played by the callback and by the feeder.
+        for live in [true, false] {
+            let mut e = band();
+            run(&mut e, "clip.add Keys 0 64; note.add 1 60 0 64");
+            let (mut s, mut d) = at_beat(&e, 0.0, if live { &[1] } else { &[] });
+            if live {
+                run(&mut e, "instrument.note Keys 72");
+            }
+            assert!(rms(&pull(&s, &mut d.cb, 4_000)) > 0.1);
+            // Each sample of a sine is as the two before it say.
+            let only = |x: &[f32], pitch: f64| {
+                let turn = 2.0 * (std::f64::consts::TAU * 440.0 * 2f64.powf((pitch - 69.0) / 12.0) / 48_000.0).cos();
+                let left: Vec<f64> = x.iter().step_by(2).map(|x| f64::from(*x)).collect();
+                rms(x) > 0.05 && left.windows(3).all(|w| (w[0] + w[2] - turn * w[1]).abs() < 1e-5)
+            };
+            for (k, state) in ["on", "off"].iter().enumerate() {
+                run(&mut e, &format!("clip.mute 1 --state {state}"));
+                s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
+                restage_split(&mut d, &e, s.split.as_ref(), None);
+                assert_eq!(crate::alloc_count::during(|| (d.cb)(&mut [0.0f32; 2])), 0, "the change allocated");
+                until("the feeder has it", || s.sh.swaps.load(Relaxed) == k as u64 + 1);
+                pull(&s, &mut d.cb, s.sh.swapped_at.load(Relaxed).saturating_sub(s.position()) as usize);
+                let got = pull(&s, &mut d.cb, 4_000);
+                match (live, *state) {
+                    (true, "on") => assert!(only(&got, 72.0), "the key held on the keyboard goes on, alone"),
+                    (true, _) => {
+                        run(&mut e, "instrument.note Keys 72 --off");
+                        pull(&s, &mut d.cb, 64);
+                        assert!(only(&pull(&s, &mut d.cb, 2_000), 60.0), "the note is there again");
+                    }
+                    (false, "on") => assert_eq!(rms(&got), 0.0, "the note rang on"),
+                    (false, _) => assert!(only(&got, 60.0), "the note is there again"),
+                }
+            }
+            drop(d.stage.tape.put(Box::new(Tape { sh: None, next: None })));
+            drop(s);
+            e.close();
+        }
+    }
+
+    /// The song on the keyboards' track, as `Player::start` begins it at beat `from`; and where the
+    /// callback has the instruments of `live`.
+    fn at_beat(e: &Engine, from: f64, live: &[u32]) -> (Session, Desk) {
+        begun(e, ((from * frames_per_beat(e.project())) as u64).into(), live)
+    }
+
+    /// The same with a loop, or with a bar that is counted in.
+    pub(super) fn begun(e: &Engine, start: Start, live: &[u32]) -> (Session, Desk) {
+        let split = Split { live: live.to_vec(), handovers: Vec::new() };
+        let s = Session::start_with(e.project(), start, &e.sources, Some((&e.rack, split))).unwrap();
+        let mut d = Desk::new(e);
+        restage_split(&mut d, e, s.split.as_ref(), None);
+        (d.cb)(&mut [0.0f32; 2]);
+        drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
+        (s, d)
+    }
+
+    /// Another tempo puts every note at another frame. The jump to the same beat and the notes for the
+    /// new tempo reach the callback one after the other, in either order, and until both are there no
+    /// key is struck: the old notes hold other keys at the new frame. (Found by review, 2026-12-28.)
+    #[test]
+    fn a_new_tempo_strikes_no_wrong_key() {
+        for notes_first in [false, true] {
+            let mut e = band();
+            // At beat 6 the soft key. With the notes of one tempo and the place of the other, a loud one.
+            run(&mut e, "clip.add Keys 0 64; note.add 1 48 0 4; note.add 1 60 4 4 --velocity 20; note.add 1 72 8 56");
+            let (mut s, mut d) = at_beat(&e, 6.0, &[1]);
+            let soft = |x: &[f32], what: &str| {
+                assert!(x.iter().all(|v| v.abs() < 0.05), "{what}: a wrong key (notes first: {notes_first})");
+                assert!(rms(&x[x.len() - 1_000..]) > 0.02, "{what}: the right key is not heard (notes first: {notes_first})");
+            };
+            soft(&pull(&s, &mut d.cb, 2_000), "at first");
+            for tempo in [60, 120, 90, 60] {
+                run(&mut e, &format!("project.tempo {tempo}"));
+                let mut got = Vec::new();
+                if notes_first {
+                    restage_split(&mut d, &e, s.split.as_ref(), None);
+                    got.extend(pull(&s, &mut d.cb, 500));
+                }
+                s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
+                got.extend(pull(&s, &mut d.cb, 1_000));
+                if !notes_first {
+                    restage_split(&mut d, &e, s.split.as_ref(), None);
+                }
+                got.extend(pull(&s, &mut d.cb, 1_000));
+                soft(&got, &format!("{tempo} BPM"));
+            }
+            drop(s);
+            e.close();
+        }
+    }
+
+    /// Another instrument chosen in the middle of a held note plays it from there, whoever mixes the
+    /// track, also when the keyboards are given the track with it. Until 2026-12-28 it was silent until
+    /// the next note, as the one before had been told of this one.
+    #[test]
+    fn a_new_instrument_plays_the_note_that_is_held() {
+        for (live, joins) in [(true, false), (false, false), (false, true)] {
+            let mut e = band();
+            run(&mut e, "clip.add Keys 0 64; note.add 1 60 0 64");
+            let (mut s, mut d) = at_beat(&e, 0.0, if live { &[1] } else { &[] });
+            assert!(rms(&pull(&s, &mut d.cb, 4_000)) > 0.1);
+            let mut sent = 0;
+            for name in [crucible_test_synth::NAME_MONO, crucible_test_synth::NAME] {
+                run(&mut e, &format!("instrument.set Keys \"{name}\""));
+                s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
+                if joins && s.split.as_ref().unwrap().live.is_empty() {
+                    let split = s.split.as_mut().unwrap();
+                    split.live.push(1);
+                    split.handovers.push((1, Arc::new(HandOver::new())));
+                    s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
+                }
+                restage_split(&mut d, &e, s.split.as_ref(), None);
+                // Past what was mixed ahead before the feeder took the last of them: a test pulls faster
+                // than any device, so that can be a second.
+                sent += if joins && sent == 0 { 2 } else { 1 };
+                until("the feeder has it", || s.sh.swaps.load(Relaxed) == sent);
+                let got = pull(&s, &mut d.cb, (s.sh.swapped_at.load(Relaxed) - s.position()) as usize + 4_000);
+                assert!(rms(&got[got.len() - 2_000..]) > 0.1, "{name} is silent (live: {live}, given to the keyboards with it: {joins})");
+            }
+            // It is let go like any other.
+            drop(d.stage.tape.put(Box::new(Tape { sh: None, next: None })));
+            drop(s);
+            restage_split(&mut d, &e, None, None);
+            d.hear(512); // what was queued fades out over 5 ms
+            assert_eq!(rms(&d.hear(2_000)), 0.0, "and rings on after Stop (live: {live}, joins: {joins})");
+            e.close();
+        }
+    }
+
+    /// A track is given to the keyboards and the tempo changes before it has changed hands: the callback
+    /// begins at the new place, not at the frame where the feeder let go, which is another beat now.
+    #[test]
+    fn a_new_tempo_during_a_hand_over_is_followed() {
+        let mut e = band();
+        run(&mut e, "clip.add Keys 0 400; note.add 1 60 0 400");
+        let (mut s, mut d) = at_beat(&e, 100.0, &[]);
+        pull(&s, &mut d.cb, 500);
+        let at = Arc::new(HandOver::new());
+        let split = s.split.as_mut().unwrap();
+        split.live.push(1);
+        split.handovers.push((1, at.clone()));
+        s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
+        restage_split(&mut d, &e, s.split.as_ref(), None);
+        until("the feeder lets go", || at.done().is_some());
+        pull(&s, &mut d.cb, 100);
+        run(&mut e, "project.tempo 240");
+        s.update(e.project(), &e.sources, Some(&e.rack)).unwrap();
+        pull(&s, &mut d.cb, 500);
+        restage_split(&mut d, &e, s.split.as_ref(), None);
+        assert!(rms(&pull(&s, &mut d.cb, 4_000)[4_000..]) > 0.1, "the held note is not heard");
+        drop(s);
+        e.close();
+    }
+
     /// D-047 (Dzyan, 2026-11-28: "add recording functionality"): what the keyboards play while
     /// the song runs becomes one MIDI clip, in one undo step, and plays back as it sounded.
     #[test]
     fn a_take_becomes_a_clip_that_plays_as_it_sounded() {
         let mut none = Engine::new();
         assert_eq!(none.execute(&["transport.record".into()]).unwrap_err().code, Code::NothingToRecord, "nothing to record into without an instrument");
+        none.execute(&["track.add".into(), "Guitar".into(), "--input".into(), "1".into()]).unwrap();
+        let why = none.execute(&["transport.record".into()]).unwrap_err().message;
+        assert!(why.contains("guitar") && why.contains("not built yet"), "a guitarist is told to load an instrument: {why}");
 
         let mut e = band();
         let dir = crucible_diagnostics::test_folder("play-take");
@@ -2588,7 +3771,7 @@ mod tests {
         pull(&s, &mut d.cb, 1_200);
         run(&mut e, "instrument.note Keys 72 --off");
         pull(&s, &mut d.cb, 1_200);
-        crate::record::begin(&mut e, &d.stage.tap, s.position()).unwrap();
+        crate::record::begin(&mut e, &d.stage.tap, s.position(), false).unwrap();
         pull(&s, &mut d.cb, 2_400); // song frame 4,800 now: beat 0.2 at 120 BPM
         run(&mut e, "instrument.note Keys 60 --velocity 100");
         let heard = pull(&s, &mut d.cb, 24_000); // held for half a second
@@ -2600,6 +3783,9 @@ mod tests {
         assert_eq!(e.take.as_ref().unwrap().presses(), 2);
         let at = s.position();
         let lost = crate::record::close(&mut e, &d.stage.tap, at);
+        // Before the device is let go, which a driver whose hardware has gone may never come back from.
+        let written = std::fs::read_to_string(e.side().unwrap().join(crucible_project::JOURNAL_FILE)).unwrap();
+        assert!(written.contains("!take ") && written.contains(":64:80,"), "the take is not safe yet: {written}");
         let (text, data) = crate::record::finish(&mut e, at, lost).unwrap();
         assert!(text.contains("2 notes on Keys"), "{text}");
         assert_eq!(data["clips"].as_array().unwrap().len(), 1);
@@ -2642,7 +3828,7 @@ mod tests {
         let mut d = Desk::new(&e);
         drop(d.stage.tape.put(Box::new(Tape { sh: Some(s.sh.clone()), next: None })));
         let key = |e: &Engine, status: u8, pitch: u8| assert!(e.rack.keys.push(rack::Key { track: 0, source: 0, midi: crucible_plugin_host::Midi { offset: 0, status, a: pitch, b: 100 } }));
-        crate::record::begin(&mut e, &d.stage.tap, 0).unwrap();
+        crate::record::begin(&mut e, &d.stage.tap, 0, false).unwrap();
         key(&e, 0x90, 60);
         pull(&s, &mut d.cb, 2_400);
         // The command itself is a visit; without a device open the test makes it.
@@ -2688,7 +3874,7 @@ mod tests {
             s.sh.ring.push(&vec![0.0; 2 * frames]);
             d.hear(frames);
         };
-        crate::record::begin(&mut e, &d.stage.tap, 0).unwrap();
+        crate::record::begin(&mut e, &d.stage.tap, 0, false).unwrap();
         run(&mut e, "instrument.note Keys 60 --velocity 100");
         on(&mut d, 2_400);
         run(&mut e, "instrument.note Keys 60 --off");
@@ -2763,7 +3949,7 @@ mod tests {
     }
 
     /// Wait until something is so, for at most ten seconds.
-    fn until(what: &str, mut so: impl FnMut() -> bool) {
+    pub(super) fn until(what: &str, mut so: impl FnMut() -> bool) {
         let t0 = Instant::now();
         while !so() {
             assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
@@ -2871,13 +4057,20 @@ mod tests {
         let status = |e: &mut Engine| run(e, "input.status").data;
         let s = status(&mut e);
         assert!(s["open"] == false && s["trouble"].as_str().unwrap().contains("another program"), "{s}");
-        let first = opened(&e);
+        let (first, tally) = (opened(&e), io::stand_in::tally());
         io::stand_in::stir();
         status(&mut e);
-        assert_eq!(opened(&e), first, "nothing has changed");
+        assert_eq!((opened(&e), tally.inputs.load(Relaxed)), (first, 1), "nothing has changed");
         run(&mut e, "track.source Guitar 1");
         status(&mut e);
-        assert!(opened(&e) > first, "chosen again");
+        assert_eq!((opened(&e), tally.inputs.load(Relaxed)), (first, 2), "chosen again: tried again, and the output plays on");
+        // By themselves too, a little later each time: the other program may let go of them, and Windows
+        // says nothing then. (Until 2026-12-28 they stayed silent.)
+        for (seconds, tries) in [(1, 3), (1, 3), (1, 4), (3, 4), (1, 5), (8, 6), (15, 7), (15, 8)] {
+            e.again.ahead += Duration::from_secs(seconds);
+            status(&mut e);
+            assert_eq!(tally.inputs.load(Relaxed), tries);
+        }
         io::stand_in::plug(Some(io::stand_in::NAME));
         let s = status(&mut e);
         assert!(s["open"] == true && s["trouble"].is_null(), "{s}");
@@ -3007,7 +4200,7 @@ mod tests {
         let synth = rack::test_synth();
         let mut e = band();
         run(&mut e, "clip.add Keys 0 400; track.live Keys off; transport.play --from 120; track.live Keys on");
-        let handed_over = |e: &Engine| e.player.as_ref().unwrap().session.split.as_ref().unwrap().handovers.first().is_some_and(|h| h.1.load(Relaxed) != u64::MAX);
+        let handed_over = |e: &Engine| e.player.as_ref().unwrap().session.split.as_ref().unwrap().handovers.first().is_some_and(|h| h.1.done().is_some());
         until("the track changes hands a minute into the song", || handed_over(&e));
         run(&mut e, &format!("instrument.clear Keys; transport.seek 0; instrument.set Keys \"{synth}\"; instrument.note Keys 69 --velocity 127"));
         until("it is heard", || run(&mut e, "transport.status").data["tracks"].as_array().unwrap().iter().any(|t| t["peak"][0].as_f64().is_some_and(|db| db > -60.0)));
@@ -3113,7 +4306,7 @@ mod tests {
         let mut e = band();
         run(&mut e, "project.tempo 100; track.add Other");
         let d = Desk::new(&e);
-        crate::record::begin(&mut e, &d.stage.tap, 0).unwrap();
+        crate::record::begin(&mut e, &d.stage.tap, 0, false).unwrap();
         let tries = |e: &mut Engine, line: &str| e.execute(&crate::command::split_statements(line).unwrap()[0]).map_err(|err| err.code);
         run(&mut e, "undo"); // the track: nothing to do with the clock
         for line in ["project.tempo 90", "project.rate 96000", "undo", "transport.seek 4", "transport.play --from 4", "transport.play --wait", "project.new", "project.open nowhere", "project.export nowhere.wav"] {
@@ -3124,7 +4317,7 @@ mod tests {
         run(&mut e, "transport.stop");
         run(&mut e, "project.tempo 90; undo; undo");
         // Dropped on the person's word, the take goes with its project and never into the next.
-        crate::record::begin(&mut e, &d.stage.tap, 0).unwrap();
+        crate::record::begin(&mut e, &d.stage.tap, 0, false).unwrap();
         run(&mut e, "project.new Next --discard");
         assert!(e.take.is_none());
         let r = e.execute(&["transport.stop".into()]).unwrap();

@@ -4,9 +4,9 @@
 
 use crate::{Engine, Reply, command, side_of};
 use crucible_diagnostics::{Code, DawError};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-fn run(e: &mut Engine, line: &str) -> Result<Reply, DawError> {
+pub(crate) fn run(e: &mut Engine, line: &str) -> Result<Reply, DawError> {
     let mut last = Reply::text("");
     for t in command::split_statements(line).unwrap() {
         last = e.execute(&t)?;
@@ -14,27 +14,27 @@ fn run(e: &mut Engine, line: &str) -> Result<Reply, DawError> {
     Ok(last)
 }
 
-fn ok(e: &mut Engine, line: &str) -> Reply {
+pub(crate) fn ok(e: &mut Engine, line: &str) -> Reply {
     run(e, line).unwrap_or_else(|err| panic!("{line}: {err}"))
 }
 
 /// A folder of the test's own, empty, gone when the test ends, with the working folders of the
 /// projects saved in it.
-struct Place(PathBuf);
+pub(crate) struct Place(pub PathBuf);
 
 impl Place {
-    fn new(name: &str) -> Place {
+    pub(crate) fn new(name: &str) -> Place {
         let d = crucible_diagnostics::test_folder(&format!("chaos-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         Place(d)
     }
     /// A path in it, quoted for a command.
-    fn q(&self, name: &str) -> String {
+    pub(crate) fn q(&self, name: &str) -> String {
         format!("\"{}\"", self.0.join(name).display().to_string().replace('\\', "/"))
     }
     /// A second of a quiet sine.
-    fn wav(&self, name: &str) -> String {
+    pub(crate) fn wav(&self, name: &str) -> String {
         let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
         let mut w = hound::WavWriter::create(self.0.join(name), spec).unwrap();
         for i in 0..48_000 {
@@ -45,7 +45,7 @@ impl Place {
         w.finalize().unwrap();
         self.q(name)
     }
-    fn files(&self, dir: &str) -> Vec<String> {
+    pub(crate) fn files(&self, dir: &str) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.0.join(dir)).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
@@ -54,20 +54,13 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        fn projects(dir: &Path, out: &mut Vec<PathBuf>) {
-            for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()) {
-                if p.is_dir() {
-                    projects(&p, out);
-                } else if p.extension().is_some_and(|x| x == "crucible") {
-                    out.push(p);
-                }
-            }
+        // The working folder of every project that was ever in it, wherever its file went since.
+        let here = std::path::absolute(&self.0).unwrap();
+        let all = side_of(&here.join("x.crucible"));
+        for d in crucible_project::others(&all).filter(|d| crucible_project::project_of(d).is_some_and(|p| p.starts_with(&here))) {
+            let _ = std::fs::remove_dir_all(d);
         }
-        let mut all = Vec::new();
-        projects(&self.0, &mut all);
-        for p in all {
-            let _ = std::fs::remove_dir_all(side_of(&p));
-        }
+        let _ = std::fs::remove_dir_all(all);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -269,6 +262,42 @@ fn an_export_can_be_stopped() {
     assert_eq!((r.data["cancelled"].is_null(), how_far.total.load(std::sync::atomic::Ordering::Relaxed)), (true, 0));
 }
 
+/// The same for a Save as that copies the recordings, which takes minutes onto a stick. Cancel closed the
+/// dialog, and the song was "Saved" all the same (until 2026-12-29).
+#[test]
+fn a_save_that_copies_can_be_stopped() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = Place::new("stop-save");
+    let mut e = Engine::new();
+    ok(&mut e, &format!("project.new; track.add One; project.save {}", at.q("Song")));
+    for n in 0..100 {
+        let take = format!("take {n}.wav");
+        crate::disk::numbered(&at.0.join(&take), n);
+        ok(&mut e, &format!("clip.place One {n} {}", at.q(&take)));
+    }
+    let (before, how_far) = (e.project().clone(), e.progress());
+    // As the window does it: asked again and again until the save has answered.
+    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopper = std::thread::spawn({
+        let (p, over) = (how_far.clone(), over.clone());
+        move || {
+            while !over.load(Relaxed) {
+                p.cancel.store(p.done.load(Relaxed) > 1, Relaxed);
+                std::hint::spin_loop();
+            }
+        }
+    });
+    let r = ok(&mut e, &format!("project.save {} --copy-audio", at.q("Stick/Copy")));
+    over.store(true, Relaxed);
+    stopper.join().unwrap();
+    assert_eq!((r.data["cancelled"].as_bool(), how_far.total.load(Relaxed)), (Some(true), 0), "{}", r.text);
+    assert!(!at.0.join("Stick").exists(), "it left {:?}", at.files("Stick/Copy"));
+    assert!(*e.project() == before && e.is_dirty() && e.file() == Some(std::path::Path::new(&at.0.join("Song/Song.crucible"))), "the song is the one it was");
+    // The next one runs to its end.
+    ok(&mut e, &format!("project.save {} --copy-audio", at.q("Stick/Copy")));
+    assert_eq!(at.files("Stick/Copy").len(), 101);
+}
+
 /// D-060: a track has whatever is on it, so its instrument, its clips of audio and its input all
 /// sound together. Until 2026-12-22 the instrument's sound replaced the others'.
 #[test]
@@ -293,13 +322,13 @@ fn an_instrument_and_audio_on_one_track_both_sound() {
 }
 
 /// The test instrument's one setting, its level, as 8 bytes inside its saved settings.
-fn level(e: &Engine, track: u32) -> f64 {
+pub(crate) fn level(e: &Engine, track: u32) -> f64 {
     let s = crate::rack::test_instance(e, track).state().unwrap();
     [1.0f64, 0.5, 0.25].into_iter().find(|v| s.windows(8).any(|w| w == v.to_le_bytes())).expect("a level the tests use")
 }
 
 /// The same setting changed as a person would, in the plugin's own window.
-fn turn_level(e: &Engine, track: u32, to: f64) {
+pub(crate) fn turn_level(e: &Engine, track: u32, to: f64) {
     let i = crate::rack::test_instance(e, track);
     let mut s = i.state().unwrap();
     let was = level(e, track).to_le_bytes();
@@ -523,19 +552,19 @@ fn a_new_project_rate_lets_go_of_sound_made_for_the_old_one() {
 // ---------------------------------------------------------------- random commands
 
 /// Random numbers that can be had again: a run that fails names its seed.
-struct Dice(u64);
+pub(crate) struct Dice(pub u64);
 
 impl Dice {
-    fn roll(&mut self, n: usize) -> usize {
+    pub(crate) fn roll(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         ((self.0 >> 11) % n.max(1) as u64) as usize
     }
-    fn of<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+    pub(crate) fn of<'a, T>(&mut self, v: &'a [T]) -> &'a T {
         &v[self.roll(v.len())]
     }
-    fn percent(&mut self, p: usize) -> bool {
+    pub(crate) fn percent(&mut self, p: usize) -> bool {
         self.roll(100) < p
     }
 }
@@ -581,6 +610,8 @@ fn value(e: &Engine, d: &mut Dice, command: &str, a: &command::Arg, files: &[Str
         (Kind::Int, "hz") => d.of(&["44100", "48000", "96000", "192000", "12345"]).to_string(),
         (Kind::Int, "tracks") => format!("{}", d.roll(5) as i64 - 2),
         (Kind::Int, "unit") => d.of(&["1", "2", "4", "8", "16", "32", "3"]).to_string(),
+        (Kind::Int, "pitch") if command == "notes.move" => format!("{}", d.roll(49) as i64 - 24),
+        (Kind::Int, "by") => format!("{}", d.roll(257) as i64 - 128),
         (Kind::Int, "pitch" | "to-pitch" | "velocity") => format!("{}", d.roll(130)),
         (Kind::Int, _) => format!("{}", d.roll(6)),
         (_, "clips") => { let n = 1 + d.roll(4); clips(d, n) }
@@ -592,15 +623,28 @@ fn value(e: &Engine, d: &mut Dice, command: &str, a: &command::Arg, files: &[Str
         (_, "value") => d.of(&["0", "1", "50", "0.5", "hall", "plate", "on", "off", "-3", "1e9"]).to_string(),
         (_, "input") => d.of(&["1", "2", "1-2", "3-4", "none", "0", "2-1", "99", "x"]).to_string(),
         (_, "keyboard") => d.of(&["all", "Axiom", "\"a b\""]).to_string(),
+        (_, "notes") if command != "clip.take" && nonsense => d.of(&["0", "3-1", "x", "\"\"", "1-", "1-99999999999"]).to_string(),
+        (_, "notes") if command != "clip.take" => d.of(&["all", "all", "1", "1-3", "2,4-5", "1-9999"]).to_string(),
         (_, "notes") => { let n = d.roll(6); (0..n).map(|_| format!("{}:{}:{}:{}", d.roll(130), d.roll(4000), d.roll(2000), d.roll(130))).collect::<Vec<_>>().join(",") }
         _ if command == "project.rename" && nonsense => d.of(&["CON", "\"a/b\"", "\"\""]).to_string(),
         _ => d.of(&["Keys", "\"Two words\"", "\"It''s; a 'test' #1\"", "\"--name\"", "Ünïcødé", "\"say \"\"hi\"\"\"", "Keys"]).to_string(),
     }
 }
 
+/// A MIDI file, an AIFF and an OGG: sound and notes that are not a WAV.
+fn other_files(at: &Place) -> [String; 3] {
+    use crate::smf::tests::{file, track};
+    use crate::wav::tests::{comm, form, ssnd};
+    let part = |key: u8| track(&[(240, &[0x90, key, 100]), (480, &[0x80, key, 0]), (0, &[0xE0, 0, 70])]);
+    std::fs::write(at.0.join("tune.mid"), file(1, 480, &[part(60), part(40)])).unwrap();
+    std::fs::write(at.0.join("old.aif"), form(&[comm(2, 24_000, 16, 48_000, None), ssnd(0, &vec![7; 96_000])], false)).unwrap();
+    std::fs::write(at.0.join("tone.ogg"), crate::audio::tests::TONE_OGG).unwrap();
+    ["tune.mid", "old.aif", "tone.ogg"].map(|n| at.q(n))
+}
+
 /// One random command out of the whole table: every one that edits, so new ones join by themselves.
 /// (Not `instrument.set`: loading a plugin thousands of times tests the plugin.)
-fn anything(e: &Engine, d: &mut Dice, files: &[String]) -> String {
+pub(crate) fn anything(e: &Engine, d: &mut Dice, files: &[String]) -> String {
     use command::Effect::{Clipboard, Edit, History};
     let table: Vec<_> = Engine::specs().iter().filter(|s| matches!(s.effect, Edit | History | Clipboard) && !matches!(s.name, "instrument.set" | "project.demo")).collect();
     // An empty project refuses nearly everything: start it off.
@@ -661,7 +705,7 @@ fn difference(a: &crucible_project::Project, b: &crucible_project::Project) -> S
 }
 
 /// The seeds to run: a few, or CRUCIBLE_CHAOS=<how many> for a night, or <from>-<to> for some of them.
-fn runs(few: u64) -> std::ops::RangeInclusive<u64> {
+pub(crate) fn runs(few: u64) -> std::ops::RangeInclusive<u64> {
     let asked = std::env::var("CRUCIBLE_CHAOS").unwrap_or_default();
     let n = |s: &str, or: u64| s.trim().parse().unwrap_or(or);
     match asked.split_once('-') {
@@ -680,6 +724,7 @@ fn random_commands_never_break_the_project() {
     let mut files = vec![at.wav("one.wav"), at.wav("two.wav"), at.q("gone.wav"), "\"\"".into()];
     std::fs::write(at.0.join("not audio.wav"), b"hello").unwrap();
     files.push(at.q("not audio.wav"));
+    files.extend(other_files(&at));
     let mut mixed = 0;
     for seed in runs(6) {
         let mut d = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -698,8 +743,12 @@ fn random_commands_never_break_the_project() {
             log.push(line.clone());
             let tail = |log: &[String]| format!("seed {seed}, after:\n{}", log[log.len().saturating_sub(12)..].join("\n"));
             match run(&mut e, &line) {
-                Ok(_) => done += 1,
+                Ok(_) => {
+                    done += 1;
+                    assert!(!line.starts_with("midi.place") || line.contains("tune.mid"), "no MIDI file, and yet: {line}");
+                }
                 Err(err) => {
+                    assert!(!line.contains("midi.place") || matches!(err.code, Code::MidiFileUnreadable | Code::BadArgument | Code::ValueOutOfRange | Code::TrackNotFound | Code::TrackAmbiguous), "{line}: {err}");
                     assert!(*e.project() == before, "refused ({err}), yet it changed something. {}", tail(&log));
                     assert_ne!(err.code, Code::Uncategorised, "{err}. {}", tail(&log));
                 }
@@ -754,16 +803,30 @@ fn random_commands_never_break_the_project() {
     assert!(mixed > 0, "no project could be mixed, so that part tested nothing");
 }
 
+/// What the driver went through, in words.
+fn e_text(t: &crucible_audio_io::stand_in::Tally) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("opened {} times, open now: {:?}", t.opens.load(Relaxed), t.open.lock().unwrap())
+}
+
 /// The same table of commands while the song plays, records, jumps and stops, keys are played, mixes
-/// are exported and the interface is pulled out and plugged in again, in any order. Whatever happens,
-/// the project stays sound, a crash loses nothing, and one Stop and one Play get out of it.
+/// are exported and the interface is pulled out and plugged in again, in any order. Since 2026-12-28 the
+/// driver has bad manners as well (`stand_in::Manners`: any buffer size, late, silent, dead, busy, or
+/// it hangs), keyboards come and go, the person goes to other programs, and time passes. Whatever
+/// happens, the project stays sound, a crash loses nothing, no command takes longer than its limit, no
+/// driver has two streams at once or is played through after it was let go, sound comes back by itself
+/// once the driver behaves, and one Stop and one Play get out of anything.
 #[test]
 fn random_commands_while_it_plays() {
     use crucible_audio_io::stand_in;
+    use crucible_midi_io::stand_in as keyboards;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
     let at = Place::new("random-live");
     let mut files = vec![at.wav("one.wav"), at.wav("two.wav"), at.q("gone.wav")];
     std::fs::write(at.0.join("not audio.wav"), b"hello").unwrap();
     files.push(at.q("not audio.wav"));
+    files.extend(other_files(&at));
     let synth = crate::rack::test_synth();
     let (mut played, mut takes) = (0u64, 0u64);
     for seed in runs(4) {
@@ -771,6 +834,11 @@ fn random_commands_while_it_plays() {
         let mut e = Engine::new();
         e.plugged = true;
         stand_in::plug(Some(stand_in::NAME));
+        // Every fourth run with a polite one, as before.
+        let manners = |d: &mut Dice| if seed % 4 == 0 || d.percent(30) { stand_in::Manners::default() } else { stand_in::Manners::of(d.roll(1 << 30) as u64) };
+        stand_in::behave(manners(&mut d));
+        keyboards::plug("usb-1", "Axiom 61");
+        let tally = stand_in::tally();
         let name = format!("run {seed}");
         ok(&mut e, &format!("project.new; track.add Keys; instrument.set Keys \"{synth}\"; track.add Guitar --input 1; clip.place Guitar 0 {}; project.save {}", files[0], at.q(&name)));
         let mut log: Vec<String> = Vec::new();
@@ -779,10 +847,14 @@ fn random_commands_while_it_plays() {
             let line = match roll {
                 // The track with the instrument goes sooner or later, and nothing records without one.
                 _ if !e.rack.any_loaded() && d.percent(25) => format!("track.add Synth; instrument.set {} \"{synth}\"", value(&e, &mut d, "", &crate::TRACK, &files)),
-                0..=2 => "transport.play".to_string(),
+                0 | 1 => "transport.play".to_string(),
+                2 if d.percent(40) => format!("transport.loop --state {}", d.of(&["on", "off"])),
+                2 => format!("transport.loop {} {}", d.roll(24) as f64 / 4.0, d.roll(28) as f64 / 4.0),
                 3 => format!("transport.play --from {}", d.roll(24)),
-                4 | 5 => "transport.stop".to_string(),
-                6 | 7 => "transport.record".to_string(),
+                4 => "transport.stop".to_string(),
+                5 => format!("transport.metronome {} --level -{} --count-in {}", d.of(&["on", "off"]), d.roll(31), d.of(&["on", "off"])),
+                6 => "transport.record".to_string(),
+                7 => "transport.record --count-in on".to_string(),
                 8 | 9 => format!("transport.seek {}", d.roll(24)),
                 10 => "transport.status".to_string(),
                 11 => "instrument.status".to_string(),
@@ -790,6 +862,24 @@ fn random_commands_while_it_plays() {
                 13 | 14 => format!("instrument.note {} {} --seconds 0.02", value(&e, &mut d, "", &crate::TRACK, &files), 40 + d.roll(40)),
                 15 => format!("project.export {} --replace --start 0 --end 2 --bits 16", at.q("mix.wav")),
                 16 => format!("track.live {} --state {}", value(&e, &mut d, "", &crate::TRACK, &files), d.of(&["on", "off"])),
+                17 if d.percent(35) => {
+                    match d.roll(7) {
+                        0 | 1 => {
+                            stand_in::behave(manners(&mut d));
+                            log.push("(the driver has other manners)".to_string());
+                        }
+                        2 => keyboards::plug(d.of(&["usb-1", "usb-2"]), d.of(&["Axiom 61", "Pads"])),
+                        3 => d.of(&[keyboards::unplug, keyboards::drop_out])(d.of(&["usb-1", "usb-2"])),
+                        4 => (0..d.roll(1_500)).for_each(|k| keyboards::send("usb-1", &[0x90, (k % 128) as u8, (k % 90) as u8])),
+                        5 => e.in_front(d.percent(50)),
+                        _ => {
+                            e.again.ahead += Duration::from_secs(1 + d.roll(20) as u64);
+                            e.tend();
+                        }
+                    }
+                    e.project().validate().unwrap();
+                    continue;
+                }
                 17 if d.percent(50) => {
                     // The cable: pulled while the device is open, or put back. Pulled out, the laptop's own
                     // sound may be there instead. Or another program takes the inputs, or the driver is
@@ -812,7 +902,13 @@ fn random_commands_while_it_plays() {
             log.push(line.clone());
             let tail = |log: &[String]| format!("seed {seed}, after:\n{}", log[log.len().saturating_sub(16)..].join("\n"));
             let recording = e.take.is_some();
-            match run(&mut e, &line) {
+            let t0 = Instant::now();
+            let result = run(&mut e, &line);
+            // The driver gets 150 ms, and twice that when it was late before; what is left is the
+            // command's own work, on a computer that does other things too.
+            assert!(t0.elapsed() < Duration::from_secs(5) || line.starts_with("project.export"), "{line} took {:?}. {}", t0.elapsed(), tail(&log));
+            assert!(tally.most.load(Relaxed) <= 1 && tally.after_the_end.load(Relaxed) == 0, "{} streams of one device at once, {} calls after the end. {}", tally.most.load(Relaxed), tally.after_the_end.load(Relaxed), tail(&log));
+            match result {
                 Ok(_) => {
                     played += u64::from(e.player.is_some());
                     takes += u64::from(recording && e.take.is_none());
@@ -830,11 +926,28 @@ fn random_commands_while_it_plays() {
                 std::thread::sleep(std::time::Duration::from_millis(5)); // let it play a little
             }
         }
-        // One Stop, whatever was going on. Then Play, and the song moves.
+        let tail = || format!("seed {seed}. {}. Last:\n{}", e_text(&tally), log[log.len().saturating_sub(40)..].join("\n"));
+        // "Playing" is not said of a song that stands still. (While a bar is counted in, that goes on.)
+        let place = |e: &mut Engine| Some(ok(e, "transport.status").data).filter(|s| s["playing"] == true).map(|s| (s["frame"].as_u64(), s["count_in"]["seconds_left"].to_string()));
+        let (t0, was) = (Instant::now(), place(&mut e));
+        while was.is_some() && place(&mut e) == was {
+            assert!(t0.elapsed() < Duration::from_secs(10), "playing, and nothing moves. {}", tail());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The driver behaves again, and nobody does anything: whoever needs a device has one.
+        stand_in::behave(stand_in::Manners::default());
         stand_in::plug(Some(stand_in::NAME));
+        e.in_front(true);
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(10)); // for a driver that is still coming back
+            e.again.ahead += Duration::from_millis(500);
+            e.tend();
+        }
+        assert!(e.player.is_some() || e.standby.is_some() || !(e.rack.any_loaded() || crate::play::listening(&e)), "40 seconds later there is still no device: {:?}. {}", e.rack.silent, tail());
+        // One Stop, whatever was going on. Then Play, and the song moves.
         ok(&mut e, "transport.stop");
         assert!(e.take.is_none() && e.player.is_none(), "seed {seed}");
-        ok(&mut e, "track.add Last; clip.add Last 0 64; transport.play");
+        ok(&mut e, "track.add Last; clip.add Last 0 64; transport.loop --state off; transport.play");
         let t0 = std::time::Instant::now();
         loop {
             let s = ok(&mut e, "transport.status");
@@ -857,6 +970,7 @@ fn random_commands_while_it_plays() {
         crashed.journal = None; // it belongs to the other one now
         crashed.close();
         e.close();
+        ["usb-1", "usb-2"].iter().for_each(|k| keyboards::unplug(k));
     }
     let n = runs(4).count() as u64;
     assert!(played > 40 * n && takes > 2 * n, "in {n} runs it played during {played} commands and ended {takes} takes, so this tests little");

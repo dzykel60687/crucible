@@ -2,7 +2,8 @@
 // sizes and grid areas. The same views draw in every layout; nothing here forks behaviour.
 // Saved per machine, since the right layout depends on the screen (laptop, touch, big monitor).
 import { refreshPalette } from './timeline'
-import { changed, ui } from './store'
+import { inTauri } from './engine'
+import { changed, keep, kept, ui } from './store'
 import { resetFrames } from './frames'
 
 export interface Layout { id: string; name: string; note: string; sketch: string }
@@ -37,10 +38,41 @@ export function applyLayout(id: string) {
   changed()
 }
 
+/** The look chosen in Settings, Appearance. */
+export const prefs = { accent: kept('accent', '#21a366'), reduceMotion: kept('reduceMotion', false) }
+
+/** Put it on the page, and remember it. At start before the first drawing. */
+export function applyLook(change: Partial<typeof prefs> = {}) {
+  Object.assign(prefs, change)
+  for (const [k, v] of Object.entries(change)) keep(k, v)
+  const set = (name: string, v: string, own: boolean) => (own ? document.documentElement.style.removeProperty(name) : document.documentElement.style.setProperty(name, v))
+  const plain = prefs.accent === '#21a366' // the stylesheet has its shades already
+  set('--accent', prefs.accent, plain)
+  set('--accent-soft', prefs.accent + '1f', plain)
+  set('--accent-hover', prefs.accent, plain)
+  set('--t', '0ms', !prefs.reduceMotion)
+}
+
 export function loadLayout() {
+  applyLook()
   let id = 'studio'
   try { id = localStorage.getItem(KEY) ?? 'studio' } catch { /* use the default */ }
   document.documentElement.dataset.layout = LAYOUTS.some((l) => l.id === id) ? id : 'studio'
+}
+
+// How big everything is drawn, in percent, on top of Windows' own display scale (his word,
+// 2026-12-28: "everything seems a little big"). The web view's own zoom, so all of the page follows.
+export const SIZES = [80, 90, 100, 110, 125]
+const SIZE_KEY = 'crucible.size'
+
+export function currentSize(): number {
+  try { const n = Number(localStorage.getItem(SIZE_KEY)); return SIZES.includes(n) ? n : 100 } catch { return 100 }
+}
+
+/** Without a number: the remembered one, at start. */
+export async function applySize(percent = currentSize()) {
+  try { localStorage.setItem(SIZE_KEY, String(percent)) } catch { /* private mode: not remembered, still applied */ }
+  if (inTauri) await (await import('@tauri-apps/api/webview')).getCurrentWebview().setZoom(percent / 100)
 }
 
 export function cycleLayout() {

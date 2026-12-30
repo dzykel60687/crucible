@@ -279,13 +279,15 @@ fn bool_word(s: &str) -> Option<bool> {
 fn convert(arg: &Arg, raw: &str) -> Result<Value, DawError> {
     let name = arg.name;
     match arg.kind {
+        // A command is one line in the crash journal: a line break inside would make it two.
+        Kind::Text | Kind::Track if raw.contains('\n') => Err(bad(format!("'{name}' cannot hold a line break"))),
         Kind::Text | Kind::Track | Kind::Words => Ok(Value::Text(raw.to_string())),
         Kind::Number => {
             let t = raw.trim();
             let t = t.strip_suffix("dB").or_else(|| t.strip_suffix("db")).unwrap_or(t);
-            match t.trim().parse::<f64>() {
-                Ok(n) if n.is_finite() => Ok(Value::Number(n)),
-                _ => Err(bad(format!("'{name}' needs a number, got '{raw}'"))),
+            match crucible_dsp::number(t) {
+                Some(n) if n.is_finite() => Ok(Value::Number(n)),
+                _ => Err(bad(format!("'{name}' needs a number, for example -6.5, got '{raw}'"))),
             }
         }
         Kind::Int => raw.trim().parse().map(Value::Int).map_err(|_| bad(format!("'{name}' needs a whole number, got '{raw}'"))),
@@ -435,6 +437,18 @@ mod tests {
 
     fn toks(s: &str) -> Vec<Token> {
         split_statements(s).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_number_is_read_as_people_write_it_or_refused_with_an_example() {
+        for (typed, meant) in [("-6.5", -6.5), ("-6,5", -6.5), ("\u{2212}6", -6.0), ("+3 dB", 3.0), ("3db", 3.0), (" 7 ", 7.0), ("0,125", 0.125)] {
+            let a = parse(&SPEC, &toks(&format!("x --db \"{typed}\""))).unwrap_or_else(|e| panic!("{typed}: {e}"));
+            assert_eq!(a.number("db"), Some(meant), "{typed}");
+        }
+        for typed in ["8,000", "1.000,5", "1,2,3", "loud", "", "NaN", "1e999", "-"] {
+            let e = parse(&SPEC, &toks(&format!("x --db \"{typed}\""))).err().unwrap_or_else(|| panic!("{typed} was taken"));
+            assert!(e.message.contains("for example -6.5"), "{typed}: {e}");
+        }
     }
 
     #[test]

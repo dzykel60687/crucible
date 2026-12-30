@@ -325,7 +325,8 @@ the project model ahead of the rest of M2 (transport and audio still wait for M0
 - Keys: Ctrl+C/X/V, Ctrl+D duplicate, Ctrl+E split at the playhead (export moved to
   Ctrl+Shift+E), Del deletes clips, Ctrl+Del removes the track, arrows nudge.
 - Piano roll: drag notes to move, drag the end to resize, velocity lane, Draw tool, double-click
-  to delete, quantize. All `note.*` commands.
+  to delete, quantize. All `note.*` commands. (Since D-064 for several notes at once. The Draw tool stays; a
+  double-click on empty space writes a note without it.)
 - Audio waveforms are still made up (no import yet) and say so on screen.
 
 ## D-028. Layout themes. *Asked for by Dzyan 2026-11-21.*
@@ -499,7 +500,8 @@ the Realtek output in exclusive mode at a 144-frame (3 ms) buffer, 36.6 s, 0 dro
 one core; shared mode the same. Opening the device takes place on Play and it is released on Stop.
 
 Not built: loop playback, record, metronome, scrubbing sound, a device picker in Settings (the
-`audio.output` command does it for now), holding the device open between stop and play.
+`audio.output` command does it for now), holding the device open between stop and play. (Record: D-047. Loop and
+metronome: D-065.)
 
 ## D-035. ASIO is compiled into every build. *Decided by Dzyan 2026-11-23.*
 
@@ -688,7 +690,8 @@ the driver really takes (`play.rs`, `Shared::want`), and the log says when that 
 **What left the window** until the engine can do it: the demo song at start-up; record, loop and
 metronome buttons; arm buttons; the loudness readout, mono and A/B buttons; made-up plugin names
 and the plugin picker; the MIDI and Plugins pages of Settings; made-up waveforms. A control that
-does nothing reads as a broken program. `project.demo` remains as a command: tests use it.
+does nothing reads as a broken program. `project.demo` remains as a command: tests use it. (Since D-047 there is a
+record button again, since D-065 loop and metronome.)
 
 **Devices** (`crucible-audio-io/src/wasapi_endpoints.rs`, `crucible-engine/src/devices.rs`,
 `app/src/devices.ts`):
@@ -747,7 +750,8 @@ Now (`crucible-engine/src/audio.rs`):
   still opens the same on every machine (priority 5).
 - **What plays from where.** A WAV at the project's rate streams from disk, as before. Anything else
   (MP3, FLAC, a file at another rate) is decoded, and converted to the project's rate if needed,
-  once, into memory, and plays from there. Exactly what plays is what exports.
+  once, into memory, and plays from there. Exactly what plays is what exports. (Since D-066 AIFF streams as WAV
+  does; M4A and OGG play from memory.)
 - **Memory:** about 23 MB per stereo minute at 48 kHz, 92 MB at 192 kHz. The import message, the
   log and the convert question say how much.
 - **Conversion is asked for, never silent.** A file at another rate is refused (E5017) unless the
@@ -954,13 +958,16 @@ and now his first test of instruments is also the M0 test.
   otherwise gives that one block up as silence (keys in it are kept for the next block since a
   fix on 2026-11-27; before, they could be lost and leave a note stuck). Reading or restoring a
   big instrument's settings (Keyscape's, at save) or opening its window can therefore cost that
-  instrument a few milliseconds of silence. Each such block is counted and goes into the log.
+  instrument a few milliseconds of silence, or as long as it takes over them (a test instrument that
+  takes 600 ms: half a second). Each such block is counted and goes into the log. After more than 50 ms
+  the notes that are over by then are not struck late; held ones, and those under the pedal, are (D-063).
   The fix is a host layer of our own over the lower-level `vst3` bindings that keeps the two
   sides apart (`02-architecture.md`, "Processor and editor split"): days of work, worth doing if
   he hears it.
 - **Loading an instrument freezes the window** for as long as the plugin takes to load, because
   VST3 requires the main thread. Most instruments load their samples afterwards on their own
-  threads, so this should be a second or two (unverified for Keyscape).
+  threads, so this should be a second or two (unverified for Keyscape). A Stop pressed meanwhile
+  works when it is done, and the window says so (D-063).
 - **Exclusive and ASIO drivers**: with an instrument loaded, Crucible holds the audio device all
   the time, as other DAWs do; other programs go quiet on that output until the instrument is
   removed or Crucible closes. The Shared driver avoids that at some latency.
@@ -1008,6 +1015,7 @@ very high quality, compact and efficient") and an export at 192 kHz as well as 4
 - **The marked part** is window state (`ui.range`), not project data: tracks and a start and end
   in beats, snapped like everything else (Alt is free). Its menu: Split into its own clip, Fade in
   over it, Fade out over it, Export it, Delete it. Del deletes it, Ctrl+E splits it, Escape lets go.
+  (Since D-065 also "Loop it", or L.)
   Each is one engine command and one undo step: `range.split`, `range.delete` (leaves a gap,
   moves nothing), `range.fade <in|out>`.
 - **Fades** are part of an audio clip (`fade_in`, `fade_out` in ticks, file format 7), set by
@@ -1106,7 +1114,8 @@ the device code his live playing depends on. It is the next piece of work, with 
 in the loop: first a small capture test he runs on the UMC202HD, then the feature (Q19).
 
 Also not built: a metronome and a count-in; recording over a loop; punching in over part of
-an existing clip; an input level meter (comes with sound recording).
+an existing clip; an input level meter (comes with sound recording). (Since D-065 there are a metronome and a
+count-in. The loop rests during a take, so nothing is recorded lap on lap.)
 
 ## D-048. Rust and TypeScript only, development tools included. *Decided by Dzyan 2026-11-29.*
 
@@ -1470,6 +1479,7 @@ clips and MIDI clips, may hear one of the interface's inputs (D-057) and may hav
   the header's Browse button. The project menu's "Import audio" is now "Browse for audio"
   (Ctrl+I): onto the selected track after its last clip, or a new track. A double-click on an
   empty lane starts a MIDI clip on a track with an instrument. A clip may be dragged to any track.
+  (Since D-066 the line is "Browse for audio or MIDI".)
 - **The three add buttons stay** as shortcuts: + Audio (a track, then the file browser), + Input
   (a track hearing input 1), + Instrument (a track, then the picker). They make the same track.
 - **Errors found behind the scenes go into the console** (his word: "These errors should go
@@ -1520,7 +1530,8 @@ folders all have Browse, which opens Windows' own window (`ui.pick_*`). Export w
   playhead dragged while the song plays has already sent the song there: it plays on from where it was
   before the press.
 - **A held key acts once** (Space, R, M, S, Delete). Undo, redo, the arrows and zoom repeat, one at a time.
-- **Delete in the piano roll means the note**, never the clip that holds it.
+- **Delete in the piano roll means the note**, never the clip that holds it. (Since D-064 also right after a clip
+  was opened with a double-click: opening the roll gives it the keys.)
 - **What is behind a dialog is out of reach**, for the keyboard too; the web view's own keys and
   menu (F5, Ctrl+R, print, back) are off.
 - **WAV files are read by Crucible's own reader** (`wav.rs`; `hound` still writes them): files cut
@@ -1566,6 +1577,332 @@ After every act nothing may have failed in the page; every so often what the win
 what the engine holds. What it finds becomes a check in `gui-test.ts`. The engine's tests no longer
 open the sound device of the machine they run on. A review by agents of the whole change (2026-12-23:
 56 findings, all real) was fixed in the same change, each GUI one with a check in `gui-test.ts`.
+
+## D-062. The window fits every size it can have; interface size. *Asked for by Dzyan 2026-12-28, from 0.0.14 on his home desktop ("everything seems a little big. Window resizing needs to better based on display. Settings icon is hidden, and the audio device is really big"); the details are Claude's.*
+
+What he saw: a top bar pulled to twice its height (D-059 let it, and remembers it) no longer fitted
+a full HD window. The project's name was squeezed to an empty box, and Settings lay outside.
+
+- **The top bar always fits** (`fitTop`, frames.ts). It is made 1.4 times its size at most, and a
+  bigger size remembered from before is forgotten. In a narrower window a taller bar gives that up
+  first, then the output's name goes (its light and tooltip stay), then all of it gets smaller. Near
+  its own size it snaps to it.
+- **The output is called by the device's own name**: "BEHRINGER UMC 202HD 192k", not "OUT 1-2
+  (BEHRINGER UMC 202HD 192k)". The tooltip has all of it.
+- **Smallest window 800 x 520** instead of 1024 x 640, so that it can stand on half a full HD
+  screen. The timeline keeps 240 px of width and two tracks of height, however wide or tall the track
+  list and the bottom panel were made.
+- **Settings, Appearance, Interface size:** 80, 90, 100, 110 or 125 %, on top of Windows' own
+  scale; the web view's zoom, remembered on this computer. Not automatic: a window that changes the
+  size of its text while its edge is dragged is worse than one that does not.
+
+The window test makes the real window five sizes and maximises it, and shows it sizes from 800 x 520
+to 4K and the five layouts. At each, every control in view must be inside the window, lie under the
+pointer, and notice it; menus and Settings must open and fit.
+
+## D-063. The deep dive: what other DAWs' users meet, looked for here and cured. *Asked for by Dzyan 2026-12-28 ("dive deep on forums of various DAWs to find very common high level bugs or missing features ... think outside the box ... robustly hammer out ... interact with file explorer, drivers, etc. without any problems or awkward bugs"); the details are Claude's.*
+
+Five searches of forums, bug trackers and release notes, five audits of the code, each claim checked by
+somebody else (82 of 84 held), five areas repaired side by side, each reviewed. Then the seams between the five
+were read again: 24 more, repaired and reviewed the same way. Last, three fresh readers used the whole as a
+person does: 27 more, four of which could lose work. What was decided on the way:
+
+**Sound**
+- A place in the song is a frame: the nearest one, half way between two the later one. A clip sounds
+  from the frame of its start to that of its end, so a cut is inaudible at any tempo and rate. (About
+  one cut in four doubled or skipped a sample, and ticked.)
+- Notes are chased: where the song starts inside a note (Play, a jump, part of an export, a cut, a
+  clip's left edge) it is struck there, from its attack. A key struck again ends its earlier note, also
+  across clips; quantize shortens notes to match.
+- Plugins hear the song's own tempo, time signature and place, and whether it runs. (They were told
+  120 BPM and running, always.) An arpeggiator that follows the host therefore waits for Play.
+- A damaged stretch of a file is silent and what follows stays in its place (W5041). An export names
+  muted and unsoloed tracks, before the button and after; a missing or failing instrument gets W5040.
+  The file is written all the same.
+- Stop and jumps fade what was queued over 5 ms. Play begins at once, and exports have no fade.
+- After Play, a jump or a dropout the song begins with a whole request of the driver's (one request later at
+  most), so a chord on its first beat is struck once. A dropout holds the clips' notes and does not strike
+  them again.
+
+**Work is not lost**
+- The crash journal starts with the first change, also in a song that was never saved. What a crash or a
+  Windows restart leaves behind is offered at the next start, never opened by itself. A take is written
+  down every second. (First half of Q30; changes in a plugin's own window are still open.)
+- Every save keeps what the file held before: the last ten, and one a day for two weeks, in the per-user
+  folder, so a synced folder does not grow. "Earlier versions" opens one as a copy, never over the song.
+- Save never makes a folder that nobody has just named (E5033), and Save as never removes the file it
+  came from. A file in use is waited for, two seconds at most; a finished export that cannot have its
+  name is kept beside it (W5034).
+- Audio out of the temporary folder (dragged from an archive or a mail) is copied in: an exception to
+  D-049, because nobody chose that place. The first save also brings what only Undo or the clipboard use.
+- A song opened out of a ZIP file or a mail is a new one that is not saved yet: Save asks where to, and what a
+  crash leaves of it is offered at the next start. One that somebody saved in the temporary folder by name
+  opens like any other, with a warning each time.
+- A recording is in the song's folder by whatever path it was reached (capitals, a link, a share with a letter
+  and without), and is stored relative to it. If the folder is renamed while the song is open, its recordings
+  are taken from where they are now, at the save into it and after a crash: same place in the folder, same
+  length and rate, and at a save only where the song's own file is too.
+- A song file that cannot be read leads to its earlier versions, opened as copies. A save that cannot write
+  the file (read-only, a full disk) leads to Save as, with the reason. Save as with copies shows how far it is,
+  and can be stopped between two files; then nothing was saved.
+- Closed with nothing unsaved, a song leaves nothing to recover. "Don't save" drops what was there when the
+  question was asked; what is changed after it (in a plugin's own window) is asked about again.
+
+**Devices.** Changes D-018, D-044 and D-058.
+- "System default" uses an ASIO driver only if it belongs to Windows' default output.
+- A driver is waited for 3 s (5 s to open ASIO); then Crucible goes on without it. One that opens and
+  never asks for sound is a fault with a name (E2021). Retries come after 1, 2, 4, 8 and then every 15 s.
+- Stopped, with no take, and with neither Crucible nor a plugin's window in front for 3 s, an exclusive or
+  ASIO device is let go, so that other programs are heard; it is back when Crucible is, or a key is
+  played. After a song the 3 s begin when it has rung out, half a minute after its end at the latest. An
+  export of more than 3 s lets the device go too. *Two details still need his yes:* after a key the device
+  stays a minute, and a guitar louder than -40 dBFS keeps it too.
+- Which output and which ASIO driver a choice means is said by the engine (`audio.devices`, `means`), by the
+  rule that opens them. The window has no rule of its own.
+- Stop waits 2 s for the mixing thread at most (a file on a share that has gone). One that is left behind
+  plays nothing when it comes back.
+- The computer stays awake, and Crucible at full speed, while a song plays, records or is exported.
+
+**Plugins**
+- One that takes Crucible down while it loads, in its first five seconds or while its settings are read
+  is left out the next time, its settings kept (E4020), until the person tries it again ("Scan again" is not
+  that). This replaces the planned `--safe` start.
+- One that is at a block of sound is waited for 2 s, then called busy. After 10 s in one block it counts as
+  hung: the song goes on, and saving, exporting, removing and closing do without it and say so; what was last
+  saved of its settings stays. Taking an instrument off waits those 10 s, the last chance to read its settings.
+  If it hung in the device's callback the device stays taken until Crucible is started again, and the message
+  names the instrument, not another program.
+- Play does nothing while an export runs, also Space in a plugin's window: it waited for the export, and the
+  song then started by itself.
+- Another project or another sample rate stops the song before the instruments are taken down, not after the
+  next ones have loaded.
+- Settings that a plugin refuses stay in the project until the person changes that plugin.
+- A plugin's file stays loaded until Crucible ends, because plugins leave threads behind. An installer
+  can therefore replace one only when Crucible is closed.
+- Space, Ctrl+S and Ctrl+Z reach the song from a plugin's window when the plugin does not use them.
+- Closed, Crucible ends within 14 s whatever hangs, and the log names it (E4023).
+
+**The window**
+- One window per person: a second start hands its file to the first one, which asks about unsaved work. If it is
+  the song that is open, by whatever path, the window only comes to the front.
+- A folder dropped on the window that holds one song means that song, as Save makes such a folder for each.
+- A page that has died is loaded again and takes up the song where the engine has it. If that does not
+  help, Windows' own question offers to save a copy. A bug in a command is an answer (E9002), not silence.
+- The second click of a double-click never answers a question, presses "Replace it", stops what the first one
+  began or closes what it opened: what came up under the pointer has not been read yet. While a song from the
+  lists of earlier versions and of songs never saved opens, the list takes no other click.
+- Letters work on every keyboard layout, a touchpad's swipe is not forty notches of a wheel, and an
+  effect's settings leave Play in reach.
+
+**Known limits**, for which only a patched host library or a separate process would help: a plugin's first
+crash still ends Crucible; settings over 64 MB cannot be saved (E4022); a plugin that is busy for longer
+than about 10 ms leaves a gap in its own sound; one that first hangs inside an export holds that export until
+Crucible is closed.
+
+**Tests that find classes of faults.** `oracle.rs`: a second, slow mixer written from these documents,
+against which random songs are compared sample by sample, and edits that must not change the sound.
+`fuzz.rs`: damaged files and garbled commands. `disk.rs`: every write failing once, somebody working in
+Explorer meanwhile. `play/manners.rs` and the stand-ins: drivers and keyboards that misbehave by a seed.
+`faults.rs` in two crates: a plugin that goes wrong in 45 ways. `tools/gui-kill.ts`, `gui-hands.ts`,
+`gui-big.ts`, `gui-files.ts`, `gui-exit.ts` and `gui-life.ts`: the parts under the window killed, other people's
+hands, a big song, Windows' own file windows, closing with a plugin that hangs, and a song's life from its
+first save to a crash and back. `gui-chaos.ts --bad-plugin` gives the random hand an instrument that misbehaves.
+All of them run out of sight.
+
+What people miss most and Crucible does not have is asked in Q31 to Q39. (Q31 to Q35 were answered the next day:
+D-064 to D-067.)
+
+## D-064. The piano roll edits a take: several notes at once, zoom and scroll, notes that are heard. *Approved by Dzyan 2026-12-29 ("Yes to those 'pick features', go ahead and add those"; Q32); the details are Claude's, Proposed.*
+
+His yes covered Q31 to Q35, which are D-064 to D-067. All four are tried in one sheet,
+`docs/test-reports/2026-12-29-new-features.md`.
+
+Until now one note at a time and no zoom, so a real take could hardly be edited. The most wanted item in all
+five searches of D-063.
+
+- **Several notes:** a drag over empty space, Shift+click, Ctrl+click, Ctrl+A. What is done to one of the
+  selected notes is done to all: move, Ctrl+drag to copy, longer or shorter at the right end, louder or softer
+  at the stems, Del, Ctrl+C, X, V, D, arrows (Shift: a bar, an octave), Quantize. One command and one undo
+  step each. They stop together at the clip's edges and at the end of the keys. A note that is heard stays
+  heard, however short it is made: at least 1/64 beat of it inside the clip.
+- **A double-click on empty space writes a note, one on a note deletes it.** The Draw tool of D-027 stays
+  beside it: there one press writes, and a drag makes the note longer.
+- **A move keeps the feel.** It goes in whole grid steps from where the notes were; a note played 10 ms late
+  stays 10 ms late, also when it is only dragged up a semitone (it jumped onto the line before). So does a
+  paste. Only Quantize puts notes on the grid.
+- **The grid is the song's.** Lines and snapping count from bar 1, no longer from the clip's left edge.
+- **Copies.** Ctrl+V puts them at the playhead, "Paste here" in the right-click menu into the cell under the
+  pointer. While the song stands, a click on empty space puts the playhead there, always inside the clip. Ctrl+D
+  puts a copy right behind: less than a beat goes on by grid steps, up to a bar by beats, more by whole bars. A
+  paste or Ctrl+D past the clip's end makes the clip longer, to the end of the bar and in the same undo step.
+  Where that would reach into the next clip, or uncover notes a trim has hidden, it is refused with the reason.
+  One clipboard for clips and notes: the last copy counts.
+- **What is held stays in its clip,** whatever is selected meanwhile (an import that comes to its end selects
+  what it made).
+- **What a trim has hidden is out of reach:** not selected, not deleted, and the status line says how many
+  such notes there are.
+- **Who has the keys is seen:** a line in the accent colour along the top of the roll. Opening the roll
+  (double-click on a clip, the tab, `2`) gives it the keys, a click in the timeline takes them back. While it has
+  them Del, cut and the arrows never touch a clip. Ctrl+Del removes the track only if no note is selected.
+- **A note is heard** when it is clicked, written, dragged to another pitch or moved with Up and Down, through
+  its track's own instrument, 0.15 to 1 s; one note, never the chord. The drawn keys play too. Silent while a
+  take is recorded, or it would be in the take. No switch (Q40).
+- **Zoom and scroll** as in the timeline: Ctrl+wheel or two fingers, Shift+wheel, a scroll bar, `+` and `-`, a
+  drag with the middle button or Ctrl on empty space. Ctrl+wheel over the keys makes the rows taller. Remembered
+  for each clip until another song opens, not saved in it. While the song plays the page turns with it.
+- **In the engine** notes are named by their number in the clip (`notes.move #7 1-12,15 --by 1`; `all`: every
+  note heard): `notes.move`, `notes.resize`, `notes.velocity`, `notes.remove`, `notes.paste`, and `--notes` on
+  `edit.copy`, `edit.cut` and `clip.quantize`. Neither the project file nor the audio callback changes for it.
+
+Measured on the dev laptop, at low priority: a frame while 5,000 notes are dragged 5.8 ms (budget 8); a clip of
+100,000 notes drawn whole 11 ms (budget 16); moving 5,000 notes, there and back from the window, about 25 ms.
+
+Not built: dragging the left end of a note, splitting and joining, controller lanes, triplets and 1/32, scales,
+step input, dragging notes from one clip to another (cut and paste does it), typing a velocity.
+
+## D-065. Metronome, one bar counted in, and a loop. *Approved by Dzyan 2026-12-29 (D-064; Q31); the details are Claude's, Proposed.*
+
+Two buttons beside Record, and two keys: **Loop (L)** and **Metronome (C)**. Nothing else came into the top bar.
+
+- **The click is only for the ears.** It is added after the meters have measured and after the master: never in
+  an export, on Peak, the clip light or a meter, nor through an effect. One click on every beat of the time
+  signature's lower number (6/8 has six), the first of each bar higher. Quiet, Normal and Loud are -18, -12 and
+  -6 dB; `transport.metronome --level` takes -30 to 0.
+- **Record from a stop counts one bar in**, on the song's own grid, also with the metronome off. The Record button
+  shows 4, 3, 2, 1; the song is silent and the playhead stands. Stop in the count leaves nothing: no clip, no undo
+  step, no message. A key up to 150 ms early (never more than half a beat), or still down when the song begins, is
+  recorded at the start, the early one as long as it was held; what was played and let go before that is not. An
+  edit in the count holds from the song's first sample; only in the last quarter second does it come as late as any
+  edit while playing. Record while the song plays takes from there at once. `transport.record --count-in on|off`
+  overrides the setting for one take.
+- **The loop has a place of its own; the marked part only sets it.** So clips can be edited while it runs. L
+  with a new mark puts it there, L again switches it off, L without a mark brings it back; the first time in a
+  song it goes over the selected clips, or all of it. "Loop it" in the marked part's menu is the same as L, with
+  a tick while that part loops. The song turns back to the sample, without a gap; reverb and echo ring on. It
+  lies as a band along the ruler's upper edge: drag an end or the middle (Alt: off the grid). 50 ms is the
+  shortest.
+- **The last 5 ms before the turn are crossed over** with what lies before the loop's start, so a cut anywhere
+  does not tick. Beside the click it is the one new thing in which playback is not the export bit for bit
+  (`docs/04-audio-quality.md`).
+- **Neither is part of the song.** The loop is not saved, not undone, and gone with another project. The click's
+  loudness and the count-in are remembered on this computer (`metronome.json`); the metronome is off at every
+  start.
+
+Where he may see it differently, each one a small change:
+
+1. The count-in is on from the start.
+2. The metronome is off at every start of the program.
+3. The loop is not saved with the song. Cubase, Live and REAPER save theirs.
+4. While a take runs the loop rests: one take, one clip, nothing recorded over. It is on again after Stop.
+5. L with a new mark moves the loop instead of switching it off.
+6. Switched on behind the playing song, the loop pulls the song back at once.
+7. The 5 ms crossed over at the turn. Q21 (a fade at every cut edge) is still open; this one is only ever heard
+   in a loop.
+8. What is let go more than 150 ms before the take is not recorded.
+9. The count is shown on the Record button only.
+10. 6/8 has six clicks, not two.
+11. The keys, L and C.
+12. At 800 px the project's name shrinks to about 26 px to make room, and of "17 dropouts" only the number is
+    shown. What changes while the song plays has its room from the start: the buttons slid under the pointer,
+    and a second click on Play hit Record.
+
+Tests (`click.rs`, `play/loops.rs`): the click on every beat to the sample, at four tempos, five time signatures and
+three rates, whatever the driver asks for at once; a loop against the export laid lap after lap, bit for bit outside
+the last 5 ms, at rest and for random songs, loops and jumps; notes let go at the turn and struck again, an
+instrument changing hands over it; the count to the sample from anywhere in a bar; early keys, their limit to the
+frame at three rates and at fast tempos; a keyboard moved in the count and right after it; edits and faders in the
+count; Stop in it with an instrument that rings; the meters at rest in it; a crash in it; a loop past the end of the
+song, over deleted clips and a file that goes away; jumps and turns made in the middle of a callback; the callback
+allocates nothing with all of it on.
+
+## D-066. The way back to one's files; M4A, AIFF, OGG and MIDI files. *Approved by Dzyan 2026-12-29 (D-064; Q33, Q34; "And we should be able to add Ogg files as well"); the details are Claude's, Proposed.*
+
+**Songs opened before**
+- The project menu lists the last five (three in a low window), the Open box twelve with folder, date and an x
+  that takes a line off. The song that is open is not among them. Beside each stands its folder (the one
+  around it, if the folder has the song's own name, as the save box makes it); two of one name in folders of one
+  name are told apart by the drive, or on one drive by the folder above.
+- A song is on it once it was opened or saved in the window. Not on it: a song never saved, a copy, an earlier
+  version, one in the temporary folder, and whatever the command line opens. The list is one small file of
+  this computer, `recent.json`, and nothing of it is in a song.
+- The menu looks nothing up, so a dead share does not hold it up. A click does, for 3 seconds at most, and
+  *before* unsaved changes are asked about: that question ends a take. If the song is not there, one box says so
+  (moved, drive not plugged in, or no answer) and offers what can be done: look for it, its earlier versions,
+  or take it off the list.
+
+**Show in Explorer** opens the folder with the file marked, never the file: for the song (project menu), for the
+file of an audio clip (right-click), and as a button in the message after an export, which then stays 10 s. If
+the file is gone, the nearest folder that is there opens, and that is said.
+
+**M4A, AIFF, OGG**
+- By symphonia's own parts for them, no other crate. AIFF is read by Crucible itself and plays from disk, bit for
+  bit, as WAV does; M4A (AAC, Apple Lossless) and OGG (Vorbis) are decoded into memory, as MP3 is: 23 MB per
+  stereo minute at 48 kHz.
+- What a file is, its content says, not its name. An MP4 or MOV gives its sound if it is dropped or picked by
+  itself; a dropped folder leaves videos alone.
+- An encoder puts silence in front. Crucible cuts what the file says (edit list, iTunes' own note, OGG's clock)
+  and guesses nothing.
+- *Refused, with the reason:* HE-AAC, because without its second half it would play dull and nobody would know
+  why; Opus (many phone voice messages in .ogg), because symphonia has no decoder for it; copy-protected songs;
+  AIFF with old compression; any file that claims less than 1,000 or more than 1,000,000 samples a second.
+- *A damaged spot* in an M4A or OGG costs that spot only: it is silent, what follows is in its place, and the import
+  says so. (If the last page of an OGG stands behind it, that can be 10 ms off.) An OGG whose download stopped comes
+  in as far as it goes.
+
+**MIDI files**
+- Dropped or browsed like audio, no question asked. Each track with notes gets a track and a clip of its own; a
+  file with only one track (type 0) is split by channel. One single part goes on the track it was dropped on, if
+  there is room. Several parts begin at the beat they were dropped on, or at the song's start if browsed for.
+- Notes stay on their beats. The file's tempo and time signature are taken only by an untouched song: no clips,
+  still 120 BPM and 4/4. Otherwise the song keeps its own, and the message says so. Tempo changes are not kept:
+  one tempo per song.
+- The sustain pedal becomes longer notes, as in a recording. A track without notes that holds the pedal holds the
+  notes of its channel on all other tracks. A pedal that stands among notes holds only those: many programs
+  write every track on channel 1. (So a piano file with a track for each hand and the pedal in only one of them
+  has it in that hand only.)
+- Pitch bends are left out, and that is said. Volume, pan and program numbers are left out too; only the console
+  says that.
+- New tracks get no instrument by themselves; the message says that they are silent and where to choose one.
+- In a mixed drop MIDI comes first, as it may set the tempo. All of a drop is one undo step, also if the song takes a
+  file's sample rate in the middle of it. The notes are in the song: the .mid is not needed again.
+- At most 16 MB, 65,535 tracks and 200,000 notes from one file. If it holds fewer tracks than it says, that is
+  said (W5041).
+
+Not built: Opus (`symphonia-opus` 0.1.3, first published 2026-11-12, by one author, was not tried), tempo
+changes, writing MIDI files.
+
+## D-067. Mute a clip; keep only this one. *Approved by Dzyan 2026-12-29 (D-064; Q35); the details are Claude's, Proposed.*
+
+Clips over each other on one track all sound (Q12). A second take over a first one therefore played with
+it, nothing said so, and a clip wholly under another could not be reached with the mouse.
+
+- **Mute a clip:** Shift+M or its right-click menu (`clip.mute`). It stays where it is, grey with a dashed
+  edge and "muted" beside its name; playback and exports go without it. If only some of the selected clips
+  are muted, the first press mutes the others too, the next unmutes all. It cuts at once, as the track's Mute
+  does: no glide. The song's end stays where it is.
+- **Keep only this one** (`clip.keep`) *deletes* what others on the track have between its start and its end,
+  and does not mute them; what sticks out on either side stays. One undo step, no audio file is touched. Muted
+  clips go too, but only clips of the same kind: a guide recording under a MIDI part is no other take.
+  Leftovers under 30 ms, and MIDI leftovers without a note, go without a word. The kept clip is unmuted. While
+  its own file is missing the line cannot be chosen: the others would be all there is to hear. If the cut goes
+  through a fade the answer says so, but not if nothing is left of that end.
+- **It is said that several sound.** After Stop: "Take 2 lies over Take 1, and both sound. Right-click it to keep only
+  that one." (If a clip there is selected it lies on top, and a right-click would mean that one: then the message says
+  to click an empty place first.) On the timeline "both sound" (or "all 3 sound") stands beside the upper one's name
+  as long as it is so. Only for clips of one kind that share at least half of the shorter one, so a crossfade is left
+  alone, and only if both are really heard: not on a muted track or beside a soloed one, nor with no instrument or no
+  file.
+- **What lies under is reached:** the menu's end lists "Also here", every other clip under the pointer, unless
+  several are selected: the menu is then about those. The selected clips are drawn on top and muted ones at the
+  bottom, and what is seen is what is clicked. That is drawing only; it is not saved and changes no sound.
+- **The new take is not selected after Stop.** That would take a marked part away and change the clip in the
+  piano roll under his hands.
+- **No Mute button in the editors**, only a tag "Muted" while the clip is; a click on it unmutes.
+- **An export names the tracks with muted clips** ("Not in it: Vox (muted clips)"), before the button and after.
+- **Project format 12.** 0.0.14 cannot open songs saved from here on, also if nothing in them is muted.
+- A message of more than 100 characters stays 6 s instead of 3, everywhere.
+
+Not built: comping lanes and folders of takes, "hear only this one", muting single notes.
 
 ## Facts that decisions rest on, with dates
 

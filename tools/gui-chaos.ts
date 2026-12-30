@@ -5,6 +5,12 @@
 //   node tools/gui-chaos.ts                         # a minute, with a seed of its own (printed)
 //   node tools/gui-chaos.ts --seed 7 --minutes 5    # the same hand again, for longer
 //   node tools/gui-chaos.ts dist/app/crucible-app.exe
+//   node tools/gui-chaos.ts --slow                  # answers come late and in another order, one
+//                                                   # command in 200 is refused (testing.rs)
+//   node tools/gui-chaos.ts --bad-plugin            # the instrument misbehaves as well: slow, refusing,
+//                                                   # another size all the time; what, the seed says
+//   node tools/gui-chaos.ts --bad-plugin "storm getState:slow=300"   # or these faults (the test
+//                                                   # instrument's faults.rs lists them)
 //
 // No single step is checked. What has to hold all the time, however it got there:
 //   - the window's code throws nothing, and it answers;
@@ -20,16 +26,16 @@
 // Shared mode, so it can run while the computer is used. Exit code 0: nothing broke.
 //
 // PLATFORM: Windows, as gui-window.ts.
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { alive, attach, repo, setUp, sleep } from './gui-window.ts'
+import { alive, attach, midiFile, repo, setUp, sleep } from './gui-window.ts'
 
 const argv = process.argv.slice(2)
 const option = (name: string) => { const i = argv.indexOf(name); return i < 0 ? null : Number(argv[i + 1]) }
 const seed = option('--seed') ?? (Date.now() % 1_000_000), minutes = option('--minutes') ?? 1
-const built = resolve(argv.find((a, i) => !a.startsWith('--') && !argv[i - 1]?.startsWith('--')) ?? join(repo, 'target', 'release', 'crucible-app.exe'))
-const port = String(9340 + (seed % 50))
+const built = resolve(argv.find((a, i) => a.endsWith('.exe') && !argv[i - 1]?.startsWith('--')) ?? join(repo, 'target', 'release', 'crucible-app.exe'))
+const port = process.env.CRUCIBLE_TEST_PORT ?? String(9340 + (seed % 50))
 
 /** The seed's own dice (mulberry32). */
 let dice = seed >>> 0
@@ -49,7 +55,19 @@ const own = join(tmpdir(), `crucible-gui-chaos-${process.pid}-exe`)
 mkdirSync(own, { recursive: true })
 const exe = join(own, 'crucible-app.exe')
 copyFileSync(built, exe)
-const { saveRoot, cdFile, logFile, tool, start, stop, cleanUp } = setUp(exe, port, 'gui-chaos')
+const { saveRoot, cdFile, env, logFile, tool, start, stop, cleanUp } = setUp(exe, port, 'gui-chaos')
+const slow = argv.includes('--slow')
+if (slow) env.CRUCIBLE_TEST_SLOW = String(seed)
+// What the instrument does wrong: the first fault of a place counts. None that ends the program or never
+// comes back; those have their own checks (crucible-engine's faults.rs, gui-exit.ts).
+const WRONG = [
+  ['process:slow=4', 'process:slow=15', 'process:false@300', 'process:nan@300', ''], ['getState:slow=400', 'getState:false', 'getState:false@6', ''],
+  ['setState:slow=400', 'setState:false', 'setState:false@3', ''], ['active:slow=250', 'active:false@6', ''], ['attached:slow=400', 'attached:false@3', 'createView:false@4', ''],
+  ['removed:slow=300', ''], ['initialize:slow=700', 'initialize:false@5', ''], ['resize', 'sizes', ''], ['storm', ''], ['latency', ''],
+]
+const bad = argv.indexOf('--bad-plugin'), beside = join(`${saveRoot}-plugins`, 'vst3', 'Crucible Test Tone.vst3', 'Contents', 'x86_64-win')
+const faults = bad < 0 ? '' : argv[bad + 1] && !/^--|\.exe$/.test(argv[bad + 1]!) ? argv[bad + 1]! : WRONG.map(pick).filter(Boolean).join(' ')
+if (faults) writeFileSync(join(beside, 'faults.txt'), faults)
 
 // Things to drop and to import: fine ones, broken ones, and what is no audio at all.
 const at = (name: string) => join(saveRoot, name)
@@ -58,10 +76,15 @@ writeFileSync(at('empty.wav'), '')
 writeFileSync(at('cut.wav'), cdFile ? readFileSync(cdFile).subarray(0, 60_000) : '')
 writeFileSync(at('broken song.crucible'), '{"format": 11, "name": ')
 mkdirSync(at('a folder'), { recursive: true })
-const FILES = [...(cdFile ? [cdFile, cdFile, cdFile] : []), at('cut.wav'), at('empty.wav'), at('notes.txt'), at('broken song.crucible'), at('a folder'), at('not there.wav')]
+writeFileSync(at('tune.mid'), midiFile(97, { Lead: [[60, 0, 1], [64, 1, 2]], Bass: [[36, 0, 4]] }))
+writeFileSync(at('cut.mid'), midiFile(97, { Lead: [[60, 0, 1], [64, 1, 2]] }).subarray(0, 60))
+copyFileSync(join(repo, 'crates', 'crucible-engine', 'src', 'testdata', 'tone.ogg'), at('tone.ogg'))
+const FILES = [...(cdFile ? [cdFile, cdFile, cdFile] : []), at('cut.wav'), at('empty.wav'), at('notes.txt'), at('broken song.crucible'), at('a folder'), at('not there.wav'), at('tune.mid'), at('cut.mid'), at('tone.ogg')]
 const TEXTS = ['', ' ', '0', '-1', '1e999', 'NaN', '120', '3/4', '4 4', 'Söng "x"; undo', "it's #1", '--all', '日本語 🎸', 'x'.repeat(300), 'a/b\\c', '..', 'CON', 'Lead']
 const PLACES = ['', saveRoot, `${saveRoot}\\`, at('deep\\er'), at('a.wav'), at('b.mp3'), at('a folder'), at('notes.txt'), at('Song\\Song.crucible'), 'relative', `"${at('quoted.wav')}"`]
-const LINES = ['help', 'nonsense', ';;;', '"unclosed', 'undo', 'redo', 'history', 'project.tempo 0', 'project.tempo 87.5', 'project.signature 7 8', 'track.gain 1 1e99', 'track.add "A;B"', 'track.remove 1', 'clip.move #1 --by -99', 'transport.play --from 1', 'transport.stop', 'transport.seek 4', 'project.demo', 'plugin.scan --retry', 'note.add #1 60 0 1', 'project.rate 44100 --convert', 'project.rate 48000 --convert', 'instrument.set 1 "Crucible Test Tone"', 'instrument.clear 1', 'track.source 1 1', 'transport.record', 'transport.record; transport.stop', 'fx.add 1 echo', 'project.end 6', 'project.end 0']
+const LINES = ['help', 'nonsense', ';;;', '"unclosed', 'undo', 'redo', 'history', 'project.tempo 0', 'project.tempo 87.5', 'project.signature 7 8', 'track.gain 1 1e99', 'track.add "A;B"', 'track.remove 1', 'clip.move #1 --by -99', 'transport.play --from 1', 'transport.stop', 'transport.seek 4', 'project.demo', 'plugin.scan --retry', 'note.add #1 60 0 1', 'project.rate 44100 --convert', 'project.rate 48000 --convert', 'instrument.set 1 "Crucible Test Tone"', 'instrument.clear 1', 'track.source 1 1', 'transport.record', 'transport.record; transport.stop', 'fx.add 1 echo', 'project.end 6', 'project.end 0', 'clip.mute #1', 'clip.keep #1', 'notes.move #7 all --by 1', 'notes.remove #7 1-3', 'notes.paste #7 0',
+  'transport.loop 1 3', 'transport.loop --state off', 'transport.metronome --state on', 'transport.record --count-in on']
+if (faults) LINES.push(...['instrument.show Synth', 'instrument.show Synth', 'instrument.hide --all', 'instrument.hide Synth', 'instrument.retry Synth', 'instrument.note Synth 60 --seconds 0.3', 'instrument.clear Synth; undo', 'instrument.set Synth "Crucible Test Tone"', 'track.remove Synth; undo', 'project.save', 'track.live Synth on --only'])
 /** The song it begins with, and gets again when every track is gone: the demo, and a track whose
  *  instrument can be recorded and played. */
 const SONG = 'project.demo; master.gain -60; track.add Synth; instrument.set Synth "Crucible Test Tone"; instrument.hide Synth'
@@ -74,7 +97,7 @@ const { ws, send, js, exec, pageErrors, mouse, drop, popupProblems } = win
 const began = Date.now(), done: string[] = [], broken: string[] = []
 const say = (what: string) => { done.push(`${((Date.now() - began) / 1000).toFixed(1).padStart(6)} s  ${what}`) }
 /** Anything that has to answer, does so within half a minute. */
-async function answers<T>(what: string, work: Promise<T>, seconds = 30): Promise<T> {
+async function answers<T>(what: string, work: Promise<T>, seconds = slow ? 60 : 30): Promise<T> {
   let late: NodeJS.Timeout
   const tooLate = new Promise<never>((_, no) => { late = setTimeout(() => no(new Error(`no answer after ${seconds} s: ${what}`)), seconds * 1000) })
   return Promise.race([work, tooLate]).finally(() => clearTimeout(late))
@@ -93,7 +116,8 @@ async function press(k: string, mods = 0, times = 1) {
 const KEYS: [string, number][] = [
   [' ', 0], [' ', 0], [' ', 0], ['r', 0], ['Home', 0], ['z', 2], ['z', 2], ['z', 10], ['y', 2], ['d', 2], ['e', 2], ['c', 2], ['x', 2], ['v', 2], ['v', 2], ['a', 2],
   ['Delete', 0], ['Delete', 2], ['ArrowLeft', 0], ['ArrowRight', 0], ['ArrowRight', 8], ['ArrowUp', 0], ['ArrowDown', 0], ['t', 2], ['t', 10], ['F2', 0], ['m', 0], ['s', 0], ['+', 0], ['-', 0],
-  ['1', 0], ['2', 0], ['3', 0], ['`', 0], ['b', 0], ['l', 10], ['F9', 0], ['Escape', 0], ['Enter', 0], ['Tab', 0], ['s', 2], ['s', 10], ['o', 2], ['n', 2], ['i', 2], ['e', 10], [',', 2],
+  ['1', 0], ['2', 0], ['3', 0], ['`', 0], ['b', 0], ['l', 10], ['F9', 0], ['Escape', 0], ['Enter', 0], ['Tab', 0], ['s', 2], ['s', 10], ['o', 2], ['n', 2], ['i', 2], ['e', 10], [',', 2], ['m', 8],
+  ['l', 0], ['c', 0],
 ]
 const nameOf = ([k, m]: [string, number]) => `${m & 2 ? 'Ctrl+' : ''}${m & 8 ? 'Shift+' : ''}${m & 1 ? 'Alt+' : ''}${k === ' ' ? 'Space' : k}`
 /** In a field that names a place, a stray letter would name another one. */
@@ -152,9 +176,10 @@ async function fill(kind: string) {
 }
 
 const size = { w: 1440, h: 870 }
-/** Somewhere in the window, more often than not in the timeline. */
+/** Somewhere in the window, more often than not in the timeline, or in the piano roll while it is open. */
 async function somewhere(): Promise<[number, number]> {
-  const t = await inPage(`(() => { const r = document.getElementById('timeline').getBoundingClientRect(); return [r.x, r.y, r.width, r.height] })()`)
+  const t = await inPage(`(() => { const r = (${chance(0.3)} && document.querySelector('.roll canvas') || document.getElementById('timeline')).getBoundingClientRect(); return [r.x, r.y, r.width, r.height] })()`)
+  if (!t[2]) return [size.w / 2, size.h / 2]
   return chance(0.6) ? [t[0] + roll() * t[2], t[1] + roll() * t[3]] : [roll() * (size.w - 2) + 1, roll() * (size.h - 2) + 1]
 }
 const onMaster = (x: number, y: number) => inPage(`!!document.elementFromPoint(${x}, ${y})?.closest('.strip.master, .pane[data-s="Audio"]')`)
@@ -207,10 +232,11 @@ async function anyExport() {
   await press('e', 10)
   await sleep(120)
   if (await title() !== 'Export') return
-  await inPage(`document.querySelector('#layer [data-file]').focus()`)
+  await inPage(`document.querySelector('#layer [data-file]')?.focus()`)
   await press('a', 2)
   await send('Input.insertText', { text: at(pick(['mix.wav', 'mix.mp3', 'mix', 'other mix.wav', 'no such folder\\mix.wav', 'notes.txt'])) })
-  await inPage(`document.querySelector('#layer [data-go]').click()`)
+  // A song dropped just before can have put its question in the place of the dialog.
+  await inPage(`document.querySelector('#layer [data-go]')?.click()`)
   const cancel = chance(0.4) ? between(0, 1500) : 12_000, t0 = Date.now()
   while (await inPage(`!!document.querySelector('#layer .dialog.running')`)) {
     if (Date.now() - t0 > cancel) { await inPage(`document.querySelector('#layer [data-stop]')?.click()`); await sleep(100) }
@@ -247,7 +273,7 @@ async function answerDialog() {
   await inPage(`document.querySelectorAll('#layer footer button')[${i}]?.click()`)
 }
 async function anySize() {
-  ;[size.w, size.h] = pick([[1440, 870], [1024, 610], [1280, 690], [1900, 1000]])
+  ;[size.w, size.h] = pick([[1440, 870], [800, 520], [1024, 610], [1280, 690], [1900, 1000]])
   say(`the window ${size.w} x ${size.h}`)
   await send('Emulation.setDeviceMetricsOverride', { width: size.w, height: size.h, deviceScaleFactor: 0, mobile: false })
 }
@@ -279,15 +305,18 @@ async function settle() {
   // A name or a number being typed on the page: Enter, as a person would.
   if (await inPage(`!!document.activeElement?.matches('#header-rows input, #topbar input, .strip input')`)) await press('Enter')
   await inPage(`document.activeElement?.blur()`)
-  for (let i = 0; i < 40; i++) {
+  // Twice in a row: "New project" saves first, and then there is a moment before it goes on.
+  for (let i = 0, rest = 0; i < 40; i++) {
     await closeAll()
     const busy = await inPage(`(async () => {
       const c = window.__crucible
       await c.run('project.info', { quiet: true })
       await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)))
-      return c.edits.busy() || c.imports.busy() || document.getElementById('layer').childElementCount > 0
+      document.activeElement?.blur() // the console takes the cursor a moment after its key
+      return c.edits.busy() || c.imports.busy() || c.pressing() || document.getElementById('layer').childElementCount > 0
     })()`, 'the commands still waiting')
-    if (!busy) return
+    rest = busy ? 0 : rest + 1
+    if (rest === 2) return
     await sleep(150)
   }
   throw new Error('the window never comes to rest: an edit or an import does not end')
@@ -302,7 +331,7 @@ const difference = () => inPage(`(async () => {
     for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) { const d = diff(a[k], b[k], at + '.' + k); if (d) return d }
     return ''
   }
-  for (const k of ['project', 'folder', 'file', 'dirty', 'undo', 'redo']) { const d = diff(mine[k], its[k], k); if (d) return d }
+  for (const k of ['project', 'folder', 'file', 'dirty', 'undo', 'redo', 'loop', 'metronome']) { const d = diff(mine[k], its[k], k); if (d) return d }
   const rows = [...document.querySelectorAll('#header-rows .track')].map((r) => [r.querySelector('.tname').textContent, r.querySelector('.m').classList.contains('on'), r.querySelector('.s').classList.contains('on')])
   const real = its.project.tracks.map((t) => [t.name, !!t.mute, !!t.solo])
   const n = Math.max(rows.length, real.length)
@@ -316,22 +345,27 @@ async function holds() {
   // Play plays and Stop stops, whatever was done before.
   const playing = async () => (await exec('transport.status'))[0].data.playing
   for (const want of [true, false]) {
-    if (await playing() === want) continue
-    await press('Home')
-    await press(' ')
-    for (let i = 0; i < 60 && await playing() !== want; i++) await sleep(100)
+    // With --slow one command in 200 is refused, this one too: then a person presses again.
+    for (let go = 0; go < (slow ? 3 : 1) && await playing() !== want; go++) {
+      await press('Home')
+      await press(' ')
+      await inPage(`(async () => { while (window.__crucible.pressing()) await new Promise((r) => setTimeout(r, 30)) })()`, 'Space')
+      for (let i = 0; i < 60 && await playing() !== want; i++) await sleep(100)
+    }
     if (await playing() !== want) throw new Error(want ? 'Space does not start the song' : 'Space does not stop the song')
   }
 }
 /** Nothing thrown, and what is open fits. */
 async function fine() {
   if (pageErrors.length) throw new Error(`in the window's code: ${pageErrors[0].slice(0, 600)}`)
-  const p = await popupProblems()
+  let p = await popupProblems()
+  // A window that has just been made smaller has its menu until the page hears of it, one picture later.
+  if (p.length) { await sleep(500); p = await popupProblems() }
   if (p.length) throw new Error(`"${await title() || 'a menu'}": ${p.join('; ')} (the window ${size.w} x ${size.h})`)
 }
 
 // ------------------------------------------------------------------ the run
-console.log(`seed ${seed}, ${minutes} minute(s)`)
+console.log(`seed ${seed}, ${minutes} minute(s)${slow ? ', slow answers' : ''}${faults ? `, an instrument with: ${faults}` : ''}`)
 let acts = 0, looks = 0
 try {
   await send('Page.bringToFront')
@@ -377,10 +411,14 @@ await stop(app)
 // The log: crashes, errors of the window's own, and which failures the person was shown.
 let log = ''
 try { log = readFileSync(logFile, 'utf8') } catch { broken.push('there is no log') }
-for (const l of log.split('\n').filter((l) => / ERROR E9003 | PANIC | CRASH |E9099/.test(l)).slice(0, 5)) broken.push(`in the log: ${l.slice(0, 300)}`)
+for (const l of log.split('\n').filter((l) => /ERROR E9003 | PANIC | CRASH |E9010|E9011|E9099/.test(l)).slice(0, 5)) broken.push(`in the log: ${l.slice(0, 300)}`)
+// The instrument notes there what no host may do to a plugin.
+const seen = join(beside, 'violations.txt')
+if (existsSync(seen)) broken.push(`against the rules of VST3: ${readFileSync(seen, 'utf8').replaceAll('\n', '; ')}`)
 const codes = new Map<string, number>()
 for (const m of log.matchAll(/ (?:ERROR|WARN) +([EW]\d{4}) /g)) codes.set(m[1], (codes.get(m[1]) ?? 0) + 1)
 console.log(`${acts} things done, ${looks} times compared; commands refused or warned about: ${[...codes].sort((a, b) => b[1] - a[1]).map(([c, n]) => `${c} x${n}`).join(', ') || 'none'}`)
+for (const l of log.split('\n').filter((l) => / W1005 /.test(l))) console.log(`slow: ${l.slice(0, 300)}`)
 if (broken.length) {
   const kept = join(repo, 'target', `gui-chaos-${seed}.log`)
   writeFileSync(kept, `${log}\n\nWhat was done:\n${done.join('\n')}\n\n${broken.join('\n')}\n`)

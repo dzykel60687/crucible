@@ -58,6 +58,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: var(--fs)/1.35 var(--font); font-feature-settings: "cv11", "ss01"; font-variant-numeric: tabular-nums; overflow: hidden; -webkit-font-smoothing: antialiased; user-select: none; }
 button, input, select { font: inherit; color: inherit; }
 input, select { user-select: text; }
@@ -80,7 +81,7 @@ svg { display: block; }
 .btn svg { width: 18px; height: 18px; }
 
 .seg { display: inline-flex; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-s); padding: 2px; gap: 2px; }
-.seg button { height: 28px; padding: 0 12px; border: 0; border-radius: 4px; background: transparent; color: var(--text-dim); cursor: pointer; transition: background-color var(--t), color var(--t); }
+.seg button { white-space: nowrap; height: 28px; padding: 0 12px; border: 0; border-radius: 4px; background: transparent; color: var(--text-dim); cursor: pointer; transition: background-color var(--t), color var(--t); }
 .seg button:hover { color: var(--text); }
 .seg button.on { background: var(--surface-4); color: var(--text); }
 .seg button[disabled] { opacity: .4; cursor: default; }
@@ -88,19 +89,33 @@ svg { display: block; }
 .tag { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 4px; font-size: var(--fs-xs); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; background: var(--surface-3); color: var(--text-faint); }
 .tag.demo { background: #f5a52422; color: var(--warn); }
 .tag.live { background: #3fd18b22; color: var(--ok); }
+button.tag { border: 0; font-family: inherit; color: var(--text-dim); cursor: pointer; }
 
 /* ------------------------------------------------------------------ top bar */
 #topbar { position: relative; display: flex; align-items: center; gap: 14px; padding: 0 12px; background: var(--surface); border-bottom: 1px solid var(--line); min-width: 0; }
 #topbar > :not(.grip) { zoom: var(--top-zoom, 1); }
 #topbar .group { display: flex; align-items: center; gap: 4px; }
 #topbar .sep { width: 1px; height: 28px; background: var(--line); }
+#topbar > * { flex: none; }
 #topbar .spacer { flex: 1; }
+/* In a narrow window the output's name gives way first, then the project's; everything else keeps its
+   size. What then does not fit is seen to by frames.ts (`fitTop`). */
+#topbar .project-btn { min-width: 84px; }
+#topbar[data-tight="2"] .project-btn { flex: 0 1 auto; }
+#topbar .device { flex: 0 1 auto; min-width: 96px; }
+#topbar[data-tight="1"], #topbar[data-tight="2"] { gap: 8px; }
+#topbar[data-tight="1"] .sep, #topbar[data-tight="2"] .sep, #topbar[data-tight="2"] #dev-text { display: none; }
+#topbar[data-tight="2"] .device { min-width: 46px; justify-content: center; }
+/* What changes while the song plays has room of its own from the start: the buttons slid under the pointer, and
+   a second click on Play hit Record (2026-12-29). */
+#peak { min-width: 5ch; }
+#topbar[data-tight="2"] .xruns span, #topbar[data-tight="2"] .device:has(.xruns:not(:empty)) .dot { display: none; }
 .logo { width: 34px; height: 26px; color: var(--accent); flex: none; }
 .project-btn { height: 36px; padding: 0 10px; gap: 8px; color: var(--text); font-weight: 600; font-size: 14px; max-width: 260px; }
 .project-btn .name { overflow: hidden; text-overflow: ellipsis; }
-.project-btn .dirty { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); opacity: 0; transition: opacity var(--t); }
+.project-btn .dirty { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); opacity: 0; transition: opacity var(--t); }
 .project-btn.is-dirty .dirty { opacity: 1; }
-.project-btn svg { width: 14px; height: 14px; color: var(--text-faint); }
+.project-btn svg { width: 14px; height: 14px; color: var(--text-faint); flex: none; }
 
 .transport .btn { width: 40px; height: 36px; padding: 0; }
 .transport .btn svg { width: 20px; height: 20px; }
@@ -108,26 +123,33 @@ svg { display: block; }
 .transport .rec.on { background: var(--rec); color: #fff; }
 .transport .rec svg { color: var(--rec); }
 .transport .rec.on svg { color: #fff; }
+/* The bar before a take: the number stands where the dot was. */
+.transport .count { font: 700 17px/1 var(--mono); }
+.transport .count:empty, .transport .counting svg { display: none; }
+#t-loop.rests { opacity: .45; }
+#topbar[data-tight="2"] .transport .btn { width: 32px; }
+:root[data-layout="touch"] #topbar[data-tight="2"] .transport .btn { width: 40px; }
 
 .field { display: flex; flex-direction: column; justify-content: center; height: 40px; padding: 0 10px; border-radius: var(--r-s); cursor: default; }
-.field.edit { cursor: var(--cur-y); transition: background-color var(--t); }
+.field.edit { cursor: var(--cur-y); touch-action: none; transition: background-color var(--t); }
 .field.edit:hover { background: var(--surface-2); }
-.field .k { font-size: var(--fs-xs); color: var(--text-faint); text-transform: uppercase; letter-spacing: .06em; }
+.field .k { font-size: var(--fs-xs); color: var(--text-faint); text-transform: uppercase; letter-spacing: .06em; white-space: nowrap; }
 .field .v { font: 600 15px/1.2 var(--mono); font-variant-numeric: tabular-nums; }
-.position { min-width: 168px; }
+.position { min-width: 104px; } /* an hour's worth: 1:00:00.0 */
 .position .v small { font-weight: 400; color: var(--text-dim); font-size: 12px; margin-left: 8px; }
 
 .safety { display: flex; align-items: center; gap: 10px; }
-.headroom { display: flex; align-items: center; gap: 8px; }
+
 .clip-light { width: 10px; height: 10px; border-radius: 50%; background: var(--surface-4); transition: background-color var(--t); }
 .clip-light.hot { background: var(--rec); }
 .device { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); font-size: var(--fs-s); color: var(--text-dim); cursor: pointer; }
 .device:hover { border-color: var(--line-strong); }
 .device .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
 .device .xruns { color: var(--solo); flex: none; }
-.device #dev-text { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device #dev-text { max-width: 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device .dot { flex: none; }
 .device.none .dot { background: var(--rec); }
+.device.muted .dot { background: var(--solo); }
 /* The volume slider in a track header: the mixer's fader lying down. */
 .hfader { position: relative; flex: 1; min-width: 40px; height: 24px; cursor: var(--cur-x); touch-action: none; }
 .hfader .rail { position: absolute; left: 4px; right: 4px; top: 10px; height: 4px; border-radius: 2px; background: var(--bg); }
@@ -136,8 +158,9 @@ svg { display: block; }
 .hfader:hover .thumb { background: var(--text); }
 
 /* ------------------------------------------------------------------ arrange */
-#arrange { display: grid; grid-template-columns: var(--header-w) minmax(0, 1fr); min-height: 0; background: var(--bg); }
-#headers { position: relative; overflow: hidden; border-right: 1px solid var(--line); background: var(--surface); }
+/* However wide the track list was made, the timeline keeps 240 px beside it. */
+#arrange { display: grid; grid-template-columns: min(var(--header-w), max(170px, calc(100% - 240px))) minmax(0, 1fr); min-height: 0; background: var(--bg); }
+#headers { position: relative; overflow: hidden; touch-action: none; border-right: 1px solid var(--line); background: var(--surface); }
 #headers::before { content: ""; position: absolute; inset: 0 0 auto 0; height: var(--ruler-h); border-bottom: 1px solid var(--line); background: var(--surface); z-index: 2; }
 #headers .ruler-label { position: absolute; top: 0; left: 0; right: 0; height: var(--ruler-h); display: flex; align-items: center; justify-content: space-between; padding: 0 8px 0 12px; z-index: 3; font-size: var(--fs-xs); color: var(--text-faint); text-transform: uppercase; letter-spacing: .06em; }
 #header-rows { position: absolute; top: var(--ruler-h); left: 0; right: 0; will-change: transform; }
@@ -170,16 +193,22 @@ svg { display: block; }
 .add-track .btn svg { width: 14px; height: 14px; }
 
 /* ------------------------------------------------------------------ bottom panel */
-#panel { display: grid; grid-template-rows: var(--tabs-h) auto; background: var(--surface); border-top: 1px solid var(--line); position: relative; }
+/* (Its column never grows with what it holds: a long tip made the page wider than a small window.) */
+#panel { display: grid; grid-template: var(--tabs-h) auto / minmax(0, 1fr); background: var(--surface); border-top: 1px solid var(--line); position: relative; }
 #panel-tabs { display: flex; align-items: center; gap: 2px; padding: 0 8px; border-bottom: 1px solid var(--line); }
 #panel-tabs .tab { position: relative; height: var(--tabs-h); padding: 0 14px; border: 0; background: transparent; color: var(--text-dim); cursor: pointer; transition: color var(--t); }
+/* Beside a tip that gives way a tab lost a fraction of a pixel and broke into two lines. (At the side all
+   four do not fit in one.) */
+:root:not([data-layout="side"]) #panel-tabs .tab { flex: none; }
 #panel-tabs .tab:hover { color: var(--text); }
 #panel-tabs .tab.on { color: var(--text); }
 #panel-tabs .tab::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 2px; background: var(--accent); border-radius: 2px; transform: scaleX(0); transition: transform var(--t) var(--ease); }
 #panel-tabs .tab.on::after { transform: scaleX(1); }
 #panel-tabs .spacer { flex: 1; }
-#panel-tabs .hint { font-size: var(--fs-s); color: var(--text-faint); margin-right: 8px; }
-#panel-body { height: var(--panel-h); overflow: hidden; position: relative; }
+#panel-tabs .hint { font-size: var(--fs-s); color: var(--text-faint); margin-right: 8px; flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* However tall it was made, in a low window the timeline keeps two tracks. */
+#panel-body { height: min(var(--panel-h), calc(100vh - 250px)); overflow: hidden; position: relative; }
+@media (max-height: 600px) { .inserts { height: 24px !important; } }
 #panel.collapsed #panel-body { display: none; }
 #panel.collapsed .collapse svg { transform: rotate(180deg); }
 .collapse svg { transition: transform var(--t) var(--ease); }
@@ -187,7 +216,7 @@ svg { display: block; }
 .panel-view.enter { animation: rise var(--t) var(--ease); }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 /* ------------------------------------------------------------------ frame grips (frames.ts) */
-.grip { position: absolute; z-index: 6; transition: background-color var(--t); }
+.grip { position: absolute; z-index: 6; touch-action: none; transition: background-color var(--t); }
 .grip:hover { background: color-mix(in srgb, var(--accent) 45%, transparent); }
 .grip-top { left: 0; right: 0; bottom: -3px; height: 6px; cursor: ns-resize; }
 .grip-side { top: 0; bottom: 0; right: 0; width: 6px; cursor: ew-resize; }
@@ -203,6 +232,8 @@ svg { display: block; }
 /* mixer */
 .mixer { display: flex; height: 100%; overflow-x: auto; overflow-y: hidden; padding: 10px; gap: 6px; }
 .strip { flex: none; width: 92px; display: grid; grid-template-rows: auto auto auto 1fr auto auto; gap: 6px; padding: 8px 6px; border-radius: var(--r); background: var(--surface-2); border: 1px solid transparent; transition: border-color var(--t); }
+/* Hundreds of tracks: what is scrolled out of view is not laid out. */
+.strip, .track { content-visibility: auto; }
 .strip.sel { border-color: var(--line-strong); }
 .strip.master { margin-left: auto; background: var(--surface-3); }
 .strip .sname { display: flex; align-items: center; gap: 6px; font-size: var(--fs-s); font-weight: 600; overflow: hidden; white-space: nowrap; }
@@ -222,7 +253,7 @@ svg { display: block; }
 .fxnum input[type="range"] { width: 100%; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .fxnum .fxin { height: 28px; padding: 0 8px; text-align: right; font: 500 12px/1 var(--mono); }
 .fxnum small { color: var(--text-faint); font-size: var(--fs-s); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fx-editor .seg { flex-wrap: wrap; justify-self: start; }
+.fx-editor .seg { justify-self: start; }
 .fx-editor select.input { width: auto; min-width: 180px; height: 30px; justify-self: start; }
 .fx-file { display: flex; align-items: center; gap: 8px; color: var(--text-dim); min-width: 0; }
 .fx-file > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -263,9 +294,31 @@ svg { display: block; }
 /* piano roll and clip editor */
 .editor { display: grid; grid-template-rows: 40px minmax(0, 1fr); height: 100%; }
 .editor .toolbar { display: flex; align-items: center; gap: 8px; padding: 0 10px; border-bottom: 1px solid var(--line); }
-.editor .toolbar .title { font-weight: 600; margin-right: 6px; }
-.editor .toolbar .muted { color: var(--text-faint); font-size: var(--fs-s); }
-.editor canvas { width: 100%; height: 100%; display: block; }
+/* (In a narrow one the words give way, not the buttons.) */
+.editor .toolbar .title { font-weight: 600; margin-right: 6px; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editor .toolbar .muted { flex: 1 1 0; min-width: 0; max-height: 36px; overflow: hidden; overflow-wrap: anywhere; color: var(--text-faint); font-size: var(--fs-s); }
+.editor .toolbar > .btn, .editor .toolbar > .seg, .editor .toolbar > .tag { flex: none; }
+/* The roll's bar in a narrow panel: its words go first, then the clip's name gets shorter and goes. In a
+   low one it is slim. */
+.roll { container-type: inline-size; grid-template-columns: minmax(0, 1fr); }
+.roll .toolbar > * { flex: none; }
+.roll .toolbar .title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 24ch; }
+.roll .toolbar .muted { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container (max-width: 420px) {
+  .roll .title { display: none; }
+  .roll .toolbar { gap: 4px; padding: 0 4px; }
+  .roll .seg button { padding: 0 5px; }
+  .roll .quant { padding: 0 6px; }
+}
+.roll.tight { grid-template-rows: 30px minmax(0, 1fr); }
+.roll.tight .toolbar .seg button { height: 20px; }
+.roll.tight .toolbar .btn { height: 24px; }
+.editor.roll.tight .toolbar button.tag { height: 24px; } /* (also in Touch: the slim bar is no taller) */
+/* Who has the keys: the notes, while this line is there. */
+.roll.has-keys .lane::before { content: ""; position: absolute; z-index: 1; left: 0; right: 0; top: 0; height: 2px; background: var(--accent); pointer-events: none; }
+.editor canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+.editor .lane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.editor .ph { position: absolute; left: 0; top: 0; bottom: 0; width: 1.5px; background: var(--accent); pointer-events: none; will-change: transform; }
 .editor .split { display: grid; grid-template-columns: minmax(0, 1fr) 240px; min-height: 0; }
 .props { border-left: 1px solid var(--line); padding: 12px; display: flex; flex-direction: column; gap: 10px; overflow: auto; }
 .props label { display: grid; grid-template-columns: 80px 1fr; align-items: center; gap: 8px; font-size: var(--fs-s); color: var(--text-dim); }
@@ -287,26 +340,33 @@ svg { display: block; }
 #layer { position: fixed; inset: 0; pointer-events: none; z-index: 50; }
 #layer > * { pointer-events: auto; }
 .scrim { position: fixed; inset: 0; background: #05070acc; animation: fade var(--t) var(--ease); }
+.scrim.below { top: var(--top-row); }
 @keyframes fade { from { opacity: 0; } }
 .menu { position: fixed; min-width: 190px; padding: 4px; font-size: 12px; border-radius: var(--r); background: var(--surface-3); border: 1px solid var(--line-strong); box-shadow: 0 8px 24px #0008; animation: pop var(--t) var(--ease); transform-origin: top left; }
 @keyframes pop { from { opacity: 0; transform: scale(.97) translateY(-4px); } }
 .menu button { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; height: 24px; padding: 0 8px; border: 0; border-radius: 4px; background: transparent; text-align: left; cursor: pointer; }
+.menu { outline: none; }
 .menu button:hover { background: var(--surface-4); }
 .menu button[disabled] { opacity: .4; pointer-events: none; }
 .menu button kbd, .menu button small { font: 10.5px var(--mono); color: var(--text-faint); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu hr { border: 0; border-top: 1px solid var(--line-strong); margin: 3px 4px; }
+/* A song's name can have 100 characters. */
+.menu button > span { min-width: 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu .danger { color: var(--rec); }
 
 .dialog { position: fixed; left: 50%; top: 50%; width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 80px); display: flex; flex-direction: column; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line-strong); box-shadow: 0 24px 64px #000a; transform: translate(-50%, -50%); animation: dialog var(--t) var(--ease); }
 @keyframes dialog { from { opacity: 0; transform: translate(-50%, calc(-50% + 8px)); } }
 .dialog.wide { width: min(880px, calc(100vw - 40px)); height: min(640px, calc(100vh - 80px)); }
+/* A name or a path without a space in it breaks where it must. */
+.dialog, .toast { overflow-wrap: anywhere; }
 .dialog header { display: flex; align-items: center; gap: 10px; padding: 16px 18px 12px; }
-.dialog header h2 { margin: 0; font-size: 16px; font-weight: 650; flex: 1; }
+.dialog header h2 { margin: 0; font-size: 16px; font-weight: 650; flex: 1; min-width: 0; }
 .dialog .content { padding: 4px 18px 16px; overflow: auto; display: flex; flex-direction: column; gap: 16px; }
 .dialog footer { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--line); }
 .dialog footer .note { margin-right: auto; color: var(--text-faint); font-size: var(--fs-s); }
 .row { display: grid; grid-template-columns: 150px 1fr; align-items: center; gap: 12px; }
 .row > span { color: var(--text-dim); }
+.row > .seg { flex-wrap: wrap; } /* the smallest window, a big interface: not wider than the box */
 .row .sub { grid-column: 2; color: var(--text-faint); font-size: var(--fs-s); margin-top: -6px; }
 .input, select.input { height: 34px; padding: 0 10px; border-radius: var(--r-s); border: 1px solid var(--line-strong); background: var(--bg); outline: none; width: 100%; }
 .input:focus { border-color: var(--accent); }
@@ -317,8 +377,9 @@ svg { display: block; }
 .settings nav button:hover { color: var(--text); background: var(--surface-3); }
 .settings nav button.on { color: var(--text); background: var(--surface-3); }
 .settings .pane { overflow: auto; padding: 4px 22px 22px; display: flex; flex-direction: column; gap: 14px; }
-/* Nothing in the page gives way when it is taller than the dialog: the page scrolls instead. */
-.settings .pane > * { flex-shrink: 0; }
+/* Nothing in the page gives way when it is taller than the dialog: the page scrolls instead. The same for
+   a list in any other dialog: its last rows were cut off, out of reach of the wheel. */
+.settings .pane > *, .dialog .content > .list { flex-shrink: 0; }
 .settings .pane > .sub { color: var(--text-faint); font-size: var(--fs-s); margin-top: -6px; }
 .settings h3 { margin: 6px 0 2px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-faint); }
 .settings h3:not(:first-child) { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
@@ -327,6 +388,19 @@ svg { display: block; }
 .list > div:last-child { border-bottom: 0; }
 .list .grow { flex: 1; min-width: 0; }
 .list small { color: var(--text-faint); }
+/* The songs opened before, in the Open box: they scroll by themselves. */
+.recent { max-height: 40vh; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--r); }
+.recent > div { display: flex; align-items: center; height: 30px; padding-right: 4px; }
+.recent [data-open] { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 10px; padding: 0 10px; border: 0; background: transparent; text-align: left; cursor: pointer; }
+.recent [data-open]:hover { background: var(--surface-3); }
+.recent b, .recent small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent b { flex: 0 1 auto; max-width: 50%; }
+/* A folder is cut at its front: its end says which one it is. */
+.recent small { flex: 1; min-width: 0; color: var(--text-faint); direction: rtl; text-align: left; }
+.recent .btn.icon { flex: none; width: 24px; min-width: 0; height: 24px; }
+.row:has(> .recent) { align-items: start; }
+.row:has(> .recent) > span { padding-top: 7px; }
+.recent time { flex: none; color: var(--text-faint); font-size: var(--fs-s); }
 .swatches { display: flex; gap: 8px; }
 .swatches button { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; background: var(--c); cursor: pointer; }
 .swatches button.on { border-color: var(--text); }
@@ -349,10 +423,23 @@ svg { display: block; }
 .toast.out { opacity: 0; transform: translateX(12px); }
 @keyframes toast { from { opacity: 0; transform: translateY(8px); } }
 .toast b { display: block; margin-bottom: 2px; }
+/* What lies under a passing message can still be clicked. (An error's text can be selected.) */
+.toast.info { pointer-events: none; }
 .toast .code { font: 600 11px var(--mono); color: var(--rec); margin-right: 6px; }
 .toast p { margin: 4px 0 0; color: var(--text-dim); font-size: var(--fs-s); }
+.toast button { height: 24px; margin-top: 8px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--r-s); background: var(--surface-4); color: var(--text); font: inherit; cursor: pointer; pointer-events: auto; }
+.toast button:hover { border-color: var(--accent); }
 .toast.error { border-left: 3px solid var(--rec); }
 .toast.info { border-left: 3px solid var(--accent); }
+
+/* A Windows contrast theme takes away background colours, and with them every fader and which of the
+   buttons is on. These keep their own, which stand out on black as they do here. */
+@media (forced-colors: active) {
+  .hfader, .fader, .tbtn, .switch, .clip-light, .dirty, .dot, .solo-sign, .badge, .lvl, .bar, .swatches button, .track .color, .sname i, .ph, .transport .on, .seg button.on, .tab.on::after, .roll.has-keys .lane::before { forced-color-adjust: none; }
+  button.tag { border: 1px solid; }
+  /* Lit by a tint alone, they were the faintest of the row, where every other button has a white frame. */
+  #t-loop.on, #t-metro.on { border-color: var(--accent); }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -366,12 +453,21 @@ svg { display: block; }
 #app { grid-template-areas: "top" "arrange" "panel"; }
 .snap-btn { height: 22px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 4px; background: transparent; color: var(--text-dim); font: 600 10.5px var(--font); letter-spacing: .04em; cursor: pointer; text-transform: none; }
 .snap-btn:hover { color: var(--text); border-color: var(--text-faint); }
+/* A track is soloed, perhaps one that is out of view: all others are silent. */
+.solo-sign { height: 22px; margin-left: auto; margin-right: 6px; padding: 0 8px; border: 0; border-radius: 4px; background: var(--solo); color: #1d1600; font: 700 10.5px var(--font); letter-spacing: .04em; cursor: pointer; }
 
 :root[data-layout="compact"] { --row-h: 52px; --topbar-h: 46px; --header-w: 224px; --panel-h: 230px; --tabs-h: 34px; --fs: 12.5px; }
 :root[data-layout="compact"] .track .body { flex-direction: row; align-items: center; gap: 6px; }
 :root[data-layout="compact"] .track .row1 { flex: 1; min-width: 0; }
 :root[data-layout="compact"] .hfader, :root[data-layout="compact"] .knob-num { display: none; }
 :root[data-layout="compact"] .track .row1 { min-width: 90px; }
+/* One line of effects, scrolled for more: three left the faders 8 px to travel (2026-12-28). */
+:root[data-layout="compact"] .inserts { height: 24px; }
+/* A track with an input or an instrument has more buttons than fit one slim line: it has two. (With
+   both, the wrench lay under Mute until 2026-12-28.) */
+:root[data-layout="compact"] .track:has(.tinst) .body { flex-direction: column; align-items: stretch; gap: 2px; }
+:root[data-layout="compact"] .track:has(.tinst) .row1 { flex: none; }
+:root[data-layout="compact"] .track:has(.tinst) .tbtn { height: 22px; }
 :root[data-layout="compact"] .knob-num { min-width: 54px; }
 :root[data-layout="compact"] .field { height: 34px; }
 :root[data-layout="compact"] .field .v { font-size: 13.5px; }
@@ -381,25 +477,34 @@ svg { display: block; }
 :root[data-layout="touch"] { --piano-row: 18px; --row-h: 96px; --topbar-h: 66px; --header-w: 300px; --panel-h: 320px; --tabs-h: 46px; --fs: 14px; }
 :root[data-layout="touch"] .btn { height: 40px; min-width: 40px; }
 :root[data-layout="touch"] .btn.icon { width: 42px; }
+:root[data-layout="touch"] .roll:not(.tight) .toolbar .btn { height: 34px; } /* as tall as the switches beside it, not as the bar */
 :root[data-layout="touch"] .transport .btn { width: 50px; height: 46px; }
 :root[data-layout="touch"] .tbtn { width: 40px; height: 34px; font-size: 13px; }
 :root[data-layout="touch"] .knob-num { height: 34px; min-width: 80px; font-size: 12px; }
 :root[data-layout="touch"] .track .slot { height: 28px; }
 :root[data-layout="touch"] #panel-tabs .tab { padding: 0 20px; }
 :root[data-layout="touch"] .strip { width: 110px; }
+:root[data-layout="touch"] button.tag { height: 34px; padding: 0 10px; }
 :root[data-layout="touch"] .fader { width: 36px; }
 :root[data-layout="touch"] .fader .cap { width: 36px; height: 20px; margin-top: -10px; }
 :root[data-layout="touch"] .fader .rail { left: 16px; }
 :root[data-layout="touch"] .menu { font-size: 14px; }
 :root[data-layout="touch"] .menu button, :root[data-layout="touch"] .settings nav button { height: 42px; }
+:root[data-layout="touch"] .toast button, :root[data-layout="touch"] .recent > div { height: 42px; }
+:root[data-layout="touch"] .recent .btn.icon { width: 38px; height: 38px; }
+/* The box around it is higher here, and in a low window would scroll as well. */
+:root[data-layout="touch"] .recent { max-height: min(40vh, calc(100vh - 340px)); }
 :root[data-layout="touch"] .menu .head { padding: 8px 10px 3px; font-size: 11px; }
 
 :root[data-layout="side"] { --side-w: 480px; }
-:root[data-layout="side"] #app { grid-template-columns: minmax(0, 1fr) var(--side-w); grid-template-rows: var(--top-row) minmax(0, 1fr); grid-template-areas: "top top" "arrange panel"; }
+:root[data-layout="side"] #app { grid-template-columns: minmax(0, 1fr) min(var(--side-w), max(320px, calc(100vw - 480px))); grid-template-rows: var(--top-row) minmax(0, 1fr); grid-template-areas: "top top" "arrange panel"; }
 :root[data-layout="side"] #panel { grid-template-rows: var(--tabs-h) minmax(0, 1fr); border-top: 0; border-left: 1px solid var(--line); min-height: 0; min-width: 0; }
 :root[data-layout="side"] #panel-body { height: auto; min-height: 0; }
 :root[data-layout="side"] #panel-tabs .hint { display: none; }
 :root[data-layout="side"] .grip-panel { top: 0; bottom: 0; left: -3px; right: auto; width: 6px; height: auto; cursor: ew-resize; }
+:root[data-layout="side"] .editor { grid-template-rows: auto minmax(0, 1fr); }
+:root[data-layout="side"] .editor .toolbar { flex-wrap: wrap; gap: 4px 8px; min-height: 40px; padding: 3px 10px; }
+:root[data-layout="side"] .editor .toolbar .muted { flex-basis: 200px; max-height: none; }
 :root[data-layout="side"] .editor .split { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
 :root[data-layout="side"] .props { border-left: 0; border-top: 1px solid var(--line); max-height: 40%; }
 :root[data-layout="side"] #app:has(#panel.collapsed) { grid-template-columns: minmax(0, 1fr) 44px; }

@@ -18,9 +18,9 @@ crucible-midi-io = { path = "../crucible-midi-io" }
 crucible-plugin-host = { path = "../crucible-plugin-host" }
 # Writes the exported WAV files (reading is `wav.rs`). Pure Rust, Apache-2.0. Stops at 4 GB per file (T7).
 hound = "3.5"
-# MP3 and FLAC: decoded into memory when they are first needed; the file stays as it is (D-049).
-# Pure Rust, MPL-2.0. Only the two decoders are compiled in.
-symphonia = { version = "0.6", default-features = false, features = ["mp3", "flac"] }
+# MP3, FLAC, M4A (AAC, ALAC) and OGG Vorbis: decoded into memory when they are first needed; the file
+# stays as it is (D-049). Pure Rust, MPL-2.0, all of it symphonia's own. Only these are compiled in.
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "flac", "isomp4", "aac", "alac", "ogg", "vorbis"] }
 rubato = "5.1.0"
 # MP3 export (D-045, Dzyan 2026-11-28): LAME, compiled in from the C source the crate carries.
 # LGPL-3.0 (LAME itself LGPL), GPLv3-compatible; approved outside the licence list by Dzyan.
@@ -29,5 +29,7 @@ mp3lame-encoder = "0.3"
 [dev-dependencies]
 # Tests never open the machine's sound device: they get one that is not there.
 crucible-audio-io = { path = "../crucible-audio-io", features = ["stand-in"] }
+# Nor its keyboards.
+crucible-midi-io = { path = "../crucible-midi-io", features = ["stand-in"] }
 # The test instrument (D-044): cargo builds the plugin before these tests run.
 crucible-test-synth = { path = "../crucible-test-synth" }

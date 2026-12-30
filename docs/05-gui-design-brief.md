@@ -31,7 +31,7 @@ To be judged by eye at M1. Nothing here is final.
 ```
 +--------------------------------------------------------------------------------+
 | TOP BAR                                                                        |
-| [project name]   |<  >   tempo  bar.beat  time          | peak   [output device] | (gear) |
+| [project name]   |<  >  o  loop  click   tempo  bar.beat  time  | peak  [output device] | (gear) |
 +----------------+---------------------------------------------------------------+
 | TRACK HEADERS  | TIMELINE (canvas)                                             |
 | name           | ruler                                                         |
@@ -46,15 +46,22 @@ To be judged by eye at M1. Nothing here is final.
 
 Top bar contents, left to right:
 
-- Project name. Click for open, save, export. That is the whole "File menu".
-- Transport: return to start, play or stop. Record and loop join it when the engine can do them
-  (D-038: nothing is shown that does not work).
+- Project name. Click for open, the songs opened before, save, export, Show in Explorer. That is the whole
+  "File menu".
+- Transport, five buttons: return to start, play or stop, record, loop, metronome (D-065). Icons only, in the
+  accent colour when on. During the bar before a take the Record button shows the count in place of its dot. The
+  metronome's right-click menu has the loudness and "One bar before recording". In a narrow window the five are
+  32 px wide, 40 in Touch.
 - Tempo and time signature.
 - Position, in bars and in time.
 - Peak (headroom) number and clip light. Loudness, mono and reference A/B come back when built.
 - The audio output in use, its rate, and the dropout count. A gear for settings.
 
 That is the entire top bar. Anything proposed for it has to displace something.
+
+It always fits (D-062): in a narrow window the output's name gives way first, then the project's.
+The window goes down to 800 x 520, half a full HD screen. How big everything is drawn is Windows'
+display scale times Settings, Appearance, Interface size.
 
 ### Layout themes (D-028)
 
@@ -76,14 +83,38 @@ Added 2026-11-22 after testing:
 - The selected track after selecting clips is the topmost one, so copy and paste of a box
   selection lands on the same tracks again.
 - Piano roll rows are never smaller than `--piano-row` (11 px, 18 px in Touch); the wheel
-  scrolls pitch. Fitting every note made rows 4.7 px tall on a laptop panel, too small to hit.
+  scrolls pitch, Ctrl+wheel over the keys makes the rows taller (to 28 px). Fitting every note made rows
+  4.7 px tall on a laptop panel, too small to hit.
 - Effects (2026-11-23): mixer slots show each track's effects; click to edit, right-click to
   bypass, move or remove, "+ effect" to add. The editor is drawn from the engine's parameter table
   (`fx.kinds`): numbers drag up and down (Shift for fine, double-click for the default, click to
   type), options are segmented buttons. One command per change, on release, like every drag.
-- Audio comes in by dropping files on the window (the track under the pointer, at the snapped
-  beat), or Ctrl+I / the right-click menus with a path. A file never lands on top of audio
-  already there; it gets its own new track.
+- Audio and MIDI files come in by dropping them on the window (the track under the pointer, at the snapped
+  beat), or Ctrl+I / the menus with the system's picker. A file never lands on top of clips
+  already there; it gets its own new track. A MIDI file with several parts makes a track for each.
+
+Added 2026-12-29 (D-064 to D-067):
+- **Piano roll:** the timeline's gestures, for notes. Drag on empty space selects, click selects, Shift adds, Ctrl
+  toggles, drag moves, Ctrl+drag copies, the right end changes the length, a stem the velocity; a double-click
+  writes or deletes a note. Wheel: pitch; with Shift, time; with Ctrl, zoom. A finger on empty space moves the
+  view.
+- **Whoever has the keys is seen:** a 2 px accent line along the top of the piano roll while Del, Ctrl+C and the
+  arrows mean notes, and the selected notes white. When the timeline has them the notes are only outlined.
+  Nothing else on the screen says it, and nothing moves.
+- **The piano roll in a small panel:** at its smallest (120 px) five rows, ruler and scroll bar are left and the
+  velocities go; in the Side layout the clip's name gets shorter first, then goes. The panel never grows with
+  what it holds: a long tip beside the tabs made the whole page wider than a small window.
+- **The loop** is a band along the ruler's upper 12 px: accent colour when on, grey when off, pale while a take
+  runs. Drag an end or the middle; a plain click there still moves the playhead. Below it the ruler and the
+  song's end tab work as before. Nothing is drawn over the tracks. While a loop that fits the view plays, the
+  view stands still, in the piano roll too.
+- **Clips over each other:** the selected ones are drawn on top, muted ones at the bottom, in between as they
+  were made; a click takes what is seen. Right-click lists what else lies there ("Also here") and offers "Keep
+  only this one". Shift+M mutes the selected clips, M alone the track. "both sound" stands beside a name only
+  where there is room for all of it, and the strip of a clip that lies over another is solid.
+- **Messages:** 3 s, or 6 s for an error or more than 100 characters. A message may have one button (after an
+  export: Show in Explorer). It then stays 10 s, and only the button takes a click: the rest of an ordinary
+  message lets it through.
 
 ## Visual direction
 

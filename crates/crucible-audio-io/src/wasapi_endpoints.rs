@@ -15,7 +15,7 @@
 // audio system, so Windows has no record of it.
 
 use crate::Endpoint;
-use crate::wasapi_exclusive::{explain, on_com_thread};
+use crate::wasapi_exclusive::{ask_windows, devices, explain};
 use crucible_diagnostics::DawError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,29 +23,41 @@ use std::sync::mpsc;
 use wasapi::{DeviceEnumerator, DeviceEventCallbacks, Direction, SessionState};
 
 pub fn list() -> Result<Vec<Endpoint>, DawError> {
-    on_com_thread(|| {
+    ask_windows(|| {
         let enumerator = DeviceEnumerator::new().map_err(|e| explain(&e))?;
         let me = std::process::id();
         let mut out = Vec::new();
         for (direction, input) in [(Direction::Render, false), (Direction::Capture, true)] {
             let default = enumerator.get_default_device(direction).ok().and_then(|d| d.get_id().ok());
-            let collection = enumerator.get_device_collection(direction).map_err(|e| explain(&e))?;
-            for i in 0..collection.get_nbr_devices().map_err(|e| explain(&e))? {
-                let Ok(device) = collection.get_device_at_index(i) else { continue };
+            let (all, names) = devices(&enumerator, direction)?;
+            for (device, name) in all.iter().zip(names) {
+                let volume = crate::windows_volume::of(device);
                 // The format Windows runs the device at for shared use (Sound settings, Advanced).
                 let format = device.get_device_format().ok();
                 out.push(Endpoint {
-                    name: device.get_friendlyname().unwrap_or_else(|_| "<unnamed device>".to_string()),
+                    name,
                     input,
                     default: default.is_some() && device.get_id().ok() == default,
                     rate: format.as_ref().map(|f| f.get_samplespersec()),
                     channels: format.as_ref().map(|f| f.get_nchannels()),
                     bits: format.as_ref().map(|f| f.get_validbitspersample()),
-                    used_by: users(&device, me),
+                    muted: volume.map(|v| v.muted),
+                    volume: volume.map(|v| v.level),
+                    used_by: users(device, me),
                 });
             }
         }
         Ok(out)
+    })
+}
+
+/// The name of the default output, as `list` gives it.
+pub fn default_output() -> Result<Option<String>, DawError> {
+    ask_windows(|| {
+        let enumerator = DeviceEnumerator::new().map_err(|e| explain(&e))?;
+        let (all, names) = devices(&enumerator, Direction::Render)?;
+        let id = enumerator.get_default_device(Direction::Render).ok().and_then(|d| d.get_id().ok());
+        Ok(all.iter().position(|d| id.is_some() && d.get_id().ok() == id).map(|i| names[i].clone()))
     })
 }
 

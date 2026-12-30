@@ -2,8 +2,12 @@
 // meters come from asking `transport.status` twenty times a second while playing. Between two
 // answers the playhead is carried forward by the screen's clock, so it moves every frame without
 // a command per frame.
-import { exec } from './engine'
-import { ask, changed, note, onProject, run, songEnd, state, toast } from './store'
+import { devices, lostOutput, refreshDevices } from './devices'
+import { exportRuns, useDefaultOutput } from './dialogs'
+import { atWork, exec } from './engine'
+import { apart, wrapped, type Stretch } from './looping'
+import { ask, changed, note, onProject, projectNo, run, songEnd, state, toast } from './store'
+import { overlapWords } from './takes'
 
 /** What the transport shows. View state only: the engine holds the truth. */
 export const tp = {
@@ -22,15 +26,23 @@ export const tp = {
   /** A take is being recorded (D-047): where it began, in beats, the keys pressed so far, and
    *  the notes so far by track as [pitch, start beat, length in beats, velocity]. */
   recording: null as { from: number; notes: number; tracks: Map<number, number[][]> } | null,
+  /** Where the song that plays turns back, in beats: the loop, if it is on and the song is not beyond it. */
+  looping: null as Stretch | null,
+  /** The bar before a take (Q31): how many beats it has, and when it is over, by `performance.now`. */
+  counting: null as { beats: number; ends: number } | null,
 }
 
 type Status = {
-  playing: boolean; beat: number; dropouts: number; problems: string[]; stopped_because?: string | null; ended?: boolean
+  playing: boolean; beat: number; dropouts: number; problems: string[]; stopped_because?: string | null; asked?: boolean; ended?: boolean
   peak: [number | null, number | null]
   tracks: { id: number; peak: [number | null, number | null] }[]
   recording?: { from_beat: number; notes: number; tracks?: { id: number; notes: number[][] }[] } | null
+  loop?: Stretch | null; count_in?: CountIn | null
   device: { buffer_frames: number; buffer_ms: number; device: string; sample_rate: number; format: string }; driver: string; notes: string[]
 }
+
+type CountIn = { beats: number; beats_left: number; seconds_left: number }
+const counted = (c?: CountIn | null) => (c ? { beats: c.beats, ends: performance.now() + c.seconds_left * 1000 } : null)
 
 const POLL_MS = 50
 /** The device in use while playing, for the top bar. */
@@ -39,7 +51,40 @@ export let device: (Status['device'] & { driver: string }) | null = null
 let anchorBeat = 0, anchorAt = 0
 /** Where this module last put the playhead. If tp.pos differs, the user moved it: seek. */
 let expected = 0
-let seeking = 0, polling = false
+/** Goes up with every jump and with every other loop: an answer asked for before that is old news. */
+let seeking = 0
+let polling = false
+/** Where the playhead is by the screen's clock: it stands while a bar is counted in, and turns back at
+ *  the loop's end. From beyond the loop it goes on. */
+function shownAt(now: number): number {
+  const from = tp.counting ? Math.max(anchorAt, tp.counting.ends) : anchorAt
+  const beat = anchorBeat + Math.max(0, now - from) / 1000 * state.project.tempo_bpm / 60
+  return tp.looping && anchorBeat < tp.looping.end ? wrapped(beat, tp.looping) : beat
+}
+/** The song turns by this loop from now on, or not at all. The playhead goes on from where the old one has it: reckoned
+ *  from a place before the last turn, it would be shown on the wrong side of that. */
+function turnBy(l: Stretch | null) {
+  const now = performance.now()
+  anchorBeat = shownAt(now)
+  anchorAt = now
+  tp.looping = l
+}
+/** The person has set or switched the loop, or Record rests it; `place`: where the engine says the song is, and the loop
+ *  it will turn back in. Until 2026-12-29 the playhead heard of it with the next answer only: switched off just before
+ *  its end, the loop flashed it back to the start. */
+export function loopChanged(place?: { beat?: number; loop?: Stretch | null }) {
+  if (!tp.playing) return
+  seeking++
+  turnBy(place?.loop ?? null)
+  // The engine is ahead of the screen by a few milliseconds: it may have turned back already, or gone past the end.
+  if (typeof place?.beat === 'number' && Math.abs(place.beat - anchorBeat) > 0.25) anchorBeat = place.beat
+}
+/** Nothing plays any more. */
+function still() {
+  tp.playing = false
+  tp.recording = tp.looping = tp.counting = null
+  device = null
+}
 /** What playback has to do without (files gone or changed), as told since Play. */
 const told = new Set<string>()
 /** Peaks from the last answer, waiting to be shown: track id (0 = master) to linear left, right. */
@@ -70,11 +115,9 @@ const beatArg = (b: number) => +Math.max(0, b).toFixed(8)
 
 // Another project: it stops the old one's sound, and starts at its beginning.
 onProject(() => {
-  tp.playing = false
-  tp.recording = null
+  still()
   tp.pos = expected = 0
   tp.dropouts = 0
-  device = null
   jumpTo = null
   resetPeak()
 })
@@ -84,7 +127,11 @@ onProject(() => {
 // then a quick Stop sent Play twice, as nothing was playing yet, and the song went on.
 const presses: ('play' | 'record')[] = []
 let acting: Promise<void> | null = null
-export function press(what: 'play' | 'record'): Promise<void> {
+/** Whether a press of Play, Stop or Record is still on its way. */
+export const pressing = () => acting !== null
+export async function press(what: 'play' | 'record'): Promise<void> {
+  // Space in a plugin's window. It would wait for the export, and the song would start by itself after it.
+  if (exportRuns()) return
   if (presses.at(-1) === what) presses.pop()
   else presses.push(what)
   return acting ??= (async () => {
@@ -107,20 +154,46 @@ export async function stopNow() {
 /** Stop. A take being recorded becomes a clip, and the person is told what was kept. */
 async function stop() {
   const was = tp.recording
-  tp.playing = false
-  tp.recording = null
-  device = null
+  still()
   changed()
+  // An instrument that loads has the engine and the window's own thread, so no Stop gets through before it
+  // is there, and the song plays on. Until 2026-12-29 nothing said so, and a second press started it again.
+  let waited = false
+  const late = setTimeout(() => {
+    if (atWork === 'transport.stop') return // it is through: the device takes its time
+    waited = true
+    toast('info', 'The song stops in a moment', 'Crucible is still busy, with an instrument that loads for example. The song stops as soon as that is done.')
+  }, 500)
   const r = await run('transport.stop', { quiet: !was })
+  clearTimeout(late)
+  if (waited) presses.length = 0
+  // Refused, or a bug on the way: the song may play on. Until 2026-12-28 Space then meant Play, which
+  // is refused during a take, and nothing in the window could end it.
+  if (!r.at(-1)?.ok) return pickUp()
   const kept = r.at(-1)?.data?.recorded
-  if (was && r.at(-1)?.ok) toast('info', kept?.clips?.length ? 'Recorded' : 'Nothing recorded', (r.at(-1)?.text ?? '').split('\n').filter((l) => !l.startsWith('Stopped at')).join(' '))
+  // (Nothing is said of a take that was still being counted in: the engine leaves `recorded` out.)
+  if (!was || !kept) return
+  const said = (r.at(-1)!.text ?? '').split('\n').filter((l) => !l.startsWith('Stopped at')).join(' ')
+  const over = overlapWords((kept.clips ?? []).map((k: { clip: number }) => k.clip))
+  toast('info', kept.clips?.length ? 'Recorded' : 'Nothing recorded', over ? `${said.replace(/\.$/, '')}. ${over}` : said)
 }
 
 /** Record while the song plays (D-047): take what the keyboards play from here on. Pressed again,
  *  or Stop: the take becomes a clip. */
 async function record() {
   const r = await run('transport.record')
-  if (r.at(-1)?.ok && tp.playing) { tp.recording = { from: r.at(-1)!.data?.from_beat ?? tp.pos, notes: 0, tracks: new Map() }; changed() }
+  if (r.at(-1)?.ok) sayNotRecorded()
+  if (r.at(-1)?.ok && tp.playing) { tp.recording = { from: r.at(-1)!.data?.from_beat ?? tp.pos, notes: 0, tracks: new Map() }; loopChanged({ beat: r.at(-1)!.data?.from_beat }); changed() }
+}
+
+/** Record is lit and somebody plays the guitar: until 2026-12-28 nothing said that it is not kept. Said
+ *  once for the same tracks: who records one take of the keyboard after the other knows it by then. */
+let toldOf = ''
+function sayNotRecorded() {
+  const heard = state.project.tracks.filter((t) => t.sound_in?.length), these = `${projectNo}: ${heard.map((t) => t.id)}`
+  if (these === toldOf) return
+  toldOf = these
+  if (heard.length) toast('error', 'The input is heard, but not recorded', `Recording a guitar or a microphone is not built yet (${heard.map((t) => t.name).join(', ')}). Record keeps what the MIDI keyboards play.`)
 }
 
 /** Play from the playhead; `record`: and take what the keyboards play (D-047). */
@@ -129,12 +202,20 @@ async function start(record: boolean) {
   // starts where the playhead is: past the end is where a new part goes.
   // (It stops on a whole sample, which can be a hair before the end.)
   const end = songEnd(), sample = state.project.tempo_bpm / (60 * state.project.sample_rate)
-  const at = tp.pos, from = !record && end > 0 && at >= end - 2 * sample ? 0 : at
-  const r = await run(`transport.${record ? 'record' : 'play'} --from ${beatArg(from)}`)
-  const reply = r.at(-1)
-  if (!reply?.ok) return
+  // In a loop that is on, past the end is a place like any other.
+  const at = tp.pos, l = state.loop, looped = !!l?.on && at >= l.start && at < l.end
+  const from = !record && !looped && end > 0 && at >= end - 2 * sample ? 0 : at
+  const lost = lostOutput(), line = `transport.${record ? 'record' : 'play'} --from ${beatArg(from)}`
+  let reply = (await run(line, { handles: lost ? ['E2002'] : [] })).at(-1)
+  if (lost && reply?.code === 'E2002') {
+    if (!(await useDefaultOutput(lost))) return
+    reply = (await run(line)).at(-1)
+  }
+  if (!reply?.ok) return pickUp() // it may be playing after all
+  if (record) sayNotRecorded()
   tp.playing = true
   tp.recording = record ? { from, notes: 0, tracks: new Map() } : null
+  tp.counting = counted(reply.data?.count_in)
   resetPeak()
   tp.dropouts = 0
   told.clear()
@@ -149,6 +230,8 @@ async function start(record: boolean) {
   changed()
   loop.start()
   void poll()
+  // Windows may have the output muted since the list was made: the top bar says so.
+  if (devices?.outputs.some((o) => 'muted' in o)) void refreshDevices(devices.probed)
 }
 
 /** Jump there: one command on its way at a time, and the newest place wins, however fast the
@@ -173,6 +256,8 @@ export async function pickUp() {
   if (!d?.playing || tp.playing) return
   tp.playing = true
   tp.recording = d.recording ? { from: d.recording.from_beat, notes: d.recording.notes, tracks: new Map() } : null
+  tp.looping = d.loop ?? null
+  tp.counting = counted(d.count_in)
   anchorBeat = expected = tp.pos = d.beat
   anchorAt = performance.now()
   changed()
@@ -193,22 +278,28 @@ async function poll() {
       if (!d?.playing) {
         // The engine stopped by itself: the song ended (D-043, no message for that), another
         // project was opened, or the device went away.
-        tp.playing = false
-        tp.recording = null
-        device = null
+        still()
         if (d?.ended && typeof d.beat === 'number') tp.pos = expected = d.beat
-        else if (d?.stopped_because) toast('info', 'Playback stopped', d.stopped_because)
+        else if (d?.stopped_because) {
+          // Told once by the engine: in the console too, for who comes back to a stopped song.
+          note('Playback stopped', d.stopped_because)
+          toast(d.asked ? 'info' : 'error', 'Playback stopped', d.stopped_because)
+        }
         changed()
         break
       }
       if (asked === seeking && !jumping) {
+        // The loop first: by one that is gone since, the playhead would turn back once more.
+        turnBy(d.loop ?? null)
         // Follow the audio clock gently: a hard jump only when far off (a seek, a stall).
-        const now = performance.now()
-        const shown = anchorBeat + ((now - anchorAt) / 1000) * state.project.tempo_bpm / 60
-        const off = d.beat - shown
+        // Around a loop's turn "far" is the shorter way, over its end.
+        const now = performance.now(), l = tp.looping
+        const shown = shownAt(now), off = apart(d.beat, shown, l)
         anchorBeat = Math.abs(off) > 0.25 ? d.beat : shown + off * 0.15
+        if (l && anchorBeat !== d.beat && shown >= l.start && shown < l.end) anchorBeat = Math.max(l.start, wrapped(anchorBeat, l))
         anchorAt = now
       }
+      tp.counting = counted(d.count_in)
       fresh.set(0, [lin(d.peak[0]), lin(d.peak[1])])
       const db = Math.max(d.peak[0] ?? -Infinity, d.peak[1] ?? -Infinity)
       if (Number.isFinite(db)) {
@@ -220,7 +311,8 @@ async function poll() {
       // rebuild on every dropout made the faders jump and swallowed clicks (found 2026-11-25).
       tp.dropouts = d.dropouts
       const rec = d.recording ? { from: d.recording.from_beat, notes: d.recording.notes, tracks: new Map((d.recording.tracks ?? []).map((t) => [t.id, t.notes] as [number, number[][]])) } : null
-      if ((rec === null) !== (tp.recording === null)) { tp.recording = rec; changed() } else if (rec && tp.recording) { tp.recording.notes = rec.notes; tp.recording.tracks = rec.tracks }
+      // (Asked before Record was pressed, it would put its light out for a moment.)
+      if ((rec === null) !== (tp.recording === null)) { if (asked === seeking) { tp.recording = rec; changed() } } else if (rec && tp.recording) { tp.recording.notes = rec.notes; tp.recording.tracks = rec.tracks }
       if (!device) {
         device = { ...d.device, driver: d.driver }
         changed()
@@ -249,7 +341,7 @@ export function advance(dt: number) {
       anchorAt = performance.now()
       void jump(to)
     } else {
-      tp.pos = anchorBeat + ((performance.now() - anchorAt) / 1000) * state.project.tempo_bpm / 60
+      tp.pos = shownAt(performance.now())
     }
     expected = tp.pos
   }

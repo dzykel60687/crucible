@@ -14,6 +14,7 @@
 // macOS: CoreAudio input. Linux: ALSA / PipeWire / JACK input. Nothing here is OS code.
 
 use crate::convert::{DeviceSampleFormat, read_interleaved};
+use crate::patience;
 use crucible_diagnostics::{Code, DawError};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
@@ -39,7 +40,7 @@ pub struct Capture {
     tail: AtomicUsize,
     /// The device's input channels, interleaved in the queue. 0 until the input is open.
     channels: AtomicUsize,
-    /// The most frames the input has delivered at once (in steps of at most 2,048).
+    /// The most frames the input has delivered at once, however many pushes that took.
     period: AtomicUsize,
     /// Input and output run in one driver call on one clock (ASIO).
     together: AtomicBool,
@@ -50,7 +51,12 @@ pub struct Capture {
     /// Loudest sample per input channel since last read (f32 bits of the absolute value), for the
     /// input meter.
     peaks: Vec<AtomicU32>,
+    /// Pushes with something louder in them than `PLAYED`.
+    played: AtomicU64,
 }
+
+/// Louder than this somebody plays or speaks: -40 dBFS, well above an input's own noise.
+const PLAYED: f32 = 0.01;
 
 impl std::fmt::Debug for Capture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,6 +89,7 @@ impl Capture {
             lost: AtomicU64::new(0),
             gone: AtomicBool::new(false),
             peaks: (0..MAX_CHANNELS).map(|_| AtomicU32::new(0)).collect(),
+            played: AtomicU64::new(0),
         })
     }
 
@@ -116,6 +123,11 @@ impl Capture {
     /// The input's largest delivery so far, in frames.
     pub fn period(&self) -> usize {
         self.period.load(Relaxed)
+    }
+
+    /// Moves while somebody plays or speaks into an input.
+    pub fn played(&self) -> u64 {
+        self.played.load(Relaxed)
     }
 
     /// Samples lost because the reader was not taking them.
@@ -164,8 +176,15 @@ impl Capture {
     }
 
     /// The stream has ended: nothing more comes.
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.channels.store(0, Release);
+    }
+
+    /// Writer only: the driver brings `frames` at once, which come in one or more pushes. Until
+    /// 2026-12-28 each push counted as a delivery of its own, and with a driver buffer of more than
+    /// 4,096 frames the reader took most of it for a pile-up and threw it away.
+    pub fn delivered(&self, frames: usize) {
+        self.period.fetch_max(frames, Relaxed);
     }
 
     /// Writer only (the input stream, or a test standing in for one): `x` holds whole frames of
@@ -182,22 +201,49 @@ impl Capture {
         if n < x.len() {
             self.lost.fetch_add((x.len() - n) as u64, Relaxed);
         }
+        let mut played = false;
         for (c, p) in self.peaks.iter().enumerate().take(ch) {
             let loudest = x.iter().skip(c).step_by(ch).fold(0.0f32, |m, v| m.max(v.abs()));
             p.fetch_max(loudest.to_bits(), Relaxed);
+            played |= loudest > PLAYED;
         }
+        self.played.fetch_add(u64::from(played), Relaxed);
+    }
+}
+
+/// One try at opening the inputs, and its hold on the queue. The queue is for whoever opens: when a
+/// driver takes too long, the next kind of driver gets it, and this try, should it come back after all,
+/// leaves it alone. Until 2026-12-28 a late ASIO driver opened its inputs over the ones that were heard,
+/// and closed them as it went: the track was silent, and nothing said so.
+#[derive(Clone)]
+pub(crate) struct Turn {
+    pub(crate) capture: Arc<Capture>,
+    /// Nobody waits for this try any more, or its stream has been let go.
+    pub(crate) stop: Arc<AtomicBool>,
+}
+
+impl Turn {
+    pub(crate) fn open_as(&self, channels: usize, together: bool) -> Result<(), DawError> {
+        patience::wanted(&self.stop)?;
+        self.capture.open_as(channels, together);
+        Ok(())
+    }
+
+    /// The queue, for as long as it is this try's. Real-time safe.
+    fn queue(&self) -> Option<&Capture> {
+        (!self.stop.load(Relaxed)).then_some(&*self.capture)
     }
 }
 
 /// A running input stream. Dropping it ends the stream and tells the queue.
 pub(crate) struct InputStream {
     _stream: cpal::Stream,
-    capture: Arc<Capture>,
+    turn: Turn,
 }
 
 impl Drop for InputStream {
     fn drop(&mut self) {
-        self.capture.close();
+        self.turn.queue().inspect(|c| c.close());
     }
 }
 
@@ -207,21 +253,30 @@ pub(crate) fn goes_on(kind: cpal::ErrorKind) -> bool {
     matches!(kind, cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged)
 }
 
-/// Open `device`'s inputs at `rate` and start writing them into `capture`. `together`: the
+/// Why an input would not open, with its code. Windows answers "access denied" (0x80070005,
+/// -2147024891 as cpal prints it) while its privacy switch keeps programs from the microphone, which
+/// covers every input; cpal has no word of its own for that on Windows.
+fn refused(name: &str, what: &str, e: &cpal::Error) -> DawError {
+    let raw = e.to_string();
+    let denied = e.kind() == cpal::ErrorKind::PermissionDenied || raw.contains("-2147024891") || raw.to_ascii_lowercase().contains("80070005");
+    let code = match e.kind() {
+        _ if denied => Code::MicrophoneBlocked,
+        cpal::ErrorKind::DeviceBusy => Code::DeviceInUse,
+        cpal::ErrorKind::UnsupportedConfig => Code::FormatNotSupported,
+        cpal::ErrorKind::DeviceNotAvailable => Code::DeviceNotFound,
+        _ => Code::StreamStartFailed,
+    };
+    let how = if denied { "Windows does not let desktop programs use the microphone, and no other input either. Settings, Privacy & security, Microphone: turn on 'Microphone access' and 'Let desktop apps access your microphone'. " } else { "" };
+    DawError::new(code, format!("{how}Input of {name} ({what}): {raw}"))
+}
+
+/// Open `device`'s inputs at `rate` and start writing them into `turn`'s queue. `together`: the
 /// output is the same ASIO driver, opened right after this, so this callback runs first in each
 /// driver call. Call on the thread that keeps the stream.
-pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: Option<u32>, capture: &Arc<Capture>, together: bool) -> Result<(InputStream, InputInfo), DawError> {
+pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: Option<u32>, turn: Turn, together: bool) -> Result<(InputStream, InputInfo), DawError> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let name = device.description().map(|x| x.name().to_string()).unwrap_or_default();
-    let driver_err = |e: cpal::Error| {
-        let code = match e.kind() {
-            cpal::ErrorKind::DeviceBusy => Code::DeviceInUse,
-            cpal::ErrorKind::UnsupportedConfig => Code::FormatNotSupported,
-            cpal::ErrorKind::DeviceNotAvailable => Code::DeviceNotFound,
-            _ => Code::StreamStartFailed,
-        };
-        DawError::new(code, format!("input of {name} ({what}): {e}"))
-    };
+    let driver_err = |e: cpal::Error| refused(&name, what, &e);
     const ORDER: [(cpal::SampleFormat, DeviceSampleFormat); 5] = [
         (cpal::SampleFormat::F32, DeviceSampleFormat::F32),
         (cpal::SampleFormat::I32, DeviceSampleFormat::I32),
@@ -256,8 +311,12 @@ pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: O
     let bps = fmt.bytes_per_sample();
     let mut scratch = vec![0.0f32; STEP * ch];
     let mut marked = false;
-    let (cap, end) = (capture.clone(), capture.clone());
-    capture.open_as(ch, together);
+    let (into, end) = (turn.clone(), turn.clone());
+    turn.open_as(ch, together)?;
+    let shut = |e: cpal::Error| {
+        turn.queue().inspect(|c| c.close());
+        driver_err(e)
+    };
     let stream = device
         .build_input_stream_raw(
             config,
@@ -267,8 +326,10 @@ pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: O
                     crucible_diagnostics::mark_realtime_thread();
                     marked = true;
                 }
+                let Some(cap) = into.queue() else { return };
                 let bytes = data.bytes();
                 let frames = bytes.len() / (ch * bps);
+                cap.delivered(frames);
                 for chunk in bytes[..frames * ch * bps].chunks(STEP * ch * bps) {
                     let n = chunk.len() / (ch * bps);
                     let s = &mut scratch[..n * ch];
@@ -280,25 +341,19 @@ pub(crate) fn open_input(device: &cpal::Device, what: &str, rate: u32, buffer: O
                 // After an overrun the reader sees the queue run short and says so. The end of the
                 // stream is noted here; with ASIO the output's own error path reports it too.
                 if !goes_on(e.kind()) {
-                    end.lose();
+                    end.queue().inspect(|c| c.lose());
                 }
             },
             None,
         )
-        .map_err(|e| {
-            capture.close();
-            driver_err(e)
-        })?;
-    stream.play().map_err(|e| {
-        capture.close();
-        driver_err(e)
-    })?;
+        .map_err(shut)?;
+    stream.play().map_err(shut)?;
     #[cfg(all(windows, feature = "asio"))]
     let names = if what == "asio" { crate::asio_names::input_names(ch) } else { Vec::new() };
     #[cfg(not(all(windows, feature = "asio")))]
     let names = Vec::new();
     Ok((
-        InputStream { _stream: stream, capture: capture.clone() },
+        InputStream { _stream: stream, turn },
         InputInfo { device: name, channels: ch as u16, format: fmt.label().to_string(), driver: what.to_string(), names },
     ))
 }
@@ -320,6 +375,15 @@ mod tests {
         assert_eq!(c.frames_ready(), 0);
         assert_eq!(c.take_peaks(), vec![0.5, 0.6]);
         assert_eq!(c.take_peaks(), vec![0.0, 0.0], "peaks start again once read");
+    }
+
+    #[test]
+    fn a_blocked_microphone_is_said_with_the_way_out() {
+        let blocked = refused("Microphone (USB)", "shared", &cpal::Error::with_message(cpal::ErrorKind::BackendError, "Access is denied. (os error -2147024891)"));
+        assert_eq!(blocked.code, Code::MicrophoneBlocked);
+        assert!(blocked.message.contains("Privacy & security") && blocked.message.contains("-2147024891"), "{blocked}");
+        let other = refused("Microphone (USB)", "shared", &cpal::Error::with_message(cpal::ErrorKind::BackendError, "something else"));
+        assert!(other.code == Code::StreamStartFailed && !other.message.contains("Privacy"), "{other}");
     }
 
     #[test]

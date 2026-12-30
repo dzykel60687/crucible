@@ -59,9 +59,47 @@ A coding session has no ears, no eyes on a plugin window, and no licensed plugin
   the computer is used. `--seed N --minutes M` chooses the same acts again, or makes it longer;
   what they find on the screen can differ, so the log of what was done tells a run. When something
   breaks it keeps the log and the list of what was done in `target/gui-chaos-<seed>.log`.
+  `--slow` adds a slow PC: answers late and in another order, and one command in 200 refused.
+  `--bad-plugin` adds an instrument that is slow, refuses, resizes its window or calls the host all the
+  time, as the seed says or as given: `--bad-plugin "storm getState:slow=300"`.
+- The parts the window depends on, ended one after the other: `node tools/gui-kill.ts` (the page's
+  process, the graphics process, the browser, a page that hangs, a bug in a command; and the start:
+  one window per person, also while the first one hangs or is still opening a song, and where it was
+  the last time). Three minutes.
+- The window in other hands: `node tools/gui-hands.ts` (five keyboards, a mouse's wheel as Windows
+  sends it, a touchpad, a finger, the keyboard alone, a contrast theme, another screen, answers that
+  are rare). Two minutes.
+- A big song and a long day: `node tools/gui-big.ts` (300 tracks and 5,000 clips against 10 and 200,
+  with time budgets; everything that opens and closes 400 times, after which nothing may have grown).
+- The program ends, whatever a plugin does while it is taken down: `node tools/gui-exit.ts`, seven
+  faults, the real window closed and the project opened again after each (about three minutes).
+- Windows' own file windows: `node tools/gui-files.ts` (awkward names, several files at once, a file that is
+  there already, a drive that goes away, the program killed in a song without a name). About a minute.
+- A song's life: `node tools/gui-life.ts` (never saved, a crash, brought back, its folder renamed, its file
+  damaged or read-only, an earlier version, out of a ZIP, copied with its recordings, double-clicks).
+  About two minutes.
+- All `tools/gui-*.ts` run out of sight, on a desktop of their own, and 60 dB down; `--show` and `--sound`
+  bring both back. Not two `gui-test.ts` at once, and nothing big beside it: it measures dropouts.
+  Explorer would open on the person's own desktop, so what "Show in Explorer" would mark is only written
+  down (`CRUCIBLE_TEST_SHOW`).
+- Plugins that behave badly (2026-12-28): `faults.rs` in `crucible-engine` and in `crucible-plugin-host`,
+  part of `cargo test`. The test instrument goes wrong as a file beside it says, and what ends or hangs
+  a program happens in a child of the test program. `CRUCIBLE_FAULT=setState` runs only those rows of the
+  engine's table. Windows open on a hidden desktop.
 - The engine under random commands: `chaos.rs`, part of `cargo test` (`CRUCIBLE_CHAOS=<runs>` for more,
-  `<from>-<to>` for some of the seeds).
-  The tests never open a sound device (`stand_in.rs` plays its part).
+  `<from>-<to>` for some of the seeds). With the same variable: `oracle.rs`, where random songs must
+  sound, sample by sample, as a second mixer says, and edits must change only what they should; and
+  `fuzz.rs`, damaged files and garbled commands. A failure names its seed.
+  The tests never open a sound device (`stand_in.rs` plays its part), nor a MIDI keyboard.
+- Drivers and keyboards that misbehave (2026-12-28). The two stand-ins (`crucible-audio-io` and
+  `crucible-midi-io`, `stand_in.rs`) take a list of faults (`Manners`) or make one from a seed: buffers
+  of 0 to 8,192 frames, in bursts, late, at the wrong pace; a driver that opens one time in three,
+  hangs in opening or stopping, falls silent or dies; inputs on another clock, one or 18 of them;
+  keyboards that vanish, come back under the same id, are held by another program, or flood. Each
+  fault alone is a test in `crates/crucible-engine/src/play/manners.rs`; all of them together run in
+  `chaos.rs`. The waits are the real ones: tests put the engine's clock forward (`Again::ahead`).
+- Which ASIO driver and which input belong to an output, on some sixteen machines by the names of
+  their devices: `crates/crucible-audio-io/tests/machines.txt`. A new machine is one more block.
 
 **Needs Dzyan:**
 

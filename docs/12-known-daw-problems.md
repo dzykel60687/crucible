@@ -42,7 +42,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** drivers round, clamp or ignore the requested size. WASAPI exclusive mode rejects unaligned sizes. ASIO drivers publish minimum, maximum, preferred and granularity, and some only work at their preferred size. Shared mode picks its own period.
 - **Evidence:** Microsoft documents the re-initialise steps for `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` ([IAudioClient::Initialize](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)). JUCE loops on that error, and forces the preferred size for drivers "which crash if you make dynamic changes to the buffer size" ([juce_WASAPI_windows.cpp](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_devices/native/juce_WASAPI_windows.cpp), [juce_ASIO_windows.cpp](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_devices/native/juce_ASIO_windows.cpp)). Ardour builds its size list from minimum, maximum and granularity ([portaudio_io.cc](https://github.com/Ardour/ardour/blob/master/libs/backends/portaudio/portaudio_io.cc)). A default buffer under pipewire-alsa gives constant xruns ([cpal #1390](https://github.com/RustAudio/cpal/issues/1390)).
 - **What they do:** request, read back the granted size, and use the granted size everywhere.
-- **Crucible:** the alignment retry is already in `crucible-audio-io/src/wasapi_exclusive.rs` (checked). M2 rule: the engine only uses the granted frame count. ASIO step: size list from granularity, default to the driver's preferred size.
+- **Crucible:** the alignment retry is already in `crucible-audio-io/src/wasapi_exclusive.rs` (checked). M2 rule: the engine only uses the granted frame count. ASIO step: size list from granularity, default to the driver's preferred size. **2026-12-28:** a request that comes in several calls counts as one only if the calls follow each other sooner than half their own sound lasts; before, small buffers (64 frames at 96 kHz) made the queue grow to 1.35 s (`Burst` in `play.rs`).
 - **Severity:** Med.
 
 ### A3. ASIO driver quirks
@@ -50,7 +50,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** one ASIO driver per process; input and output must be the same device. Drivers ask the host to reset when the user changes their panel. Some report success from init while failing. Some only work if called in the order Cubase uses. ASIO timestamps can step backwards. A driver can stay listed after its hardware is unplugged.
 - **Evidence:** JUCE notes a Denon driver that returns true from init on failure, copies Cubase's call order because "some devices fail if we don't", debounces reset requests with a timer, and states ASIO cannot use different devices for input and output ([juce_ASIO_windows.cpp](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_devices/native/juce_ASIO_windows.cpp)). A second stream fails because the driver is already loaded ([cpal #1356](https://github.com/RustAudio/cpal/issues/1356)). Focusrite's `systemTime` steps back and derived time overflows after about ten minutes ([cpal #1393](https://github.com/RustAudio/cpal/issues/1393), [#1370](https://github.com/RustAudio/cpal/issues/1370)). An unplugged Focusrite stays selectable ([Audacity #11981](https://github.com/audacity/audacity/issues/11981)).
 - **What they do:** one owner object per driver; duplex in one open; reset, resync and buffer-size messages schedule a full close and reopen on a normal thread after a short delay; driver time is never trusted to be monotonic.
-- **Crucible:** at the ASIO step (D-035): one `AudioBackend` owns the driver; duplex only; reset requests become an engine event; time is clamped so it never runs backwards; a watchdog raises a coded error if no callback arrives within a few periods of start.
+- **Crucible:** at the ASIO step (D-035): one `AudioBackend` owns the driver; duplex only; reset requests become an engine event; time is clamped so it never runs backwards; a watchdog raises a coded error if no callback arrives within a few periods of start. **2026-12-28, built:** drivers are listed from the registry and none is loaded for it; opening one stops at the one that is wanted; "System default" uses an ASIO driver only if it is that device's; one that opens and does not ask for sound within 2 s is an error (E2021) and the next kind of driver is tried; one that stops asking for a second stops the song with the reason; one that has asked and waits for an instrument is not dead: the instrument is named after a second, and only after ten given up, and the device with it; one that does not come back from a call is left alone after 3 s (5 s when an ASIO driver opens) and not asked again until it has (E2020, `patience.rs`). One that crashed Crucible while it was being opened, or hung until somebody ended it, is left alone until Exclusive is clicked in Settings, lit or not, or another device is chosen (E2023; its name is in `asio-opening.txt` meanwhile).
 - **Severity:** High on the Lynx machine. Med on the Behringer.
 
 ### A4. Exclusive-mode format negotiation
@@ -66,7 +66,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** streams die mid-session. Some APIs fail loudly, some silently switch device, some call back after stop. COM threading mistakes crash device enumeration.
 - **Evidence:** `AUDCLNT_E_DEVICE_INVALIDATED` and `AUDCLNT_E_RESOURCES_INVALIDATED` ([IAudioClient::Initialize](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)). WASAPI never reroutes a stream; it must be recreated ([cpal PR #1267](https://github.com/RustAudio/cpal/pull/1267)). macOS input silently falls back to the default device ([cpal #704](https://github.com/RustAudio/cpal/issues/704)). An enumerator used across threads crashes ([cpal #1302](https://github.com/RustAudio/cpal/issues/1302)); default-device activation fails with `RPC_E_CHANGED_MODE` ([cpal #1402](https://github.com/RustAudio/cpal/issues/1402)). A callback after stop crashed JUCE ([PR #1712](https://github.com/juce-framework/JUCE/pull/1712)). Toggling microphone enhancements invalidates the stream ([JUCE #1629](https://github.com/juce-framework/JUCE/issues/1629)). JUCE listens for add, remove and default-change notifications and rescans asynchronously ([juce_WASAPI_windows.cpp](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_devices/native/juce_WASAPI_windows.cpp)).
 - **What they do:** listen for notifications; on loss stop cleanly; never switch device automatically; keep COM objects on the thread that made them; guarantee no callback after stop returns.
-- **Crucible:** partly covered (E2009 detects a dead stream). M2: an engine "device lost" state (transport stops, project untouched, banner names the device); reopen only when the same device identity returns. M6 soak test adds sleep and resume.
+- **Crucible:** partly covered (E2009 detects a dead stream). M2: an engine "device lost" state (transport stops, project untouched, banner names the device); reopen only when the same device identity returns. M6 soak test adds sleep and resume. **2026-12-28:** tried again by itself after 1, 2, 4, 8 and then every 15 s, for as long as something needs the device; one that takes longer than a second to say no, after so many times what it took, as the engine waits for it (`again.rs`, every short order of events checked); an edit is never a try. A take is in the project and its journal before the driver is asked to let go. The default output is followed by its whole name, so also from speakers to headphones on one chip.
 - **Severity:** High on the Behringer and the laptop.
 
 ### A6. Input and output on different devices drift
@@ -74,7 +74,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** two devices have two clocks. Recording from one while playing on another needs drift-tracking resampling and adds unknown latency. On WASAPI even one interface is two endpoints.
 - **Evidence:** Meadowlark's I/O design refuses non-duplex device pairs because the intermediate buffer adds "a sometimes unkowable amount of latency" ([rainout DESIGN_DOC.md](https://raw.githubusercontent.com/MeadowlarkDAW/rainout/HEAD/DESIGN_DOC.md)). JUCE refuses exclusive mode when input and output buffer sizes differ ([juce_WASAPI_windows.cpp](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_devices/native/juce_WASAPI_windows.cpp)). Ardour leaves "check drift" as a TODO ([portaudio_io.cc](https://github.com/Ardour/ardour/blob/master/libs/backends/portaudio/portaudio_io.cc)).
 - **What they do:** most refuse or warn. macOS aggregate devices correct drift in the OS.
-- **Crucible:** M2 recording: input and output on one physical device only. When two WASAPI endpoints open, check equal rate and period. Refuse a mixed pair with a coded error that says why.
+- **Crucible:** M2 recording: input and output on one physical device only. When two WASAPI endpoints open, check equal rate and period. Refuse a mixed pair with a coded error that says why. **2026-12-28:** without ASIO the input is the one on the output's own device (the name in the brackets is the same for all of a device's sockets); among several the default one, never a loopback or "Stereo Mix" while there is another. Inputs that will not open, or stop, are tried again alone, while the output plays on.
 - **Severity:** Med. The laptop invites "built-in mic in, headphones out".
 
 ### A7. Reported latency is not real latency
@@ -106,7 +106,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** Windows 11 stops guaranteeing raised timer resolution for minimized or occluded processes, and drops their Quality of Service to Low (on battery: efficient cores, low clock). MMCSS threads get "Deadline" QoS; the disk thread and a plugin's own sample-loading threads do not.
 - **Evidence:** [timeBeginPeriod remarks](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timebeginperiod), [Quality of Service](https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service). Whether ASIO or exclusive output counts as "audible" for QoS is (unverified).
 - **What they do:** event waits instead of sleeps; opt out of power throttling while audio runs (which DAWs do this is unverified).
-- **Crucible:** M2: no sleep-based timing in disk or MIDI threads. A seam function marks the process high QoS while the engine runs. Test on the laptop: battery, minimize during playback, watch the dropout counter.
+- **Crucible:** M2: no sleep-based timing in disk or MIDI threads. A seam function marks the process high QoS while the engine runs. Test on the laptop: battery, minimize during playback, watch the dropout counter. **2026-12-28, built:** while a device is open or an export runs the process is out of Windows' power throttling, and while the song plays, a take runs or an export is written the computer does not go to sleep by itself (`windows_power.rs`; both end with the process). Measured only as far as Windows gives the state back; the laptop on battery is still to be tried.
 - **Severity:** Med. High on the laptop on battery.
 
 ### A11. Power saving, USB suspend and driver latency
@@ -130,7 +130,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** other apps and system sounds go silent. Users can disallow exclusive mode per device. Microsoft advises releasing the device when not in the foreground, which a DAW cannot do mid-playback.
 - **Evidence:** [Exclusive-Mode Streams](https://learn.microsoft.com/en-us/windows/win32/coreaudio/exclusive-mode-streams).
 - **What they do:** a visible "release audio device" action; a clear message when disallowed.
-- **Crucible:** `wasapi_exclusive.rs` already knows `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED` (checked). M2: an `audio.release` command; the status bar says other apps are muted.
+- **Crucible:** `wasapi_exclusive.rs` already knows `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED` (checked). M2: an `audio.release` command; the status bar says other apps are muted. **2026-12-28, built:** the song stopped, no take, and no window of Crucible or its plugins in front for 3 s: an exclusive or ASIO device is let go, and opened again when one is in front or a key is played on a MIDI keyboard (it then stays for a minute after the last key; so it does while something above -40 dBFS comes into an open input, such as a guitar with its notes in the browser). After a song the three seconds begin when it has rung out, half a minute after its end at the latest. An export of more than three seconds lets the device go too, as it plays nothing then. A shared one stays open. In exclusive mode on a device that has no volume control of its own, a note says that Windows' volume and mute do nothing. `audio.devices` says whether Windows has an output muted, and its volume; Crucible never changes either.
 - **Severity:** Low.
 
 ---
@@ -142,7 +142,10 @@ of rediscovering them one bug report at a time.
 - **Problem:** plugins crash or hang when loaded for metadata. A crashed plugin gets rescanned on every start. Full rescans are slow.
 - **Evidence:** Ardour runs a separate scanner program, keeps a per-architecture blocklist file, and redoes a cache entry only when the plugin is newer than it ([plugin_manager.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/plugin_manager.cc), [vst3_scan.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/vst3_scan.cc)). JUCE writes the plugin's name to a "dead man's pedal" file before loading and removes it after, so a crash leaves the name behind ([juce_PluginDirectoryScanner.cpp](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_processors/scanning/juce_PluginDirectoryScanner.cpp)). A scan on a background thread still crashes the app; Tracktion scans in a child process ([JUCE forum](https://forum.juce.com/t/scanner-crashing-on-unloadable-plugins-w-licenses-for-other-apps/19720)).
 - **What they do:** out-of-process scan; a cache keyed on file identity and date; a blocklist with a reason; user actions to rescan or unblock one plugin.
-- **Crucible:** isolation is covered by D-019. Missing (checked: no cache in `crucible-plugin-host`): a scan cache in machine settings keyed by bundle path, size, modified time and scanner version; a blocklist with the crash code or "timeout"; start-up scans only new or changed bundles; `plugin.rescan` and `plugin.unblock` commands. M1 or M3.
+- **Crucible:** isolation is covered by D-019, the cache by D-044 (`plugins.json`). Since 2026-12-28 the
+  child gives its answer before the plugin is taken down, so one that only fails at that is listed; it
+  asks every plugin in a file, not the first; a program the plugin starts does not hold up the scan; the
+  list is written after every plugin asked, so a scan that is cut short goes on where it stopped.
 - **Severity:** High.
 
 ### P2. Antivirus, licensing and heavy instruments slow or stall scans
@@ -150,7 +153,9 @@ of rediscovering them one bug report at a time.
 - **Problem:** Defender scans every plugin binary. Copy protection runs during load. Big sample instruments outlast short timeouts.
 - **Evidence:** Steinberg's fix for slow scans is Defender exclusions for the VST folders ([Steinberg help](https://www.steinberg.help/r/slow-vst-plug-in-scanning-on-windows)). Melodyne crashed a scanner inside its licence check ([JUCE forum](https://forum.juce.com/t/scanner-crashing-on-unloadable-plugins-w-licenses-for-other-apps/19720)). Carla's 2 s discovery timeout was too short for Kontakt ([Carla PR #2051](https://github.com/falkTX/Carla/pull/2051)); bridge timeouts block loading ([Carla #1642](https://github.com/falkTX/Carla/issues/1642)).
 - **What they do:** long timeouts; a cache so the cost is paid once; a log of slow plugins.
-- **Crucible:** D-019's 60 s timeout is right. Add per-plugin scan time to the log and to `plugin.scan`. Whether Spectrasonics shows an authorisation window during a headless scan is (unverified); note it in the M0 checklist.
+- **Crucible:** Windows' own error boxes ("Bad Image", from Smart App Control since late 2026) are off in
+  Crucible and its children (`no_error_boxes`), and Windows' reason for not loading a file is told in
+  plain words with its number (`module_loader.rs`). D-019's 60 s timeout is right. Add per-plugin scan time to the log and to `plugin.scan`. Whether Spectrasonics shows an authorisation window during a headless scan is (unverified); note it in the M0 checklist.
 - **Severity:** Med.
 
 ### P3. VST3 threading: everything except processing runs on the UI thread
@@ -166,7 +171,10 @@ of rediscovering them one bug report at a time.
 - **Problem:** `restartComponent` arrives from the audio thread, the plugin's own thread, inside a state load, during editor creation, or from the constructor. Each `setActive` can trigger another, so a host that reacts at once recurses; a host that locks deadlocks.
 - **Evidence:** Ardour commits: from `process` deadlocked ([423a921](https://github.com/Ardour/ardour/commit/423a9213011175f768936d819fc35ee9f9ee790b)); from `setComponentState` deadlocked ([3c57085](https://github.com/Ardour/ardour/commit/3c570857566aa4d7e122b661fcb7c58738d2ac32)); during editor creation recursed ([7227407](https://github.com/Ardour/ardour/commit/7227407aa6c42510af70cb5806ab5c1526d96b5c)); from the constructor crashed ([1dffa00](https://github.com/Ardour/ardour/commit/1dffa00f693c192bce47fe21a40553c7697b8179)). On 2026-11-18 Ardour stopped re-activating on latency change because "all rust programmed nih_plug" plugins call it from a custom thread and recurse ([b358f40](https://github.com/Ardour/ardour/commit/b358f40fa64ea81b55bc388184327a86fe4d739a)). JUCE asserts the UI thread and asks for bug reports against such plugins ([juce_VST3PluginFormatImpl.h](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h)).
 - **What they do:** record the request and return; act on it later on the main thread.
-- **Crucible:** M3 rule: every host callback only sets atomic flags or pushes to a lock-free queue, then returns. No lock, no allocation, no direct reaction. Add fake test plugins that call `restartComponent` from `process` and from `setState`, next to the existing crashing fake.
+- **Crucible:** vst3-host only notes what is asked; it is answered at the main thread's look-in. Since
+  2026-12-28 a plugin that says "my latency changed" whenever it is switched on is switched off and on
+  once, not 30 times a second, and one that goes on asking is answered less and less often
+  (`Instance::answer_requests`). The faults `latency` and `storm` of the test instrument check it.
 - **Severity:** High.
 
 ### P5. Plugin latency and delay compensation
@@ -198,7 +206,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** plugins crash on missing arrangements, refuse changes while active, or report odd bus counts.
 - **Evidence:** "Some plug-ins will crash if you pass a nullptr to setBusArrangements!", and some publish parameters only after I/O is set ([juce_VST3PluginFormatImpl.h](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h)). JUCE-based plugins must be inactive to change arrangements; some report zero channels on an event bus that accepts events ([vst3_plugin.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/vst3_plugin.cc)). Altiverb needs a valid arrangement before it reports anything ([vst3_scan.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/vst3_scan.cc)).
 - **What they do:** always set an explicit arrangement, only while inactive.
-- **Crucible:** stereo only (D-017) removes most of this. M3: explicit stereo arrangement before first activation, never null; an event bus reporting zero channels still gets events.
+- **Crucible:** stereo only (D-017) removes most of this. M3: explicit stereo arrangement before first activation, never null; an event bus reporting zero channels still gets events. An instrument with one output channel is heard in both ears (until 2026-12-28: in the left one).
 - **Severity:** Low.
 
 ### P9. Rate and block-size changes, variable and zero-length blocks
@@ -238,7 +246,10 @@ of rediscovering them one bug report at a time.
 - **Problem:** editors open at the wrong size at 125 to 200% scaling or after moving between monitors. A plugin can change the whole host process's DPI mode. A second editor instance crashes some plugins.
 - **Evidence:** Steinberg recommends the content-scale interface on Windows; the plugin resizes and asks the host to follow ([IPlugViewContentScaleSupport](https://steinbergmedia.github.io/vst3_doc/base/classSteinberg_1_1IPlugViewContentScaleSupport.html)). Live sent old physical sizes while dragging between displays ([JUCE forum](https://forum.juce.com/t/wrong-window-size-when-moving-vst3-between-displays/50712)). A JUCE release made plugins change the host's process-wide DPI mode ([JUCE forum](https://forum.juce.com/t/plugins-now-change-the-hosts-process-wide-dpi-awareness-since-8-0-13-commit-57c739c444/69084)). Cantabile runs plugins DPI-unaware so Windows scales them, around every call and on plugin threads ([JUCE forum](https://forum.juce.com/t/windows-per-monitor-dpi-scaling-with-juce-plugins-and-cantabile/34983)). JUCE avoids a second editor instance "because that crashes some plugins" ([juce_VST3PluginFormat.cpp](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp)).
 - **What they do:** pass the scale to plugins that support it; otherwise run that plugin's window DPI-unaware; one editor per instance.
-- **Crucible:** partly covered by D-008 (floating windows). M1: decide the plugin window's DPI mode and call content scaling when supported; a per-machine "DPI-unaware" fallback flag per plugin; at most one editor per instance. Test on the laptop at its scaling, then dragged to an external monitor.
+- **Crucible:** since 2026-12-28 a plugin's window has its track's name and opens where it was; pulled by
+  its edge it takes the plugin along, or keeps its size if the plugin has only one; and no plugin is taken
+  down while it has a dialog of its own open: that is asked to close first (`editor_window.rs`). Partly
+  covered by D-008 (floating windows). M1: decide the plugin window's DPI mode and call content scaling when supported; a per-machine "DPI-unaware" fallback flag per plugin; at most one editor per instance. Test on the laptop at its scaling, then dragged to an external monitor.
 - **Severity:** Med. High on the laptop.
 
 ### P14. Keyboard focus with plugin windows
@@ -246,7 +257,12 @@ of rediscovering them one bug report at a time.
 - **Problem:** the host's space bar steals keys from a plugin text field, or the plugin swallows the host's shortcuts.
 - **Evidence:** REAPER takes a space typed into a plugin field; the fix is a "send all keys" option ([JUCE forum](https://forum.juce.com/t/reaper-eating-space-bar/62875)).
 - **What they do:** forward unhandled keys to the host; a per-plugin "send all keys" override.
-- **Crucible:** already covered by `02-architecture.md` "Keyboard focus" and M1. Add a per-plugin, per-machine "send all keys to plugin" flag. Test with Omnisphere's patch browser search.
+- **Crucible:** built 2026-12-28: Space, Ctrl+S and Ctrl+Z that arrive at the plugin's outer window go to
+  the page (`plugin-key`), but not with Shift or Alt held: Ctrl+Shift+Z would undo where it means Redo,
+  and AltGr counts as Ctrl and Alt. They arrive there when nothing in the plugin has the focus, and from plugins
+  that pass on what they do not use (from memory, JUCE's do). A space typed in a search field stays there. A
+  plugin that keeps every key still keeps Space; that needs a keyboard hook and a "plugin gets all keys"
+  switch. Test with Omnisphere's patch browser search.
 - **Severity:** Med.
 
 ### P15. Crash isolation
@@ -274,7 +290,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** two identical keyboards share a name; names are truncated; indexes change after a replug; names get paired with the wrong device.
 - **Evidence:** JUCE paired WinMM names with the wrong identifiers when one device's details could not be read ([JUCE #1770](https://github.com/juce-framework/JUCE/issues/1770)). Under Windows MIDI Services, apps connected to the wrong one of several same-named devices, and virtual ports disappeared ([Microsoft known issues](https://devblogs.microsoft.com/windows-music-dev/windows-midi-services-rollout-known-issues-and-workarounds)).
 - **What they do:** identify by the OS device path, not name or index.
-- **Crucible:** already covered in spirit: `07-hardware-and-testing.md` records from all inputs and binds nothing to a name. If per-machine MIDI settings appear, key them by device identity.
+- **Crucible:** already covered in spirit: `07-hardware-and-testing.md` records from all inputs and binds nothing to a name. If per-machine MIDI settings appear, key them by device identity. **2026-12-28:** two of the same make are "Name" and "Name (2)", each keeps its name while the other is away, and a track can listen to one of them.
 - **Severity:** Low.
 
 ### M2. Hotplug
@@ -282,7 +298,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** no disconnect notice for inputs; closing an unplugged port blocks for seconds.
 - **Evidence:** no way to detect an input disconnect on Windows ([midir #35](https://github.com/Boddlnagg/midir/issues/35)); events lost when a device sends before listening starts ([midir #81](https://github.com/Boddlnagg/midir/issues/81)); closing after unplug blocked the UI thread about 6.7 s ([JUCE #1756](https://github.com/juce-framework/JUCE/issues/1756)); WinMM teardown-order bugs ([JUCE #1728](https://github.com/juce-framework/JUCE/issues/1728)).
 - **What they do:** poll the port list off the UI thread; reopen by identity; close on a background thread.
-- **Crucible:** M3: the MIDI thread polls every one or two seconds, opens new ports (fits "all inputs") and closes vanished ones off the main thread.
+- **Crucible:** M3: the MIDI thread polls every one or two seconds, opens new ports (fits "all inputs") and closes vanished ones off the main thread. **2026-12-28, built:** Windows' own device notices count how often each port came and went (`arrivals_windows.rs`), so one that was away for less than the two seconds between looks is opened again and the keys it held are let go; after a sleep all of them are. Closing a port takes 0.3 s of the engine's time at most and opening one 2 s. The keyboards are looked after while the window is minimised too (`Engine::tend`).
 - **Severity:** Med.
 
 ### M3. Timestamps and jitter
@@ -298,7 +314,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** notes hang after stop, loop wrap, clip deletion or an output change. Starting mid-song misses held notes and the sustain pedal state.
 - **Evidence:** a tone keeps playing after stop ([LMMS #2529](https://github.com/LMMS/lmms/issues/2529)); stuck after changing output mid-note ([LMMS #8030](https://github.com/LMMS/lmms/issues/8030)); Ardour fixed chase stuck notes ([f6ebd38](https://github.com/Ardour/ardour/commit/f6ebd386405bfc19e4d188e94c754aa24a881774)) and a panic that never reached the plugin because the buffer was cleared first ([eebc902](https://github.com/Ardour/ardour/commit/eebc902564ea836f608f638c2856134dae46027b)); Ardour resolves notes crossing the loop end ([disk_reader.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/disk_reader.cc)). vst3-host tracks held notes and sends note-offs on panic (`src/internal/plugin_impl.rs`, local).
 - **What they do:** a held-note tracker per track; note-offs and sustain-off on stop, loop wrap, locate and track edits; chase controller state at locate.
-- **Crucible:** M3. Tracker per instrument track from day one; a `transport.panic` command; chase sustain, pitch bend and program at locate. Test with a fake plugin that logs events.
+- **Crucible:** M3. Tracker per instrument track from day one; a `transport.panic` command; chase sustain, pitch bend and program at locate. Test with a fake plugin that logs events. **Notes are chased since 2026-12-28** (`rack.rs`, `InstSource::chase`): after a jump, at Play, in an export of a part and after an edit while the song runs, the keys that should be down are struck and the others let go; those that sound already sound on. An instrument chosen in the middle of a note plays it from there. At a new tempo no key is struck until both the jump and the notes for that tempo have reached the audio thread. The pedal is in the notes' lengths, so it is chased with them. Pitch bend and controllers are not recorded yet. **2026-12-28:** `transport.panic` lifts every key and pedal on every channel of every loaded instrument, whoever plays it. Messages lost because more came than there was room for let go of every key. **2026-12-29, the loop (D-065):** at its turn the notes of the clips are let go and those that belong at its start are struck, on every lap; a note that ends exactly at the loop's end is let go once, one that begins there is not heard. Keys and the pedal held by a person sound on over the turn. Tested with the logging test instrument, also while the instrument changes hands between the feeder and the callback. **2026-12-29, the piano roll (D-064):** every key the window strikes for a note that is clicked carries its own end (`instrument.note --seconds`, one second at most from the roll): the engine lets it go by its own clock, also while the page is busy. The same key pressed again before that comes up first and then sounds as long as the new press says; the first one's end no longer cuts it short.
 - **Severity:** High.
 
 ### M5. SysEx, MIDI clock and MIDI 2.0
@@ -307,6 +323,14 @@ of rediscovering them one bug report at a time.
 - **Evidence:** "non-sysex message must not be longer than 3 bytes" ([midir #156](https://github.com/Boddlnagg/midir/issues/156)). Windows MIDI Services makes ports multi-client except old-style drivers ([known issues](https://devblogs.microsoft.com/windows-music-dev/windows-midi-services-rollout-known-issues-and-workarounds), [10-driver limit](https://devblogs.microsoft.com/windows-music-dev/windows-midi-services-and-the-10-midi-driver-limit)); a midir backend for it is proposed ([midir #210](https://github.com/Boddlnagg/midir/issues/210)).
 - **Crucible:** v1 needs none of these. Drop non-channel messages on MIDI output. Revisit when midir ships the new backend.
 - **Severity:** Low.
+
+### M6. Delete meant for notes takes the clip or the track
+
+- **Problem:** the keys belong to another part of the window than the one the user looks at.
+- **Evidence:** in Cubase, Del with notes selected removed the whole track's MIDI, because the focus had slipped to the project window ([Steinberg forum](https://forums.steinberg.net/t/delete-midi-notes-selected-not-track/149788)).
+- **What they do:** the keys go to the window that was clicked last, whatever is being looked at.
+- **Crucible:** the keys belong to the piano roll from the moment it is opened until the timeline is clicked, and a line along its top says so (D-064). While it has them Del, cut and the arrows never touch a clip, and with notes selected Ctrl+Del does not remove the track either. (With none selected it does, as everywhere.) Checked in the real window (`gui-test.ts`, `gui-hands.ts`).
+- **Severity:** High: it is lost work, and often noticed late.
 
 ---
 
@@ -323,14 +347,14 @@ of rediscovering them one bug report at a time.
 
 - **Problem:** real-time scanning slows plugin scans and file access. Cloud placeholders download on first read and could stall disk streaming (unverified for OneDrive).
 - **Evidence:** [Steinberg help](https://www.steinberg.help/r/slow-vst-plug-in-scanning-on-windows). Unexplained dropouts in projects copied between Windows machines ([Audacity #11838](https://github.com/audacity/audacity/issues/11838), cause not found).
-- **Crucible:** M2: `crucible report` says whether the project sits under a OneDrive folder. Test checklists suggest Defender exclusions for the VST3 folders.
+- **Crucible:** built 2026-12-28: files that are only online are named when a project opens (W5035) and in the error if they cannot be fetched; outlines and imports are read beside the engine, so the window goes on meanwhile. Still open: a clip whose file is not down yet can make the song drop out at Play (R3). M2: `crucible report` says whether the project sits under a OneDrive folder. Test checklists suggest Defender exclusions for the VST3 folders.
 - **Severity:** Med. Dzyan's machines sync OneDrive.
 
 ### O3. Files in use cannot be renamed on Windows
 
 - **Problem:** Windows refuses to rename or replace a file another handle holds. Indexers, antivirus and sync clients hold handles briefly.
 - **Evidence:** Ardour closes all sources before renames, "mostly for windows which doesn't allow file renaming if the file is in use" ([session_state.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/session_state.cc)).
-- **Crucible:** atomic save renames `project.json.tmp` over `project.json` (checked). M2: retry the rename a few times with a short backoff; keep the temp file on failure; coded error with the OS error number. Close audio files before renaming takes.
+- **Crucible:** built 2026-12-28 (`files::replace`): the rename is tried again for two seconds, for a save, an export, copied audio and the settings files. An export that still cannot have its name is kept beside it under a free one (W5034); a save that fails leaves the old file whole and the project unsaved in the window. A test renames the project's folder after every command, so nothing in it is held while the song is stopped. Close audio files before renaming takes.
 - **Severity:** Med.
 
 ### O4. Permissions and real-time limits on macOS and Linux
@@ -344,14 +368,23 @@ of rediscovering them one bug report at a time.
 
 - **Problem:** a second copy of the app cannot open the same ASIO driver or exclusive device.
 - **Evidence:** "you can only have a finite number of ASIO devices open at the same time" ([juce_ASIO_windows.cpp](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_devices/native/juce_ASIO_windows.cpp)); `AUDCLNT_E_DEVICE_IN_USE` ([IAudioClient::Initialize](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)).
-- **Crucible:** E2004 already explains a device in use. M1: a second launch brings the existing window forward.
+- **Crucible:** built 2026-12-28: a second start (a double-click on a project is one) hands its file to the window that is open and ends; that one comes to the front, asks about unsaved changes and opens the file (`app/src-tauri/src/door.rs`). The main thread answers, the one that a plugin can hang: without an answer in five seconds the second start asks whether to go on beside it. E2004 explains a device in use by another program.
 - **Severity:** Low.
 
 ### O6. Crash recovery when a plugin crashes on load
 
 - **Problem:** after a plugin crash, reopening the project crashes again.
 - **Evidence:** D-021 already names the crashing module and writes a minidump. A safe start that loads plugins as placeholders is common practice (unverified per host).
-- **Crucible:** M3: a `--safe` start flag; every plugin loads as a placeholder; the module named by D-021 is offered for the blocklist.
+- **Crucible:** built 2026-12-28, without a `--safe` flag, which a person would have to know about. A
+  plugin has a small file in the per-user folder while it is loaded, for its first five seconds of
+  sound, and whenever it gives or gets its settings (`suspects.rs`). A file whose program is gone
+  names the culprit: that plugin is left out (E4020), the project opens, its saved settings are kept,
+  and `instrument.retry` or choosing the plugin again loads it. A plugin whose file was replaced since
+  is tried again by itself. If several plugins were all making their first sounds, nobody can tell which
+  it was, or whether it was one at all (the audio driver, Task Manager): all are left out, the message
+  says so, and one `instrument.retry` loads them all. Choosing one anew loads that one alone.
+- **Tests:** `crucible-engine/src/faults.rs` puts some forty faults of the test instrument through scan,
+  open, play, window, save, export and removal, in child processes, twice each.
 - **Severity:** Med.
 
 ---
@@ -387,14 +420,14 @@ of rediscovering them one bug report at a time.
 - **Problem:** a WAV header records the data length only when the file is finished. A crash mid-take leaves a header that says zero.
 - **Evidence:** hound writes the final length on finalise and offers a flush that rewrites the header (`src/write.rs`, local). Ardour keeps "pending" capture state and asks on the next open whether to recover it ([session_state.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/session_state.cc)).
 - **What they do:** keep the header current; recover takes on next open.
-- **Crucible:** M2: flush the header every few seconds while recording; the journal records "take started, file, position"; recovery repairs the header from the file size and offers the take.
+- **Crucible:** a take of the MIDI keyboards is written into the crash journal once a second, and before the audio driver is let go; opening the project after a crash makes its clips (2026-12-28). For sound, M2: flush the header every few seconds while recording; the journal records "take started, file, position"; recovery repairs the header from the file size and offers the take.
 - **Severity:** High. A lost take is the worst failure on a recording machine.
 
 ### F5. Autosave, backups and disk space
 
 - **Problem:** autosave must not block, must not corrupt, and must include plugin state. Recording must stop cleanly before the disk fills.
 - **Evidence:** Ardour writes a temporary file and renames it, keeps a separate pending file, and tracks free space on every disk the session uses ([session_state.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/session_state.cc)).
-- **Crucible:** atomic save and the journal are built; autosave is M2. Add rolling copies in `autosave/`, plugin blobs saved atomically too (P7), and remaining recording time from free space.
+- **Crucible:** atomic save and the journal are built, the journal from the first change on, also for a project that was never saved (offered at the next start). Older versions are kept at every save: the last ten, and one a day for two weeks (`project.versions`, 2026-12-28). Still open: changes made in a plugin's own window between saves (P7), and remaining recording time from free space.
 - **Severity:** Med.
 
 ### F6. Project format versions
@@ -417,8 +450,30 @@ of rediscovering them one bug report at a time.
   let the user slide it.
 - **Crucible:** MP3 import decodes once to float WAV (`audio.import`). No guessed correction: a
   wrong guess is worse than a known offset. Treat MP3 as a reference format; use WAV or FLAC for
-  anything that must line up. Whether symphonia trims LAME-tagged files is (unverified: no LAME here).
+  anything that must line up. Files with a LAME tag come back at
+  their exact length. Since 2026-12-28 Crucible does the trimming itself: symphonia also trimmed files
+  without any length in front, by a guess from their first frames, and one with a varying bit rate lost
+  its end (up to half of the song, measured); of two files joined into one it gave only the first.
+  M4A and OGG have the same silence in front (up to 2,112 frames, 44 ms, in AAC). symphonia 0.6.1 leaves it in
+  for M4A; Crucible reads how much it is out of the file (edit list, or iTunes' `iTunSMPB`) and cuts that (D-066).
 - **Severity:** Low for references, Med if someone builds a song from MP3 stems.
+
+### F8. HE-AAC plays dull, and nobody says why
+
+- **Problem:** HE-AAC keeps the treble as a recipe beside the sound. A decoder that knows only plain AAC plays
+  the rest: half the rate, nothing above some 10 kHz, and no error. symphonia 0.6.1 is such a decoder.
+- **Crucible:** finds the recipe, also where the header does not name it, and refuses the file with that reason
+  (E5016, D-066).
+- **Severity:** Low. Such files are web radio and old downloads; phones record plain AAC.
+
+### F9. One damaged spot in an OGG or M4A
+
+- **Problem:** symphonia 0.6.1 looks for the last page of an OGG in its last 64 KB only and refuses a download that
+  stopped; it refuses a file whose first page of sound is damaged, and plays what follows a lost page too early.
+  One damaged packet of an M4A ends the whole file.
+- **Crucible:** checks the pages of an OGG itself (`ogg.rs`); what is damaged is silent, the rest is in its place,
+  and the import says how much is missing (W5041).
+- **Severity:** Low, but "it is damaged" about a file that plays everywhere else costs trust.
 
 ---
 
@@ -442,7 +497,7 @@ of rediscovering them one bug report at a time.
 
 - **Problem:** clips are read ahead of the playhead. A slow disk or a far locate underruns.
 - **Evidence:** Ardour's disk reader refills in chunks, handles loop boundaries and counts underruns ([disk_reader.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/disk_reader.cc)). Omnisphere depends on the drive holding STEAM; an internal SSD is recommended ([Omnisphere guide](https://support.spectrasonics.net/manual/Omnisphere2/25/en/topic/optimizing-performance)).
-- **Crucible:** `02-architecture.md` has a disk thread with ring buffers. M2: preload each clip's start at locate; count disk underruns separately from callback overruns.
+- **Crucible:** `02-architecture.md` has a disk thread with ring buffers. M2: preload each clip's start at locate; count disk underruns separately from callback overruns. **2026-12-28:** each read is timed; a dropout during a slow one is W2120, told when the read is over, and names the file, its drive or share and the time. No read-ahead thread yet: the clips are still read on the mixing thread with 40 ms in hand.
 - **Severity:** Med.
 
 ### R4. Offline render behaves differently
@@ -476,7 +531,7 @@ of rediscovering them one bug report at a time.
 
 - **Problem:** stopping or jumping mid-waveform clicks; a fade on start hides a first transient.
 - **Evidence:** Ardour de-clicks stops and locates with short gain ramps ([disk_reader.cc](https://github.com/Ardour/ardour/blob/master/libs/ardour/disk_reader.cc)). Audacity on WASAPI loses a sharp transient at play start ([Audacity #5084](https://github.com/audacity/audacity/issues/5084)).
-- **Crucible:** M2: a short fade on stop and locate for disk audio only, never in export; no fade on start, so a clip starting at the playhead is sample-exact.
+- **Crucible:** M2: a short fade on stop and locate for disk audio only, never in export; no fade on start, so a clip starting at the playhead is sample-exact. **2026-12-28, built:** what was still queued fades out over 5 ms at Stop and at a jump (`Tail` in `play.rs`), over whatever follows. The new place begins at once, as Play does.
 - **Severity:** Low.
 
 ### R9. Faders you cannot hear while dragging, and values that jump
@@ -484,7 +539,7 @@ of rediscovering them one bug report at a time.
 - **Problem:** engineers mix by ear while a fader moves. A gain or pan change that lands at one block edge jumps from old to new value; a stream of them is a staircase that ticks (zipper noise). Automation applied once per block has the same fault.
 - **Evidence:** zipper noise on channel and master faders ([Steinberg forum](https://forums.steinberg.net/t/zipper-noise-on-channel-and-master-faders/753010), one user, not reproduced by others); sidebands from gain automation in REAPER on an analyser ([KVR](https://www.kvraudio.com/forum/viewtopic.php?p=9045754), disputed). Ableton applies volume automation per sample ([Audio Fact Sheet](https://www.ableton.com/en/live-manual/12/audio-fact-sheet/)).
 - **What they do:** ramp from the old to the new value over a few milliseconds; interpolate automation per sample.
-- **Crucible:** built 2026-12-03 (D-053). Faders and pan knobs send their value while they are dragged; the engine applies it without building a mixer, the gain glides there in 5 ms, and the whole drag is one undo step. A new mixer taking over after any other edit glides too. Still to do: effect sliders, mute and solo of audio tracks, and automation, per sample, when it exists.
+- **Crucible:** built 2026-12-03 (D-053). Faders and pan knobs send their value while they are dragged; the engine applies it without building a mixer, the gain glides there in 5 ms, and the whole drag is one undo step. A new mixer taking over after any other edit glides too. Still to do: effect sliders, mute and solo of audio tracks, and automation, per sample, when it exists. Muting a clip (D-067) cuts at once, as muting an audio track does.
 - **Severity:** Med (mixing by ear; never in an export).
 
 ### R10. Hybrid CPUs and the Pro Audio thread limit
@@ -582,11 +637,10 @@ Small now, expensive to retrofit.
 - WAV writing behind one small function; header flush every few seconds (F3, F4).
 - Device and MIDI identity by OS identifier, never by name or index (A5, M1).
 - A slot in machine settings for calibrated latency per device, rate and buffer size (A7).
-- A `--safe` start flag that loads every plugin as a placeholder (O6).
+- A plugin that took Crucible down is left out the next time (O6; built 2026-12-28).
 - `crucible report` gains power plan, USB selective suspend, battery state and "under OneDrive" (A11, O2).
 - A non-finite check after each plugin (P12).
-- Retry with backoff on the atomic-save rename (O3).
-- Fake test plugins for callbacks from the wrong thread, `kNotImplemented` from `setProcessing`, NaN output and a slow `getState`. The crashing and hanging fakes already exist.
+- Fake test plugins for callbacks from the wrong thread, `kNotImplemented` from `setProcessing`, NaN output and a slow `getState`. Built 2026-12-28 with some forty others: the test instrument does what a file beside it says (`crucible-test-synth`, `faults.rs`).
 
 ## Cross-check against engineers' complaints (2026-12-03)
 
@@ -611,7 +665,7 @@ covers it yet beyond this entry.
 | 10 | Hidden processing: normalise, edge fades, low-level gate, dither (common) | E5 | Covered by rules; −150 dB silence threshold |
 | 11 | Auto-warp, stretching on import (common) | E5, E2 | Covered: never stretches; asks before converting a rate |
 | 12 | Pan laws differ, mixes do not translate (common) | E5 | Fixed and tested (D-030); a mix from another DAW may still sit differently |
-| 13 | Autosave fails, work lost (common) | F5 | Covered: every edit journalled at once, playing or not; atomic save |
+| 13 | Autosave fails, work lost (common) | F5 | Covered: every edit journalled at once, playing or not, saved before or not; a running take too; atomic save; older versions kept. Not covered: changes in a plugin's own window since the last save (P7) |
 | 14 | A newer version's project will not open in an older one (common) | F6 | Same as everyone: refused with a code (format 10 does not open in 0.0.8) |
 | 15 | A tempo change moves recorded audio (common) | E2 | Covered: audio keeps its beat, never stretched, sample-exact (D-050) |
 | 16 | Stems do not sum to the mix (common) | R11 | Not built |

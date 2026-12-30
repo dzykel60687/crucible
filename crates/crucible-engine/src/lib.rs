@@ -17,20 +17,40 @@
 //!
 //! Portability: no OS-specific code, no UI or Tauri dependency.
 
+mod again;
 mod audio;
 #[cfg(test)]
 mod budget;
 #[cfg(test)]
 mod chaos;
+mod click;
 mod clips;
 mod crew;
 mod devices;
+#[cfg(test)]
+mod disk;
+#[cfg(test)]
+mod fuzz;
+pub mod formats;
 mod fx;
+#[cfg(test)]
+mod keeping;
+mod laps;
 mod listen;
+mod mp4;
+mod notes;
+mod ogg;
+#[cfg(test)]
+mod oracle;
 mod play;
 mod rack;
+mod recent;
 mod record;
 mod scratch;
+mod smf;
+mod takes;
+#[cfg(test)]
+mod faults;
 pub mod trail;
 mod wav;
 
@@ -84,28 +104,31 @@ pub(crate) mod alloc_count {
 }
 pub mod command;
 
+pub use audio::Ahead;
 pub use command::{Args, Effect, Kind, Reply, Spec, Value};
+pub use crucible_audio_io::program_in_front;
 pub use crucible_plugin_host::ProbeCommand;
 pub use devices::exclusive_modes;
 pub use rack::{MainThread, PluginService, add_folder as add_plugin_folder, scan as scan_plugins};
 use command::{opt, req};
-use crucible_diagnostics::{self as diag, Code, DawError};
+use crucible_audio_io as io;
+use crucible_diagnostics::{self as diag, Code, DawError, files};
 use crucible_project::{self as store, Clip, Content, Journal, Project};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, atomic::Ordering::Relaxed};
 
 const UNDO_LIMIT: usize = 1000;
 const MAX_TRACKS: usize = 512;
 const GAIN_RANGE: (f64, f64) = (-144.0, 24.0);
 
 /// How far a long command is, for whoever cannot wait for the engine: the command holds it
-/// meanwhile. Only an export reports here so far (2026-12-22).
+/// meanwhile. An export reports here, and a save that copies audio files.
 #[derive(Default)]
 pub struct Progress {
-    /// Frames mixed, and frames to mix. Both 0 when nothing long runs.
+    /// Frames mixed, and frames to mix; or files. Both 0 when nothing long runs.
     pub done: std::sync::atomic::AtomicU64,
     pub total: std::sync::atomic::AtomicU64,
     /// Set it, and the command ends early and leaves no file behind.
@@ -123,14 +146,26 @@ pub struct Engine {
     old_layout: bool,
     /// That file as this program read or wrote it last: Save looks whether somebody else has since.
     stamp: Option<store::Stamp>,
-    /// Until then, the folder for files the project makes itself (D-042): recorded takes, the
-    /// next step of D-047. Made when first needed.
+    /// The instruments' settings as the project's file has them, by the names the project knows them
+    /// under (D-046). In memory: they are the only copy when a plugin is not here, or refuses them.
+    states: store::States,
+    /// Until the first save, the project's own folder (D-042): its crash journal, and files it makes
+    /// or brings along itself. Made with its first change.
     scratch: Option<scratch::Scratch>,
+    /// What was copied out of the system's temporary folder in this session: where it was, where it is.
+    /// The question whether to convert it takes a person a moment, and it can be gone from there by then.
+    brought: HashMap<PathBuf, PathBuf>,
     /// The project as last saved or opened, to tell whether there are unsaved changes.
     saved: Project,
     undo: Vec<Step>,
     redo: Vec<Step>,
     journal: Option<Journal>,
+    /// Why it cannot be written, if it cannot (W5024).
+    journal_off: Option<String>,
+    /// There is one that could not be read, nor moved aside: it is left alone.
+    journal_unread: bool,
+    /// It is being replayed, so nothing is written into it.
+    replaying: bool,
     /// Which journal of this session it is: counted up whenever one begins (a save, another
     /// project). What came before it began, the journal cannot repeat; see `repeats`.
     journal_no: u64,
@@ -140,8 +175,6 @@ pub struct Engine {
     history: Vec<String>,
     /// Clips copied with edit.copy or edit.cut. Shared by every front end.
     clipboard: clips::Clipboard,
-    /// Waveform outlines of imported files, by path. Small, so they are kept for the session.
-    peaks: HashMap<PathBuf, Arc<Vec<u8>>>,
     /// How often each file was found changed on disk (`audio::refresh`): the window fetches its
     /// outline again when the number moves.
     outlines: HashMap<String, u32>,
@@ -154,6 +187,10 @@ pub struct Engine {
     player: Option<play::Player>,
     /// The keys played since Record was pressed (D-047), until Stop makes clips of them.
     take: Option<record::Take>,
+    /// The part of the song that plays again and again. This session's, and this project's.
+    lap: laps::Lap,
+    /// The metronome, shared with the audio callback.
+    metro: Arc<click::Metro>,
     /// This machine's audio output choice, read from its settings file on first use.
     output: Option<play::OutputChoice>,
     /// Why playback last stopped by itself, until `transport.status` has reported it.
@@ -177,6 +214,8 @@ pub struct Engine {
     rack: rack::Rack,
     /// See [`Engine::progress`].
     progress: Arc<Progress>,
+    /// Where the songs opened and saved are noted, if at all (`recent.rs`).
+    recent: Option<PathBuf>,
 }
 
 
@@ -209,16 +248,20 @@ impl Engine {
             file: None,
             old_layout: false,
             stamp: None,
+            states: store::States::new(),
             scratch: None,
+            brought: HashMap::new(),
             saved: Project::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             journal: None,
+            journal_off: None,
+            journal_unread: false,
+            replaying: false,
             journal_no: 1,
             lock: None,
             history: Vec::new(),
             clipboard: clips::Clipboard::default(),
-            peaks: HashMap::new(),
             outlines: HashMap::new(),
             seen: None,
             revision: first_revision(),
@@ -228,6 +271,8 @@ impl Engine {
             again: play::Again::default(),
             inputs_on: None,
             take: None,
+            lap: laps::Lap::default(),
+            metro: Arc::new(click::Metro::new()),
             devices: None,
             sources: audio::Sources::default(),
             standby: None,
@@ -235,6 +280,7 @@ impl Engine {
             plugged: false,
             rack: rack::Rack::new(),
             progress: Arc::default(),
+            recent: None,
         }
     }
 
@@ -294,9 +340,9 @@ impl Engine {
         self.file.as_deref()
     }
 
-    /// Where the project's working files are (D-046): its crash journal, waveform cache and
-    /// plugins' settings as loose files. Out of sight in the per-user folder for a saved
-    /// project; the unsaved project's own folder before the first save.
+    /// Where the project's working files are (D-046): its crash journal, waveform cache and older
+    /// versions. Out of sight in the per-user folder for a saved project; the unsaved project's own
+    /// folder before the first save.
     pub(crate) fn side(&self) -> Option<PathBuf> {
         match &self.file {
             Some(f) => Some(side_of(f)),
@@ -304,14 +350,21 @@ impl Engine {
         }
     }
 
-    /// Like [`Engine::work`], making the unsaved project's folder if there is none yet. Unused
-    /// since imports stopped being copied (D-049) until recording sound writes takes (D-047).
-    #[allow(dead_code)]
+    /// Like [`Engine::work`], making the unsaved project's folder if there is none yet.
     pub(crate) fn work_folder(&mut self) -> Result<PathBuf, DawError> {
         if self.work().is_none() {
             self.scratch = Some(scratch::Scratch::new()?);
         }
         Ok(self.work().map(Path::to_path_buf).unwrap_or_default())
+    }
+
+    /// The window is going, and nobody has said that a project never saved may go with it: Windows is
+    /// shutting down, or installing an update. Its folder stays, to be offered at the next start. Call it
+    /// before `close`. (A saved project's journal stays in any case.)
+    pub fn keep_unsaved(&mut self) {
+        if let Some(s) = &mut self.scratch {
+            s.keep = self.project != self.saved || self.take.is_some();
+        }
     }
 
     /// The program is ending: remove the unsaved project's folder, if it has one. A front end
@@ -322,8 +375,18 @@ impl Engine {
         if self.take.is_some() {
             let _ = self.execute(&["transport.stop".to_string().into()]);
         }
+        // With nothing unsaved the journal holds what came to nothing: an edit and its undo, a clip that was
+        // copied. Left there, the next opening told of a crash and of changes that came back.
+        let nothing = !self.is_dirty() && !self.journal_unread;
         play::release(self, "the program is closing");
         self.rack.clear();
+        self.journal = None; // its file is in that folder
+        if nothing
+            && let Some(f) = &self.file
+            && let Err(err) = store::clear_journal(&side_of(f))
+        {
+            diag::warn(err.code, &err.message);
+        }
         self.scratch = None;
         self.lock = None;
     }
@@ -363,9 +426,13 @@ impl Engine {
             "dirty": self.is_dirty(),
             "undo": self.undo.last().map(|s| &s.command),
             "redo": self.redo.last().map(|s| &s.command),
-            "journal": self.journal.is_some(),
+            // On, or on from the first change. Off: why.
+            "journal": self.journal_off.is_none(),
+            "journal_off": self.journal_off,
             "missing": audio::missing(&self.project, &self.sources),
             "outlines": self.outlines,
+            "loop": self.lap.json(),
+            "metronome": self.metro.json(),
         });
         self.seen = Some((self.revision, self.project.clone()));
         state
@@ -399,7 +466,13 @@ impl Engine {
         let name = &tokens.first().ok_or_else(|| DawError::new(Code::UnknownCommand, "empty command"))?.text;
         let spec = command::find(&ALL_SPECS, name).ok_or_else(|| command::unknown(name, ALL_SPECS.iter().map(|s| s.name)))?;
         let args = command::parse(spec, &tokens[1..])?;
-        self.run(spec, args)
+        let done = self.run(spec, args);
+        // In a test a bug is no answer: a random command that may be refused would hide it.
+        #[cfg(test)]
+        if let Err(e) = &done {
+            assert!(e.code != Code::Panic, "{} panicked: {}", spec.name, e.message);
+        }
+        done
     }
 
     /// Run a parsed command. See the module docs for what happens around it.
@@ -421,9 +494,16 @@ impl Engine {
             self.end_drag(control.as_deref());
         }
         self.refuse_while_recording(spec.name, &args)?;
+        let was_off = self.journal_off.is_some();
         let repeats = self.repeats(spec.name);
         let before = (spec.effect != Effect::Read).then(|| self.project.clone());
-        let reply = match (spec.run)(self, &args) {
+        // An export can take minutes with nobody at the keyboard: the computer stays awake, and at full
+        // speed behind another window. (Playback asks for the same: `play.rs`.)
+        let _awake = (spec.name == "project.export").then(|| [io::Need::Awake, io::Need::FullSpeed].map(io::hold));
+        // A fault of ours is an answer too (E9002), and undoes an edit it was in the middle of, as a refusal
+        // does. A save and the recovery of a crash see to that themselves (`project_save`, `recover`).
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &args))).unwrap_or_else(|fault| Err(DawError::caught(fault)));
+        let mut reply = match done {
             Ok(r) => r,
             Err(e) => {
                 if spec.effect == Effect::Edit
@@ -441,8 +521,8 @@ impl Engine {
         if let Some(before) = before {
             let changed = self.project != before;
             if self.project.sample_rate != before.sample_rate {
-                self.peaks.clear(); // a converted file's outline is at the project's rate
                 self.sources.keep_rate(self.project.sample_rate);
+                play::stop_for(self, "the project's sample rate changed");
             }
             // Only this control's own drag can still be open here (`end_drag` above).
             let open = self.undo.last().is_some_and(|s| s.drag.is_some());
@@ -459,7 +539,7 @@ impl Engine {
                 if changed {
                     audio::release_unused(self, &before);
                 }
-                let result = (!repeats && changed && self.journal.is_some()).then(|| store::change_line(&before, &self.project, (spec.effect == Effect::Edit).then_some(line.as_str())));
+                let result = (!repeats && changed && !self.replaying).then(|| store::change_line(&before, &self.project, (spec.effect == Effect::Edit).then_some(line.as_str())));
                 // What the journal must hold: this command's change, or the whole drag it ends.
                 let mut moved = changed;
                 if open {
@@ -473,7 +553,7 @@ impl Engine {
                         self.redo.clear();
                     }
                 } else if spec.effect == Effect::Edit && changed {
-                    match self.undo.last_mut().filter(|_| spec.name == "clip.take" && args.flag("join") == Some(true)) {
+                    match self.undo.last_mut().filter(|_| args.flag("join") == Some(true)) {
                         Some(s) => s.command = line.clone(),
                         None => self.push_undo(Step { command: line.clone(), before, drag: None, journal: self.journal_no }),
                     }
@@ -486,9 +566,17 @@ impl Engine {
             // The plugins follow the project (D-044), and playback follows every edit (D-034).
             // Only another project stops it: saving or importing during playback used to stop it
             // too (until 2026-11-26).
-            let file = matches!(spec.name, "project.new" | "project.open");
+            let file = matches!(spec.name, "project.new" | "project.open" | "project.recover");
             let plugins = rack::sync(self);
             play::after_command(self, file, changed, plugins, control.is_some());
+        }
+        if !self.replaying {
+            for n in self.rack.news.drain(..) {
+                reply.text.push_str(&format!("\n{n}"));
+            }
+            if let Some(why) = self.journal_off.as_ref().filter(|_| !was_off && !reply.text.contains("W5024")) {
+                reply.text.push_str(&format!("\n{}", off_text(why)));
+            }
         }
         Ok(reply)
     }
@@ -503,8 +591,8 @@ impl Engine {
         match command {
             "undo" => known(self.undo.last()),
             "redo" => known(self.redo.last()),
-            "edit.paste" => self.clipboard.journal == self.journal_no,
-            "clip.place" | "audio.locate" | "fx.file" | "project.rate" | "instrument.set" => false,
+            "edit.paste" | "notes.paste" => self.clipboard.journal == self.journal_no,
+            "clip.place" | "midi.place" | "audio.locate" | "fx.file" | "project.rate" | "instrument.set" => false,
             _ => true,
         }
     }
@@ -513,11 +601,17 @@ impl Engine {
     /// project replayed the first one's crash journal as if that one had crashed, wrote into it,
     /// and saved over its work (until 2026-12-22; a double-click on the file is enough). `None`
     /// is no reason to refuse: the folder cannot be written, so there is no journal either.
-    fn claim(&mut self, side: &Path) -> Result<Option<(PathBuf, File)>, DawError> {
+    fn claim(&mut self, side: &Path, project: &Path) -> Result<Option<(PathBuf, File)>, DawError> {
         if self.lock.as_ref().is_some_and(|(held, _)| held == side) {
             return Ok(self.lock.take());
         }
-        let path = side.join("in-use.lock");
+        let in_use = || DawError::new(Code::ProjectInUse, "another Crucible has this project open");
+        // By another path to the same file it has another working folder.
+        let mine = self.lock.as_ref().map(|(held, _)| held.as_path());
+        if store::others(side).any(|dir| Some(dir.as_path()) != mine && is_locked(&dir) && store::is_of(&dir, project)) {
+            return Err(in_use());
+        }
+        let path = side.join(LOCK);
         let file = match std::fs::create_dir_all(side).and_then(|()| std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path)) {
             Ok(f) => f,
             Err(e) => {
@@ -525,9 +619,9 @@ impl Engine {
                 return Ok(None);
             }
         };
-        match file.try_lock() {
+        match lock_soon(&file) {
             Ok(()) => Ok(Some((side.to_path_buf(), file))),
-            Err(std::fs::TryLockError::WouldBlock) => Err(DawError::new(Code::ProjectInUse, "another Crucible has this project open")),
+            Err(std::fs::TryLockError::WouldBlock) => Err(in_use()),
             Err(std::fs::TryLockError::Error(e)) => {
                 diag::info(format!("{}: {e}; two windows on this project would not notice each other", path.display()));
                 Ok(None)
@@ -553,13 +647,66 @@ impl Engine {
         self.write_journal(&line);
     }
 
-    fn write_journal(&mut self, line: &str) {
-        if let Some(j) = &mut self.journal
-            && let Err(e) = j.append(line)
-        {
-            diag::warn(e.code, format!("{}. Crash recovery is off until the next save.", e.message));
-            self.journal = None;
+    pub(crate) fn write_journal(&mut self, line: &str) {
+        if self.replaying {
+            return;
         }
+        let written = match &mut self.journal {
+            Some(j) => j.append(line),
+            None => self.begin_journal(line),
+        };
+        match written {
+            Ok(()) if self.journal_off.take().is_some() => diag::info("the crash journal can be written again; it holds every change since the last save"),
+            Ok(()) => {}
+            Err(e) => self.no_journal(e),
+        }
+    }
+
+    /// There is no crash journal just now. Said once, not at every change while the disk stays full.
+    fn no_journal(&mut self, e: DawError) {
+        self.journal = None;
+        if self.journal_off.as_ref() != Some(&e.message) {
+            diag::warn(Code::JournalOff, &e.message);
+        }
+        self.journal_off = Some(e.message);
+    }
+
+    /// The journal of a project never saved begins with its first change, `line`, in a folder of its
+    /// own. One that could not be written begins again with what the project has become since the last
+    /// save. (Until 2026-12-28 there was none for the first, and the second stayed off until the next
+    /// save, which only the log knew.)
+    fn begin_journal(&mut self, line: &str) -> Result<(), DawError> {
+        if self.journal_unread {
+            return Err(DawError::new(Code::JournalOff, self.journal_off.clone().unwrap_or_default()));
+        }
+        let dir = match &self.file {
+            Some(f) => side_of(f),
+            None => self.work_folder()?,
+        };
+        // It is replayed on an empty project, unless this one began as another, which is there then.
+        if self.file.is_none() && (self.saved != Project::default() || !self.states.is_empty()) && store::find(&dir).is_err() {
+            store::write(&self.saved, &store::file_in(&dir, &self.saved.name), &self.states)?;
+        }
+        // (One that holds something is never begun over, whatever else is believed about it.)
+        if self.file.is_none() && self.journal_off.is_none() && store::read_journal(&dir).is_ok_and(|l| l.lines.is_empty()) {
+            let mut j = Journal::start(&dir, 0)?;
+            j.append(line)?;
+            self.journal = Some(j);
+            return Ok(());
+        }
+        self.journal_anew(&dir)
+    }
+
+    /// A journal that says in one line what the project has become since the last save, and after it what
+    /// was heard of a take that runs: written in one piece, so it is there whole or not at all.
+    fn journal_anew(&mut self, dir: &Path) -> Result<(), DawError> {
+        self.journal = None;
+        std::fs::create_dir_all(dir).map_err(|e| DawError::new(Code::JournalOff, format!("{}: {e}", dir.display())))?;
+        let mut lines = vec![store::change_line(&self.saved, &self.project, None)];
+        lines.extend(record::lines(&mut self.take, true));
+        self.journal = Some(Journal::start_with(dir, self.stamp.map_or(0, |s| s.print), &lines.join("\n"))?);
+        self.journal_no += 1; // the steps before it are not in it
+        Ok(())
     }
 
     /// A track by `#id`, by 1-based position, or by name (case-insensitive).
@@ -601,7 +748,9 @@ impl Engine {
     /// and with it the crash journal: until 2026-12-22 changes left with "Don't save" came back as
     /// recovered the next time the project was opened.
     fn reset(&mut self, project: Project, file: Option<PathBuf>) {
+        self.journal = None;
         if let Some(old) = self.file.take()
+            && !self.journal_unread
             && let Err(err) = store::clear_journal(&side_of(&old))
         {
             diag::warn(err.code, &err.message);
@@ -609,22 +758,29 @@ impl Engine {
         if let Some(t) = self.take.take() {
             diag::event("RECORD", format!("the take of {} keys was dropped with its project", t.presses()));
         }
+        play::stop_for(self, "another project was loaded"); // the take has gone before, so it cannot land in the wrong one
+        self.lap = laps::Lap::default();
         self.rack.clear();
         self.lock = None;
-        self.sources.clear(); // the sound held for the old project
+        // The sound and the outlines held for the old project. Others, not these emptied: what is still being
+        // read for that one (`Ahead`) lands where nobody has it. The next project looks for its files itself.
+        self.sources = audio::Sources::default();
         self.saved = project.clone();
         self.project = project;
         self.folder = file.as_deref().map(store::project_folder);
         self.file = file;
         self.old_layout = false;
+        self.states.clear();
         self.stamp = None;
-        self.sources.forget_looks();
-        self.peaks.clear(); // drawn from files as they were; the next project looks for itself
         self.outlines.clear();
+        self.brought.clear();
+        if let Some(s) = &mut self.scratch {
+            s.keep = false; // dropped on the person's word
+        }
         self.scratch = None;
         self.undo.clear();
         self.redo.clear();
-        self.journal = None;
+        (self.journal_off, self.journal_unread) = (None, false);
         self.journal_no += 1;
     }
 
@@ -638,10 +794,11 @@ impl Engine {
         let moves = |s: Option<&Step>| s.is_some_and(|s| clock(&s.before) != clock(&self.project));
         let what = match name {
             "project.tempo" => "the tempo cannot change",
+            "midi.place" if args.flag("tempo") == Some(true) => "the tempo cannot change",
             "project.rate" => "the sample rate cannot change",
             "undo" if moves(self.undo.last()) => "the tempo or the sample rate cannot change",
             "redo" if moves(self.redo.last()) => "the tempo or the sample rate cannot change",
-            "project.new" | "project.open" if args.flag("discard") != Some(true) => "the project cannot change",
+            "project.new" | "project.open" | "project.recover" if args.flag("discard") != Some(true) => "the project cannot change",
             // It takes the instruments away from the keyboards while it runs.
             "project.export" => "nothing can be exported",
             _ => return Ok(()),
@@ -656,47 +813,94 @@ impl Engine {
         Ok(())
     }
 
-    /// The journal in `folder`, to go on with.
-    fn open_journal(&self, folder: &Path) -> Result<Journal, DawError> {
-        Journal::open(folder, self.stamp.map_or(0, |s| s.print))
+    /// Go on with the journal in `folder`.
+    fn go_on_with(&mut self, folder: &Path) {
+        let r = std::fs::create_dir_all(folder).map_err(|e| DawError::new(Code::JournalOff, format!("{}: {e}", folder.display())));
+        match r.and_then(|()| Journal::open(folder, self.stamp.map_or(0, |s| s.print))) {
+            Ok(j) => self.journal = Some(j),
+            Err(e) => self.no_journal(e),
+        }
     }
 
-    /// Replay a crashed session's journal. Returns how many commands were replayed, and why not all.
-    fn recover(&mut self, folder: &Path, lines: &[String]) -> (usize, Option<String>) {
-        let mut done = 0;
+    /// Replay a crashed session's journal. How many of its changes came back; why not all of them, if so
+    /// (W5010); and what came back of a take that was running.
+    fn recover(&mut self, folder: &Path, lines: &[String]) -> (usize, Option<String>, Option<String>) {
+        self.replaying = true;
+        let (mut done, mut take, mut failed) = (0, None, None);
+        let short = |line: &str| line.chars().take(200).collect::<String>();
+        let mut good: Vec<&str> = Vec::new();
         for (n, line) in lines.iter().enumerate() {
-            let result = match store::read_change(line, &self.project) {
+            if line.starts_with(store::TAKE) {
+                // Nothing builds on it, so what comes after it is not lost with it.
+                match record::read_back(&mut take, line) {
+                    true => good.push(line),
+                    false => failed = Some((n, format!("'{}' is damaged, so some of what was played is missing", short(line)))),
+                }
+                continue;
+            }
+            // A bug of ours is a line that failed, like any other: what came back before it stays, and the
+            // journal goes on. (Until 2026-12-28 it stayed off for the rest of the session, unsaid.)
+            let before = self.project.clone();
+            let replay = || match store::read_change(line, &self.project) {
                 Some(r) => r.map(|(step, project)| self.becomes(step, project)).map_err(|why| DawError::new(Code::BadArgument, why)),
                 None => command::split_statements(line).and_then(|stmts| {
-                    stmts.iter().try_for_each(|tokens| {
-                        let name = tokens.first().map_or("", |t| t.text.as_str());
-                        let spec = command::find(&ALL_SPECS, name)
-                            .filter(|s| matches!(s.effect, Effect::Edit | Effect::History | Effect::Clipboard))
-                            .ok_or_else(|| DawError::new(Code::BadArgument, format!("'{name}' cannot appear in a journal")))?;
-                        let args = command::parse(spec, &tokens[1..])?;
-                        self.run(spec, args).map(|_| ())
-                    })
+                    // One a line is written. Of two, by damage, the first was done, and with the second the line
+                    // counted as failed: what it had done stood in the song and not in the journal that goes on.
+                    let tokens = match stmts.as_slice() {
+                        [] => return Ok(()),
+                        [one] => one,
+                        _ => return Err(DawError::new(Code::BadArgument, "it is damaged: two commands in one line")),
+                    };
+                    let name = tokens.first().map_or("", |t| t.text.as_str());
+                    let spec = command::find(&ALL_SPECS, name)
+                        .filter(|s| matches!(s.effect, Effect::Edit | Effect::History | Effect::Clipboard))
+                        .ok_or_else(|| DawError::new(Code::BadArgument, format!("'{name}' cannot appear in a journal")))?;
+                    self.run(spec, command::parse(spec, &tokens[1..])?).map(|_| ())
                 }),
             };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(replay)).unwrap_or_else(|fault| {
+                self.project = before;
+                Err(DawError::caught(fault))
+            });
             if let Err(e) = result {
-                let kept = store::set_journal_aside(folder).map(|p| p.display().to_string()).unwrap_or_else(|e| e.to_string());
-                let shown: String = line.chars().take(200).collect();
-                let why = format!("journal line {} '{shown}' failed: {e}. Full journal kept as {kept}", n + 1);
-                diag::warn(Code::RecoveryIncomplete, &why);
-                // Re-journal what was replayed, so the recovered state is still crash-safe.
-                // A failure here is said out loud (review A8): crash recovery is then off.
-                match self.open_journal(folder).and_then(|mut j| lines[..n].iter().try_for_each(|l| j.append(l)).map(|()| j)) {
-                    Ok(j) => self.journal = Some(j),
-                    Err(e) => diag::warn(e.code, format!("{}. Crash recovery is off until the next save.", e.message)),
-                }
-                return (done, Some(why));
+                failed = Some((n, format!("'{}' failed: {e}", short(line))));
+                break;
             }
-            done += 1;
+            good.push(line);
+            done += usize::from(store::is_change(line));
         }
-        self.journal = self.open_journal(folder)
-            .map_err(|e| diag::warn(e.code, format!("{}. Crash recovery is off until the next save.", e.message)))
-            .ok();
-        (done, None)
+        self.replaying = false;
+        let mut missing = None;
+        match failed {
+            None => self.go_on_with(folder),
+            Some((n, why)) => {
+                // Not in the folder of a project never saved: that one goes with the first save.
+                let into = if self.file.is_some() { folder } else { folder.parent().unwrap_or(folder) };
+                let why = match store::set_journal_aside(folder, into) {
+                    // What was replayed is journaled again, so it is still safe from a crash.
+                    Ok(kept) => {
+                        match Journal::start_with(folder, self.stamp.map_or(0, |s| s.print), &good.join("\n")) {
+                            Ok(j) => self.journal = Some(j),
+                            Err(e) => self.no_journal(e),
+                        }
+                        format!("journal line {} {why}. Full journal kept as {}", n + 1, kept.display())
+                    }
+                    Err(e) => {
+                        self.leave_journal(e);
+                        format!("journal line {} {why}. The full journal is still in {}", n + 1, folder.display())
+                    }
+                };
+                diag::warn(Code::RecoveryIncomplete, &why);
+                missing = Some(format!("W5010: {}", why.replace('\n', " ")));
+            }
+        }
+        (done, missing, take.and_then(|t| record::bring_back(self, t)))
+    }
+
+    /// The journal in the way cannot be read or moved: nothing is written over it.
+    fn leave_journal(&mut self, e: DawError) {
+        self.no_journal(e);
+        self.journal_unread = true;
     }
 
     /// A journal line said what the project became, and by which command if that is an undo step.
@@ -704,7 +908,11 @@ impl Engine {
         let before = std::mem::replace(&mut self.project, project);
         if let Some(command) = step {
             self.history.push(command.clone());
-            self.push_undo(Step { command, before, drag: None, journal: self.journal_no });
+            // As `run` does it: `--join` is the last argument of the commands that have it.
+            match self.undo.last_mut().filter(|_| command.ends_with(" --join on")) {
+                Some(s) => s.command = command,
+                None => self.push_undo(Step { command, before, drag: None, journal: self.journal_no }),
+            }
             self.redo.clear();
         }
     }
@@ -712,9 +920,13 @@ impl Engine {
 
 // ---------------------------------------------------------------- the command table
 
+/// Held open in a project's working folder by the program that has the project open.
+pub(crate) const LOCK: &str = "in-use.lock";
 const KINDS: &[&str] = &["audio", "instrument"];
 pub(crate) const ON_OFF: &[&str] = &["on", "off"];
 const DISCARD: command::Arg = opt("discard", Kind::Bool, "drop unsaved changes instead of refusing");
+/// The last argument of a command that has it (`Engine::becomes`).
+pub(crate) const JOIN: command::Arg = opt("join", Kind::Bool, "make it part of the undo step before it");
 /// For the commands that write a file the person named (2026-12-22): never over one silently.
 pub(crate) const REPLACE: command::Arg = opt("replace", Kind::Bool, "write over a file of that name instead of refusing");
 pub(crate) const TRACK: command::Arg = req("track", Kind::Track, "name, position (1, 2, ...) or id (#3)");
@@ -722,7 +934,29 @@ pub(crate) const TRACK: command::Arg = req("track", Kind::Track, "name, position
 const DRAG: command::Arg = opt("drag", Kind::Bool, "sent by the window while a fader is dragged: heard at once; the whole drag is one undo step, kept by the same command without it");
 
 /// The engine's command table: the rows below plus the clip, note and clipboard rows in clips.rs.
-static ALL_SPECS: LazyLock<Vec<Spec<Engine>>> = LazyLock::new(|| SPECS.iter().chain(clips::SPECS).chain(audio::SPECS).chain(fx::SPECS).chain(play::SPECS).chain(rack::SPECS).chain(listen::SPECS).chain(devices::SPECS).chain(trail::SPECS).map(|s| Spec { ..*s }).collect());
+static ALL_SPECS: LazyLock<Vec<Spec<Engine>>> = LazyLock::new(|| {
+    [
+        SPECS,
+        recent::SPECS,
+        clips::SPECS,
+        takes::SPECS,
+        notes::SPECS,
+        audio::SPECS,
+        smf::SPECS,
+        fx::SPECS,
+        play::SPECS,
+        click::SPECS,
+        laps::SPECS,
+        rack::SPECS,
+        listen::SPECS,
+        devices::SPECS,
+        trail::SPECS,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|s| Spec { ..*s })
+    .collect()
+});
 
 static SPECS: &[Spec<Engine>] = &[
     Spec {
@@ -738,10 +972,39 @@ static SPECS: &[Spec<Engine>] = &[
             req("folder", Kind::Text, "the project's .crucible file, or its folder"),
             DISCARD,
             opt("no-recover", Kind::Bool, "set a crash journal aside instead of replaying it"),
+            opt("as-copy", Kind::Bool, "open it as a new project that is not saved yet, as one of project.versions, or one out of a ZIP file, always is"),
         ],
         help: "Open a project. Unsaved changes from a crash are replayed from its journal.",
         effect: Effect::File,
         run: project_open,
+    },
+    Spec {
+        name: "project.versions",
+        args: &[opt("file", Kind::Text, "another project's file, which may be damaged or gone (default: the project that is open)")],
+        help: "What the project's file held before its last saves: the last ten, and one a day for two weeks. Open one with project.open; the project's file stays as it is.",
+        effect: Effect::Read,
+        run: project_versions,
+    },
+    Spec {
+        name: "project.unsaved",
+        args: &[],
+        help: "Projects that were never saved and whose session ended without a word (a crash, a restart of Windows).",
+        effect: Effect::Read,
+        run: project_unsaved,
+    },
+    Spec {
+        name: "project.recover",
+        args: &[req("folder", Kind::Text, "its folder, as project.unsaved gives it"), DISCARD],
+        help: "Open a project that was never saved, with everything that was done to it.",
+        effect: Effect::File,
+        run: project_recover,
+    },
+    Spec {
+        name: "project.forget",
+        args: &[req("folder", Kind::Text, "its folder, as project.unsaved gives it")],
+        help: "Delete a project that was never saved.",
+        effect: Effect::System,
+        run: project_forget,
     },
     Spec {
         name: "project.save",
@@ -792,7 +1055,7 @@ static SPECS: &[Spec<Engine>] = &[
     },
     Spec {
         name: "project.rate",
-        args: &[req("hz", Kind::Int, "44100, 48000, 88200, 96000, 176400 or 192000"), opt("convert", Kind::Bool, "agree to convert audio at other rates while it plays")],
+        args: &[req("hz", Kind::Int, "44100, 48000, 88200, 96000, 176400 or 192000"), opt("convert", Kind::Bool, "agree to convert audio at other rates while it plays"), JOIN],
         help: "Set the project sample rate. Audio at other rates is refused unless --convert is given.",
         effect: Effect::Edit,
         run: project_rate,
@@ -817,6 +1080,7 @@ static SPECS: &[Spec<Engine>] = &[
             opt("name", Kind::Text, "track name (default: Audio, Instrument or Input and a number)"),
             opt("kind", Kind::Choice(KINDS), "only names the track: audio (default) or instrument. Any track holds audio and MIDI clips, an input and an instrument (D-060)"),
             opt("input", Kind::Text, "a track that hears the interface's input live: 1, 2, ... or a pair such as 1-2 (D-057)"),
+            JOIN,
         ],
         help: "Add a track at the end.",
         effect: Effect::Edit,
@@ -935,21 +1199,66 @@ fn project_new(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     Ok(Reply::new(format!("New project '{name}' (not saved yet)"), json!({ "name": name })))
 }
 
+/// W5024 for a reply.
+fn off_text(why: &str) -> String {
+    format!("W5024: {why}. Until it can be written, a crash loses what was changed since the last save.")
+}
+
+/// Whether a program has this working folder's project open.
+fn is_locked(side: &Path) -> bool {
+    File::open(side.join(LOCK)).is_ok_and(|f| matches!(lock_soon(&f), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Lock it, if nobody has it. Another program that only looks whether it is locked has it for a moment
+/// too, which does not count.
+pub(crate) fn lock_soon(file: &File) -> Result<(), std::fs::TryLockError> {
+    for _ in 0..4 {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            r => return r,
+        }
+    }
+    file.try_lock()
+}
+
+/// Whether a file is where programs put what may be cleared away at any time. By its path alone: every
+/// save asks this of every recording, and a share that is gone takes half a minute to say so.
+pub(crate) fn is_temporary(file: &Path) -> bool {
+    let plain = |p: &Path| p.to_string_lossy().to_lowercase().replace('\\', "/");
+    // Windows gives the folder in its short form (LONGNA~1) or in full; files come with either.
+    static TEMP: LazyLock<[PathBuf; 2]> = LazyLock::new(|| {
+        let temp = diag::temp_dir();
+        [std::fs::canonicalize(&temp).unwrap_or_else(|_| temp.clone()), temp]
+    });
+    let file = plain(file);
+    TEMP.iter().any(|t| file.strip_prefix(plain(t).trim_start_matches("//?/").trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/')))
+}
+
 fn project_open(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     e.refuse_if_dirty(a)?;
     let path = PathBuf::from(a.need_text("folder")?);
-    let loaded = store::load(&path)?;
+    let loaded = store::load(&path).map_err(|mut err| {
+        let kept = if err.code == Code::ProjectReadFailed { store::versions_of(&path).len() } else { 0 };
+        if kept > 0 {
+            err.message.push_str(&format!(". {kept} earlier version{} of it {} kept", if kept == 1 { "" } else { "s" }, if kept == 1 { "is" } else { "are" }));
+        }
+        err
+    })?;
+    let temporary = is_temporary(&loaded.file);
+    if a.flag("as-copy") == Some(true) || store::version_of(&loaded.file).is_some() || temporary && !store::is_known(&loaded.file, loaded.stamp.print) {
+        return open_copy(e, loaded);
+    }
     let (file, folder) = (loaded.file.clone(), store::project_folder(&loaded.file));
     let side = side_of(&file);
     // Opened again over itself, its journal holds what is being discarded, not a crash.
     let own = e.lock.as_ref().is_some_and(|(held, _)| *held == side);
-    let lock = e.claim(&side)?;
+    let lock = e.claim(&side, &file)?;
     // An old folder's journal moves into the working folder, once. Left there (until 2026-12-23) its
     // changes came back at every opening, also when they had been dropped.
     if loaded.old_layout && side != folder && store::pending_journal(&side).is_empty() && !store::pending_journal(&folder).is_empty() {
         let from = folder.join(store::JOURNAL_FILE);
         match std::fs::create_dir_all(&side).and_then(|()| std::fs::copy(&from, side.join(store::JOURNAL_FILE))) {
-            Ok(_) => match store::set_journal_aside(&folder) {
+            Ok(_) => match store::set_journal_aside(&folder, &folder) {
                 Ok(p) => diag::info(format!("the old folder's crash journal was taken over; it is kept as {}", p.display())),
                 Err(err) => diag::info(format!("the old folder's crash journal was taken over, but could not be renamed: {err}")),
             },
@@ -957,69 +1266,132 @@ fn project_open(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             Err(err) => diag::warn(Code::RecoveryIncomplete, format!("the old crash journal could not be moved beside the project ({err}); it is still at {}", from.display())),
         }
     }
+    let mut text = String::new();
+    let mut left = files::patiently(|| store::read_journal(&side));
+    // Under another path to this project there may be what a crash left, and its older versions.
+    let mut there = if own { Vec::new() } else { store::under_other_paths(&file, loaded.stamp.print) };
+    there.retain(|t| !is_locked(&t.dir));
+    let left_there = there.iter().find(|t| left.as_ref().is_ok_and(|l| l.lines.is_empty()) && store::left_for(t, &file, &side)).cloned();
+    if let Some(t) = &left_there {
+        match store::bring_journal(t, &side) {
+            Ok(()) => diag::info(format!("the crash journal was in {}, for {}", t.dir.display(), t.was.display())),
+            Err(err) => {
+                let why = format!("the unsaved changes of an earlier session are in {} and could not be brought here: {err}", t.dir.join(store::JOURNAL_FILE).display());
+                diag::warn(Code::RecoveryIncomplete, &why);
+                text.push_str(&format!("\nW5010: {why}"));
+            }
+        }
+        left = store::read_journal(&side);
+    }
+    for t in &there {
+        store::bring_versions(t, &side);
+    }
     // What a crash left behind was made on the file as it was then. If somebody else has saved it
     // since (another computer on a share, or a backup put back), their work stays as it is.
-    let left = store::pending_journal(&side).len();
-    let older = store::journal_is_for(&side).is_some_and(|print| print != loaded.stamp.print);
-    let aside = if !own && left > 0 && (older || a.flag("no-recover") == Some(true)) { Some(store::set_journal_aside(&side)?) } else { None };
+    let (changes, older, mut in_the_way) = match &left {
+        Ok(l) => (l.changes(), l.print.is_some_and(|print| print != loaded.stamp.print), None),
+        Err(err) => (0, false, Some(err.to_string())),
+    };
+    let pending = left.is_ok_and(|l| l.lines.iter().any(|l| store::is_change(l) || l.starts_with(store::TAKE))) && !own;
+    if let Some(why) = &mut in_the_way {
+        *why = match store::set_journal_aside(&side, &side) {
+            Ok(to) => format!("the journal of the changes an earlier session did not save cannot be read ({why}); it is kept as {}", to.display()),
+            Err(_) => format!("the journal of the changes an earlier session did not save cannot be read ({why}); it is still in {}", side.display()),
+        };
+        diag::warn(Code::RecoveryIncomplete, &*why);
+        text.push_str(&format!("\nW5010: {why}"));
+    }
+    let aside = if pending && (older || a.flag("no-recover") == Some(true)) { Some(store::set_journal_aside(&side, &side)?) } else { None };
     if older
-        && left == 0
-        && let Err(err) = store::clear_journal(&side)
+        && !pending
+        && let Err(err) = Journal::start(&side, loaded.stamp.print)
     {
         // It holds no change, only the version it was begun for: what is done now belongs to this one.
         diag::warn(err.code, &err.message);
-    }
-    // The plugins' settings come out of the file into the working folder, where the plugins
-    // are loaded from.
-    let mut text = String::new();
-    for (name, bytes) in &loaded.states {
-        let dir = side.join(store::STATE_DIR);
-        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(name), bytes)) {
-            diag::warn(Code::StateSaveFailed, format!("{}: {err}", dir.join(name).display()));
-            text.push_str(&format!("\nE4007: a plugin's saved settings could not be set out for loading ({err}); it starts with its defaults."));
-        }
     }
     let name = loaded.project.name.clone();
     e.reset(loaded.project, Some(file.clone()));
     e.lock = lock;
     e.stamp = Some(loaded.stamp);
+    e.states = loaded.states;
     e.old_layout = loaded.old_layout;
     e.history.clear();
+    if let Some(why) = in_the_way.filter(|_| side.join(store::JOURNAL_FILE).exists()) {
+        e.leave_journal(DawError::new(Code::JournalOff, why));
+    }
 
-    let pending = store::pending_journal(&side);
     text.insert_str(0, &format!("Opened '{name}' from {}", file.display()));
-    let mut recovered = 0;
     match aside {
         Some(aside) if older => {
-            let why = format!("Crucible ended without saving {left} change{} to this project, and the file has been saved since, perhaps on another computer. They were made on the older version, so they were left out; they are kept in {}", if left == 1 { "" } else { "s" }, aside.display());
+            let why = format!("Crucible ended without saving {changes} change{} to this project, and the file has been saved since, perhaps on another computer. They were made on the older version, so they were left out; they are kept in {}", if changes == 1 { "" } else { "s" }, aside.display());
             diag::warn(Code::RecoveryIncomplete, &why);
             text.push_str(&format!("\nW5010: {why}"));
         }
         Some(aside) => text.push_str(&format!("\nThe unsaved changes from an earlier session were set aside in {}", aside.display())),
         None => {}
     }
-    if !pending.is_empty() {
-        let failed;
-        (recovered, failed) = e.recover(&side, &pending);
-        text.push_str(&format!(
-            "\nRecovered {recovered} of {} unsaved changes from an earlier session that did not save. Save to keep them, or undo them.",
-            pending.len()
-        ));
-        if let Some(why) = failed {
-            text.push_str(&format!("\nW5010: {}", why.replace('\n', " ")));
-        }
+    // Read again: opened over itself, it has just been emptied.
+    let lines = store::pending_journal(&side);
+    let (recovered, pending, take) = take_up(e, &side, &lines, &mut text);
+    // Not surely this very project: whoever opens a copy must know whose changes these are.
+    let from = left_there.as_ref().filter(|t| !t.sure && (pending > 0 || take.is_some())).map(|t| &t.was);
+    if let Some(was) = from {
+        text.push_str(&format!("\nThe unsaved changes were made in {}, which is not there now.", was.display()));
     }
-    if e.journal.is_none() {
-        // No journal is no reason not to open the project: say so and go on (W5024).
-        match std::fs::create_dir_all(&side).map_err(|err| DawError::new(Code::JournalOff, format!("{}: {err}", side.display()))).and_then(|()| e.open_journal(&side)) {
-            Ok(j) => e.journal = Some(j),
-            Err(err) => {
-                diag::warn(Code::JournalOff, &err.message);
-                text.push_str(&format!("\nW5024: {}. Crash recovery is off until the next save.", err.message));
+    // The file has another name since the crash: that one counts, not the one the journal knows, or the
+    // next save would move the file back to its old name. And with its folder the recordings moved that
+    // the journal names by their old place.
+    if let Some(t) = &left_there {
+        let old = t.was.file_stem().map(|n| n.to_string_lossy().into_owned()).filter(|n| *n != name && *n == e.project.name);
+        let moved = audio::moved_along(e, &t.was, &[&folder]);
+        if old.is_some() || !moved.is_empty() {
+            if old.is_some() {
+                e.project.name.clone_from(&name);
+            }
+            store::rename_files(&mut e.project, |f| moved.get(f).cloned());
+            follow_save(e, old.as_deref().unwrap_or(&name), &moved);
+            if let Err(err) = e.journal_anew(&side) {
+                e.no_journal(err);
             }
         }
     }
-    // Audio is used where it is (D-049): say what is not there, so it can be found.
+    if e.journal.is_none() && e.journal_off.is_none() {
+        // No journal is no reason not to open the project: said, and gone on (W5024).
+        e.go_on_with(&side);
+    }
+    if temporary {
+        text.push_str("\nThis project is in a temporary folder, which is cleared away by itself. Save it in another one with Save as to keep it.");
+    }
+    let missing = say_files(e, &mut text);
+    if !temporary {
+        e.note_recent(&file, None);
+    }
+    Ok(Reply::new(text, json!({ "name": name, "folder": folder, "file": file, "recovered": recovered, "pending": pending, "recovered_from": from, "take": take, "missing": missing, "temporary": temporary })))
+}
+
+/// Replay what a crash left behind, and say what came of it: how many changes came back, of how many, and
+/// what of a take that was running.
+fn take_up(e: &mut Engine, folder: &Path, lines: &[String], text: &mut String) -> (usize, usize, Option<String>) {
+    if lines.is_empty() {
+        return (0, 0, None);
+    }
+    let mut pending = lines.iter().filter(|l| store::is_change(l)).count();
+    let (mut recovered, missing, take) = e.recover(folder, lines);
+    if recovered == pending && e.project == e.saved {
+        (recovered, pending) = (0, 0); // an edit and its undo: nothing to save, and nothing to tell
+    }
+    if pending > 0 {
+        text.push_str(&format!("\nRecovered {recovered} of {pending} unsaved changes from an earlier session that did not save. Save to keep them, or undo them."));
+    }
+    for s in missing.iter().chain(&take) {
+        text.push_str(&format!("\n{s}"));
+    }
+    (recovered, pending, take)
+}
+
+/// Audio is used where it is (D-049): say what is not there, so it can be found, and what will have to
+/// be fetched. Returns the missing ones.
+fn say_files(e: &mut Engine, text: &mut String) -> Vec<String> {
     let missing = audio::missing(&e.project, &e.sources);
     if !missing.is_empty() {
         diag::warn(Code::AudioMissing, format!("{} audio file(s) missing: {}", missing.len(), missing.join(", ")));
@@ -1031,17 +1403,107 @@ fn project_open(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             missing.join(", ")
         ));
     }
-    Ok(Reply::new(text, json!({ "name": name, "folder": folder, "file": file, "recovered": recovered, "pending": pending.len(), "missing": missing })))
+    let online: Vec<String> = store::audio_files(&e.project).into_iter().filter(|f| e.sources.there(f) && diag::only_online(Path::new(f))).collect();
+    if !online.is_empty() {
+        let why = format!("{} audio file{} only online; Windows fetches {} when first read: {}", online.len(), if online.len() == 1 { " is" } else { "s are" }, if online.len() == 1 { "it" } else { "each" }, online.join(", "));
+        diag::warn(Code::OnlyOnline, &why);
+        text.push_str(&format!("\nW5035: {why}"));
+    }
+    missing
+}
+
+/// `project.open --as-copy`, and an older version always: a new project, not saved yet, that has
+/// everything of that one. Its folder holds what it began as, so a crash does not lose it either.
+///
+/// So is one out of the system's temporary folder (a double-click inside a ZIP file or a mail): nobody
+/// chose that place, and it is cleared away. (Opened there, it was saved there as well, and what a crash
+/// left of it was kept for a file that nobody opens a second time.) Not one that somebody has saved there.
+fn open_copy(e: &mut Engine, loaded: store::Loaded) -> Result<Reply, DawError> {
+    let (name, temporary) = (loaded.project.name.clone(), is_temporary(&loaded.file));
+    e.reset(Project::default(), None);
+    (e.project, e.states) = (loaded.project, loaded.states);
+    e.history.clear();
+    let mut text = format!("Opened a copy of '{name}', not saved yet, from {}", loaded.file.display());
+    if temporary {
+        // Its folder is made with its first change (`begin_journal`). Until then there is nothing to save:
+        // it is still where it came from.
+        e.saved = e.project.clone();
+        text.push_str("\nThis project was opened out of a ZIP file, a mail or another temporary folder, which is cleared away by itself. Saving will ask for a folder.");
+    } else {
+        let begun = e.work_folder().and_then(|dir| {
+            store::write(&e.project, &store::file_in(&dir, &name), &e.states)?;
+            Journal::start(&dir, 0)
+        });
+        match begun {
+            Ok(j) => e.journal = Some(j),
+            Err(err) => e.no_journal(err),
+        }
+    }
+    let missing = say_files(e, &mut text);
+    Ok(Reply::new(text, json!({ "name": name, "folder": null, "file": null, "copy_of": loaded.file, "recovered": 0, "pending": 0, "missing": missing, "temporary": temporary })))
+}
+
+fn project_versions(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let all = match a.text("file") {
+        Some(f) => store::versions_of(Path::new(f)),
+        None => e.file.as_deref().map(|f| store::versions(&side_of(f))).unwrap_or_default(),
+    };
+    let mut text = if all.is_empty() { "No older versions yet: one is kept at every save from the second on".to_string() } else { format!("{} older version{}, the newest first", all.len(), if all.len() == 1 { "" } else { "s" }) };
+    for v in &all {
+        text.push_str(&format!("\n  {}  {:>7} KB  {}", diag::local_time(v.saved), v.size.div_ceil(1024), v.file.display()));
+    }
+    Ok(Reply::new(text, json!({ "versions": all.iter().map(|v| json!({ "file": v.file, "saved_unix": v.saved, "size": v.size })).collect::<Vec<_>>() })))
+}
+
+fn project_unsaved(_: &mut Engine, _: &Args) -> Result<Reply, DawError> {
+    let all = scratch::left();
+    let mut text = if all.is_empty() { "No project was left behind without having been saved".to_string() } else { "Never saved, from sessions that ended without a word".to_string() };
+    for l in &all {
+        text.push_str(&format!("\n  {}  '{}', {} change{}  {}", diag::local_time(l.changed), l.name, l.changes, if l.changes == 1 { "" } else { "s" }, l.dir.display()));
+    }
+    Ok(Reply::new(text, json!({ "unsaved": all.iter().map(|l| json!({ "folder": l.dir, "name": l.name, "changed_unix": l.changed, "changes": l.changes })).collect::<Vec<_>>() })))
+}
+
+fn project_recover(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    e.refuse_if_dirty(a)?;
+    let left = scratch::Scratch::left(Path::new(a.need_text("folder")?))?;
+    let dir = left.dir.clone();
+    let journal = store::read_journal(&dir).map_err(|err| DawError::new(Code::ProjectReadFailed, format!("{}: {err}", dir.join(store::JOURNAL_FILE).display())))?;
+    // It began as an empty project, or as the one that is kept there.
+    let began = store::find(&dir).ok().map(|f| store::load(&f)).transpose()?;
+    e.reset(Project::default(), None);
+    e.scratch = Some(left);
+    e.history.clear();
+    if let Some(l) = began {
+        (e.project, e.states) = (l.project, l.states);
+    }
+    let mut text = String::new();
+    // (It stays marked to be kept until it is saved or dropped: `project.recover` was all a command line did.)
+    let (recovered, pending, take) = take_up(e, &dir, &journal.lines, &mut text);
+    let name = e.project.name.clone();
+    text.insert_str(0, &format!("Opened '{name}', which was never saved. Save it to keep it"));
+    let missing = say_files(e, &mut text);
+    Ok(Reply::new(text, json!({ "name": name, "folder": null, "file": null, "recovered": recovered, "pending": pending, "take": take, "missing": missing })))
+}
+
+fn project_forget(_: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let mut left = scratch::Scratch::left(Path::new(a.need_text("folder")?))?;
+    left.keep = false;
+    let dir = left.dir.clone();
+    drop(left);
+    Ok(Reply::text(format!("Deleted {}", dir.display())))
 }
 
 fn project_save(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     // A save that fails leaves the project as it was (review 2026-12-03, A4): not renamed, and
     // after --copy-audio not pointing at the copies. A save is not an edit, so `run` does not
-    // roll it back by itself. Nothing after the file is written can fail (see `save_to`).
+    // roll it back by itself. Nothing after the file is written can fail (see `save_to`). A bug of ours on
+    // the way is a save that failed too: the plugins' new sounds counted as saved after one. So is one that
+    // was stopped while it copied.
     let before = e.project.clone();
     let mut made = Made::default();
-    let r = save_to(e, a, &mut made);
-    if r.is_err() {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_to(e, a, &mut made))).unwrap_or_else(|fault| Err(DawError::caught(fault)));
+    if !made.written {
         e.project = before;
         made.undo();
     }
@@ -1056,10 +1518,12 @@ struct Made {
     /// Folders that were not there before, the innermost first.
     folders: Vec<PathBuf>,
     files: Vec<PathBuf>,
-    /// Plugins whose changed settings were written down.
-    plugins: Vec<crucible_plugin_host::Instance>,
+    /// Plugins whose changed settings were written down, by track.
+    plugins: Vec<(u32, crucible_plugin_host::Instance)>,
     /// The new place's working folder, taken for this program (`claim`).
     lock: Option<(PathBuf, File)>,
+    /// The project's file is in place: nothing is undone any more.
+    written: bool,
 }
 
 impl Made {
@@ -1117,6 +1581,17 @@ fn follow_save(e: &mut Engine, old_name: &str, moved: &HashMap<String, String>) 
     }
 }
 
+/// The audio files that the project uses no more and undo, redo or the clipboard still do.
+fn only_in_steps(e: &Engine) -> Vec<String> {
+    let copied = e.clipboard.items.iter().filter_map(|(_, _, c)| match &c.content {
+        Content::Audio { source, .. } => Some(source.clone()),
+        _ => None,
+    });
+    let used = store::audio_files(&e.project);
+    let all: HashSet<String> = e.undo.iter().chain(&e.redo).flat_map(|s| store::audio_files(&s.before)).chain(copied).collect();
+    all.into_iter().filter(|f| !used.contains(f)).collect()
+}
+
 fn save_to(e: &mut Engine, a: &Args, made: &mut Made) -> Result<Reply, DawError> {
     let named = e.project.name.clone();
     let target = match a.text("folder") {
@@ -1129,9 +1604,13 @@ fn save_to(e: &mut Engine, a: &Args, made: &mut Made) -> Result<Reply, DawError>
         }
         Some(f) if Path::new(f).file_name().is_some_and(|n| n == store::PROJECT_FILE) => Path::new(f).parent().map(Path::to_path_buf).unwrap_or_default(),
         Some(f) => PathBuf::from(f),
-        None => e.folder.clone().ok_or_else(|| {
-            DawError::new(Code::BadArgument, "this project has never been saved; give a folder: project.save <folder>")
-        })?,
+        None => {
+            let folder = e.folder.clone().ok_or_else(|| DawError::new(Code::BadArgument, "this project has never been saved; give a folder: project.save <folder>"))?;
+            // Only a folder the person has just named is made. (Until 2026-12-28 one that had been
+            // renamed in Explorer was made again, and the newest work went where nobody looked.)
+            folder_there(&folder)?;
+            folder
+        }
     };
     // A new project takes the folder's name, so files and titles agree.
     if e.project.name == "Untitled"
@@ -1162,92 +1641,144 @@ fn save_to(e: &mut Engine, a: &Args, made: &mut Made) -> Result<Reply, DawError>
     let side = side_of(&file);
     if !e.lock.as_ref().is_some_and(|(held, _)| *held == side) {
         // Taken before anything is written, and given up again if the save fails.
-        made.lock = e.claim(&side)?;
+        made.lock = e.claim(&side, &file)?;
     }
     // Audio is used where it is (D-049). --copy-audio brings it into the project's folder, for
     // taking the project to another machine. A file in the unsaved project's own folder always
-    // comes along, as that folder goes once the project is saved.
+    // comes along, as that folder goes once the project is saved; and one in the system's temporary
+    // folder, which goes when it likes.
     let all = a.flag("copy-audio") == Some(true);
+    // (One that is gone from there already was told of when the project was opened; until 2026-12-28 every
+    // save complained of it.)
     let scratch = e.scratch.as_ref().map(|s| s.dir.clone());
-    let audio::Gathered { bytes, moved, missing } = audio::gather(e, &target, &mut made.files, |f| all || scratch.as_deref().is_some_and(|s| f.starts_with(s)))?;
+    let stays = is_temporary(&target);
+    let goes = |f: &Path| scratch.as_deref().is_some_and(|s| f.starts_with(s)) || (!stays && is_temporary(f) && f.is_file());
+    // With that folder would go what only undo, redo or the clipboard still use: a clip cut before the first
+    // save was red and silent when it was pasted after it.
+    let also = if scratch.is_some() { only_in_steps(e).into_iter().filter(|f| Path::new(f).is_file() && goes(Path::new(f))).collect() } else { Vec::new() };
+    let gathered = audio::gather(e, &target, &mut made.files, also, |f| all || goes(f));
+    e.progress.done.store(0, Relaxed);
+    e.progress.total.store(0, Relaxed);
+    let Some(audio::Gathered { bytes, moved, missing }) = gathered? else {
+        return Ok(Reply::new("Stopped; nothing was saved", json!({ "cancelled": true })));
+    };
     let copied = match made.files.len() {
         0 => String::new(),
         n => format!(" ({n} audio file{} copied into its folder, {:.1} MB)", if n == 1 { "" } else { "s" }, bytes as f64 / 1_048_576.0),
     };
-    // Each instrument's settings are written out as the plugin gives them, then go into the
-    // project's file (D-046).
-    let from = e.side();
-    let mut problems = rack::save_states(e, &side, from.as_deref(), &mut made.plugins);
-    let mut states = store::States::new();
-    for inst in e.project.tracks.iter().filter_map(|t| t.instrument.as_ref()) {
-        let Some(name) = &inst.state else { continue };
-        match std::fs::read(side.join(store::STATE_DIR).join(name)) {
-            Ok(bytes) => drop(states.insert(name.clone(), bytes)),
-            Err(err) => problems.push(format!("{}: {}'s saved settings could not be read back ({err}); the file is saved without them", Code::StateSaveFailed.id(), inst.name)),
-        }
-    }
+    // The instruments' settings go into the project's file with it (D-046).
+    let (states, mut problems) = rack::save_states(e, &mut made.plugins);
+    // Said, but nothing of this project is missing in its file.
+    let mut notes: Vec<String> = Vec::new();
+    // What the file holds now is kept first, whoever wrote it.
+    let not_kept = |err: std::io::Error| {
+        diag::warn(Code::VersionNotKept, format!("{}: {err}", side.display()));
+        format!("{}: what the file held before this save could not be kept in {}: {err}", Code::VersionNotKept.id(), side.display())
+    };
+    notes.extend(store::keep_version(&file, &side).err().map(not_kept));
+    let was_in = e.side();
     let stamp = store::write(&e.project, &file, &states)?;
+    made.written = true;
     // Saved. Nothing after this line may fail the save: 0.0.4 returned an error here when the
     // journal could not be reset, and the window kept saying the project was unsaved.
     let before = e.file.replace(file.clone());
     e.stamp = Some(stamp);
+    e.states = states;
+    rack::saved(e, &made.plugins);
     if let Some(lock) = made.lock.take() {
         e.lock = Some(lock);
     }
     follow_save(e, &named, &moved);
     e.folder = Some(target.clone());
     e.saved = e.project.clone();
-    // The same project under a new name in the same folder: its old file would be a second,
-    // stale project there. A folder from before format 8: its old files are moved aside.
-    // Not when only the case of a letter changed: that is the file just written. And not when
-    // somebody else has saved it since: that is their work.
-    if let Some(old) = before.as_deref().filter(|o| !theirs && !same_file(o, &file) && o.extension().is_some_and(|x| x.eq_ignore_ascii_case(store::EXTENSION)) && o.parent().is_some_and(|d| same_folder(d, &target)))
-        && let Err(err) = std::fs::remove_file(old)
-    {
-        diag::warn(Code::ProjectSaveFailed, format!("the project's file under its old name, {}, could not be removed: {err}", old.display()));
+    let mut renamed = None;
+    // The project was given a new name (project.rename): its old file would be a second, stale project
+    // there. What it held is kept, with its older versions. Not after a Save as: until 2026-12-28 that
+    // deleted the snapshot somebody had just opened. Not when only the case of a letter changed: that is
+    // the file just written. And not when somebody else has saved it since: that is their work.
+    if let Some(old) = before.as_deref().filter(|o| a.text("folder").is_none() && !theirs && !same_file(o, &file) && o.extension().is_some_and(|x| x.eq_ignore_ascii_case(store::EXTENSION))) {
+        store::move_versions(&side_of(old), &side, false);
+        renamed = Some(old);
+        match store::keep_version(old, &side) {
+            Ok(()) => {
+                if let Err(err) = std::fs::remove_file(old) {
+                    diag::warn(Code::ProjectSaveFailed, format!("the project's file under its old name, {}, could not be removed: {err}", old.display()));
+                }
+            }
+            Err(err) => notes.push(not_kept(err)),
+        }
     }
-    for p in store::retire_old_layout(&target) {
-        diag::warn(Code::ProjectSaveFailed, &p);
+    // A folder from before format 8 has its old files moved aside by its first save. Only that: other
+    // programs have files with those names too.
+    if e.old_layout && before.as_deref().and_then(Path::parent).is_some_and(|d| same_folder(d, &target)) {
+        for p in store::retire_old_layout(&target) {
+            diag::warn(Code::ProjectSaveFailed, &p);
+        }
+        renamed = before.as_deref();
     }
     e.old_layout = false;
+    if stays {
+        notes.push("It is in a temporary folder, which is cleared away by itself: save it in another one with Save as to keep it.".into());
+    }
     // Let go of the old journal before starting the new one, so no handle of ours holds the file.
     e.journal = None;
     e.journal_no += 1;
-    let mut journal_off = None;
-    match std::fs::create_dir_all(&side).map_err(|err| DawError::new(Code::JournalOff, format!("{}: {err}", side.display()))).and_then(|()| Journal::start(&side, stamp.print)) {
-        Ok(j) => e.journal = Some(j),
-        Err(err) => {
-            diag::warn(err.code, &err.message);
-            journal_off = Some(err.message);
+    e.journal_off = None;
+    // One that could not be read when the project was opened may be free to be moved by now.
+    let unread = std::mem::take(&mut e.journal_unread) && was_in.as_deref().is_some_and(|d| store::set_journal_aside(d, d).is_err());
+    let here = was_in.as_deref() == Some(side.as_path());
+    if unread && here {
+        e.leave_journal(DawError::new(Code::JournalOff, format!("{} cannot be read or moved", side.join(store::JOURNAL_FILE).display())));
+    } else {
+        match std::fs::create_dir_all(&side).map_err(|err| DawError::new(Code::JournalOff, format!("{}: {err}", side.display()))).and_then(|()| Journal::start(&side, stamp.print)) {
+            Ok(j) => {
+                e.journal = Some(j);
+                record::write_down(e, true); // a take goes on through a save
+            }
+            Err(err) => e.no_journal(err),
         }
     }
     // Save as, or a new name: the old file's unsaved changes went into the new one, so they
     // must not come back into the old project the next time it opens.
-    if let Some(old) = before.as_deref().map(side_of).filter(|s| *s != side)
+    if let Some(old) = was_in.filter(|_| !here && !unread)
         && let Err(err) = store::clear_journal(&old)
     {
         diag::warn(err.code, &err.message);
     }
     // The unsaved project's folder is no longer needed. Playback may still be reading from it;
     // then it goes when the project is replaced or the program closes.
+    if let Some(s) = &mut e.scratch {
+        s.keep = false;
+    }
     if e.player.is_none() {
         e.scratch = None;
     }
     let mut text = format!("Saved '{}' to {}{copied}", e.project.name, file.display());
     problems.extend(missing.iter().map(|m| format!("{}: {m}", Code::AudioMissing.id())));
-    for p in &problems {
+    for p in problems.iter().chain(&notes) {
         text.push_str(&format!("\n{p}"));
     }
-    if let Some(m) = &journal_off {
-        text.push_str(&format!("\nW5024: {m}. Crash recovery is off until the next save."));
+    if let Some(why) = &e.journal_off {
+        text.push_str(&format!("\n{}", off_text(why)));
     }
-    Ok(Reply::new(text, json!({ "name": e.project.name, "folder": target, "file": file, "problems": problems, "journal_off": journal_off })))
+    if !stays {
+        e.note_recent(&file, renamed);
+    }
+    Ok(Reply::new(text, json!({ "name": e.project.name, "folder": target, "file": file, "problems": problems, "notes": notes, "temporary": stays, "journal_off": e.journal_off })))
 }
 
 /// A project file's working folder (D-046): out of sight in the per-user folder, or, on a system
 /// without one, the project's own folder as before format 8.
 pub(crate) fn side_of(file: &Path) -> PathBuf {
     store::side_dir(file).unwrap_or_else(|| store::project_folder(file))
+}
+
+/// E5033 if the project's folder is gone: nothing goes into it, or it would be made again.
+pub(crate) fn folder_there(folder: &Path) -> Result<(), DawError> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    Err(DawError::new(Code::ProjectFolderGone, format!("{} is not there any more: it was moved or renamed, or its drive is not connected. Save the project in another place with Save as", folder.display())))
 }
 
 /// Whether two paths name the same folder. A folder that does not exist yet is never the same.
@@ -1292,11 +1823,11 @@ fn project_info(e: &mut Engine, _: &Args) -> Result<Reply, DawError> {
         p.tracks.len(),
         e.undo.len(),
         e.redo.len(),
-        if e.journal.is_some() { "on (crash recovery)" } else { "off until the first save" },
+        e.journal_off.as_ref().map_or("on (crash recovery)".to_string(), |why| format!("off: {why}")),
     );
     let data = json!({ "name": p.name, "folder": e.folder, "dirty": e.is_dirty(), "sample_rate": p.sample_rate,
         "tempo_bpm": p.tempo_bpm, "time_signature": p.time_signature, "master_gain_db": p.master_gain_db,
-        "tracks": p.tracks.len(), "undo": e.undo.len(), "redo": e.redo.len(), "journal": e.journal.is_some() });
+        "tracks": p.tracks.len(), "undo": e.undo.len(), "redo": e.redo.len(), "journal": e.journal_off.is_none(), "journal_off": e.journal_off });
     Ok(Reply::new(text, data))
 }
 
@@ -1306,17 +1837,21 @@ fn project_rename(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 }
 
 fn project_tempo(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
-    let bpm = range("tempo", a.need_number("bpm")?, 20.0, 999.0, " BPM")?;
-    // Audio keeps its real length: see `clips::retime`.
+    set_tempo(e, range("tempo", a.need_number("bpm")?, 20.0, 999.0, " BPM")?);
+    Ok(Reply::new(format!("Tempo {} BPM", e.project.tempo_bpm), json!({ "tempo_bpm": e.project.tempo_bpm })))
+}
+
+/// Audio keeps its real length: see `clips::retime`.
+fn set_tempo(e: &mut Engine, bpm: f64) {
     let old = e.project.frames_per_tick();
     e.project.tempo_bpm = bpm;
     let (new, rate) = (e.project.frames_per_tick(), e.project.sample_rate);
     for i in 0..e.project.clips.len() {
         if e.project.clips[i].has_audio_file() {
-            clips::retime(e.project.clip_mut(i), old, new, rate);
+            let c = e.project.clip_mut(i);
+            clips::retime(c, old, new, rate, c.start);
         }
     }
-    Ok(Reply::new(format!("Tempo {} BPM", e.project.tempo_bpm), json!({ "tempo_bpm": e.project.tempo_bpm })))
 }
 
 fn project_signature(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
@@ -1571,6 +2106,29 @@ mod tests {
         }
     }
 
+    /// Until 2026-12-28 a bug in one command left the window waiting for its answer for ever.
+    #[test]
+    fn a_panic_in_a_command_is_an_answer_and_changes_nothing() {
+        static HALFWAY: Spec<Engine> = Spec {
+            name: "test.panic",
+            args: &[],
+            help: "",
+            effect: Effect::Edit,
+            run: |e, _| {
+                e.project.tracks.clear();
+                panic!("a bug halfway")
+            },
+        };
+        let mut e = Engine::new();
+        run(&mut e, "track.add Piano").unwrap();
+        let before = e.project().clone();
+        let err = e.run(&HALFWAY, command::parse(&HALFWAY, &[]).unwrap()).unwrap_err();
+        assert_eq!((err.code, err.message.as_str()), (Code::Panic, "a bug halfway"));
+        assert_eq!(e.project(), &before, "what it had begun is taken back");
+        run(&mut e, "track.gain Piano -6; undo; undo").unwrap();
+        assert!(e.project().tracks.is_empty(), "the engine goes on, and its undo is whole");
+    }
+
     #[test]
     fn edits_undo_redo_and_failed_commands_change_nothing() {
         let mut e = Engine::new();
@@ -1656,9 +2214,9 @@ mod tests {
         // A new name: the file follows on the next save, and the old one does not stay behind.
         run(&mut e, "project.rename Second; project.save").unwrap();
         assert_eq!(listing(&dir), ["Second.crucible"]);
-        // Saving to a named file: the file's name is the project's.
+        // Saving to a named file: the file's name is the project's. The one it came from stays.
         run(&mut e, &format!("project.save \"{}\"", dir.join("Third.crucible").display())).unwrap();
-        assert_eq!((e.project().name.as_str(), listing(&dir)), ("Third", vec!["Third.crucible".to_string()]));
+        assert_eq!((e.project().name.as_str(), listing(&dir)), ("Third", vec!["Second.crucible".to_string(), "Third.crucible".into()]));
         tidy(&e);
 
         // A folder from before format 8, with unsaved changes in its journal.

@@ -15,7 +15,9 @@
 //!
 //! Working files are kept out of sight in the per-user folder, `projects/<key>/` ([`side_dir`]):
 //! `journal.log` (commands since the last save, one per line, for crash recovery), the waveform
-//! cache and the plugins' settings as loose files. Losing them loses nothing that was saved.
+//! cache, and what the project's file held before each save (`versions/`, [`keep_version`]). Losing
+//! them loses nothing that was saved. (Until 2026-12-28 also the plugins' settings as loose files,
+//! which every save went through: a full system disk then took them out of the project's file.)
 //!
 //! Before format 8 a project was a folder holding `project.json`, `journal.log`, `plugin-state/`
 //! and `cache/`. Such a folder still opens; its first save writes the one file and moves the old
@@ -25,7 +27,8 @@
 //! - **Plain data.** `Project` is a struct of values. No behaviour beyond small helpers; the
 //!   engine's commands are the only code that changes it.
 //! - **Atomic save.** Write a temporary file, flush it to disk, rename it over the old one. A
-//!   crash mid-save leaves the previous save intact.
+//!   crash mid-save leaves the previous save intact. Writes go through `crucible_diagnostics::files`,
+//!   where a test can make each of them fail.
 //! - **Validate on load.** A hand-edited or damaged file is refused with a reason, never half-used.
 //! - **Nothing machine-specific.** No device names, buffer sizes or plugin paths. The exception,
 //!   accepted with D-049: an audio file outside the project's folder is named by its full path.
@@ -37,10 +40,10 @@
 //! Portability: std file I/O only. `rename` replaces the target atomically on Windows, macOS
 //! and Linux. No OS-specific code.
 
-use crucible_diagnostics::{Code, DawError};
+use crucible_diagnostics::{Code, DawError, files};
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -56,11 +59,11 @@ use std::sync::Arc;
 /// (`rate`, D2 of the 2026-12-03 review). An older file's ticks are scaled up when it is read.
 /// 11: a track is a track (D-060): no `kind`; any track holds audio and MIDI clips, an input and an
 /// instrument. An older file's `kind` is ignored when it is read; an older build cannot read this one.
-pub const FORMAT: u32 = 11;
+/// 12: a clip can be muted (`mute`); an older build would play it.
+pub const FORMAT: u32 = 12;
 /// A project file's extension.
 pub const EXTENSION: &str = "crucible";
-/// Folder for plugin settings as loose files, one per instrument: in the working folder
-/// ([`side_dir`]) since format 8, in the project folder before.
+/// Folder for plugin settings as loose files, one per instrument, in a project's folder before format 8.
 pub const STATE_DIR: &str = "plugin-state";
 /// The project file of the layout before format 8.
 pub const PROJECT_FILE: &str = "project.json";
@@ -69,6 +72,11 @@ pub const JOURNAL_FILE: &str = "journal.log";
 pub const OLD_LAYOUT_DIR: &str = "before one-file projects";
 const STATES_KEY: &str = "plugin_states";
 const SIDE_NOTE: &str = "which project.txt";
+const SIDE_NOTE_SAYS: &str = "Crucible's working files for ";
+/// Where the working folder keeps what the project's file held before ([`keep_version`]).
+const VERSIONS_DIR: &str = "versions";
+/// In a working folder: what a crash left there was offered to the project under another path.
+const OFFERED: &str = "offered";
 
 /// Musical time resolution: ticks per quarter note. Positions are whole ticks, never floats, so
 /// edits never drift. It divides by 2, 3, 4, 5, 6, 8, 10, 12, 15 and 16, as 960 did.
@@ -81,6 +89,12 @@ const SIDE_NOTE: &str = "which project.txt";
 pub const PPQ: i64 = 9_600_000;
 /// The resolution before format 10. An older file's ticks are multiplied by `PPQ / OLD_PPQ`.
 pub const OLD_PPQ: i64 = 960;
+
+/// Further out than any clip can be put. Nothing that adds up positions needs to fear their size:
+/// until 2026-12-28 a damaged file could hold one that did not fit, and the sum wrapped round.
+const FAR: i64 = 1 << 53;
+/// Louder than any fader goes, in dB. Far above it the mix is not sound but numbers that are none.
+const LOUD: f64 = 144.0;
 
 /// Sample rates a project may use.
 pub const SAMPLE_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
@@ -136,11 +150,18 @@ pub struct Clip {
     pub fade_in: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub fade_out: i64,
+    /// Not heard, in playback or in an export; everything else about it stays (Q35).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mute: bool,
     pub content: Content,
 }
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !v
 }
 
 /// How many frames `frames` at `from` Hz become at `to` Hz: the exact ratio rounded up, in
@@ -151,6 +172,14 @@ pub fn frames_at(frames: u64, from: u32, to: u32) -> u64 {
         return frames;
     }
     (u128::from(frames) * u128::from(to)).div_ceil(u128::from(from)) as u64
+}
+
+/// The frame nearest to a tick, at `fpt` frames a tick; half way between two, the later one. Half a
+/// frame is common (a sixteenth at 120 BPM is 5,512.5 frames at 44.1 kHz), and the sum may come out a
+/// hair below it: a thousandth of a frame is allowed for that, or the same place moved by a whole
+/// minute could round the other way.
+pub fn frame_of(tick: i64, fpt: f64) -> i64 {
+    (tick as f64 * fpt + 0.5 + 1.0 / 1024.0).floor() as i64
 }
 
 impl Clip {
@@ -271,8 +300,8 @@ pub struct Instrument {
     pub vendor: String,
     #[serde(default)]
     pub version: String,
-    /// The plugin's settings as of the last save: a file name in the project's `plugin-state`
-    /// folder. The plugin's own format; Crucible never looks inside.
+    /// The plugin's settings as of the last save: their name among those inside the project's file
+    /// ([`States`]). The plugin's own format; Crucible never looks inside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }
@@ -342,6 +371,12 @@ impl Project {
         f64::from(self.sample_rate) * 60.0 / (self.tempo_bpm * PPQ as f64)
     }
 
+    /// The frame a tick lies on. The edges of clips, the notes in them, the song's end and the part an
+    /// export writes all come from here, so what meets at a tick meets at a frame.
+    pub fn frame_at(&self, tick: i64) -> i64 {
+        frame_of(tick, self.frames_per_tick())
+    }
+
     /// Multiply every tick in the project by `k`: positions, lengths, fades, notes and the end.
     /// For reading a file from before format 10. `None` if a value would not fit.
     fn scale_ticks(&mut self, k: i64) -> Option<()> {
@@ -382,16 +417,25 @@ impl Project {
         if self.track_index(c.track).is_none() {
             return Err(format!("clip #{} is on track #{}, which does not exist", c.id, c.track));
         }
+        // Far beyond any song, and far from where two of them no longer add up.
+        const FAR: i64 = 1 << 53;
+        let far = |ticks: &[i64]| ticks.iter().any(|t| *t > FAR);
+        if far(&[c.start, c.length, c.offset, c.fade_in, c.fade_out]) || matches!(&c.content, Content::Midi { notes } if notes.iter().any(|n| far(&[n.start, n.length]))) {
+            return Err(format!("clip #{} or a note in it lies too far out", c.id));
+        }
         if c.start < 0 {
             return Err(format!("clip #{} would start before bar 1", c.id));
         }
         if c.length <= 0 {
             return Err(format!("clip #{} would have no length", c.id));
         }
+        if [c.start, c.length, c.offset, c.fade_in, c.fade_out].into_iter().any(|t| t > FAR) {
+            return Err(format!("clip #{} would lie too far out", c.id));
+        }
         if c.offset < 0 {
             return Err(format!("clip #{} would start before its content begins", c.id));
         }
-        if !c.gain_db.is_finite() {
+        if !c.gain_db.is_finite() || c.gain_db > LOUD {
             return Err(format!("clip #{} has an invalid gain", c.id));
         }
         if c.fade_in < 0 || c.fade_out < 0 || c.fade_in + c.fade_out > c.length {
@@ -406,7 +450,7 @@ impl Project {
             }
             Content::Midi { notes } => notes
                 .iter()
-                .find(|n| n.pitch > 127 || !(1..=127).contains(&n.velocity) || n.length <= 0 || n.start < 0)
+                .find(|n| n.pitch > 127 || !(1..=127).contains(&n.velocity) || !(1..=FAR).contains(&n.length) || !(0..=FAR).contains(&n.start))
                 .map_or(Ok(()), |n| Err(format!("clip #{} has an invalid note (pitch {}, velocity {})", c.id, n.pitch, n.velocity))),
             _ => Ok(()),
         }
@@ -424,8 +468,15 @@ impl Project {
         if !(1..=32).contains(&beats) || ![1, 2, 4, 8, 16, 32].contains(&unit) {
             return Err(format!("time signature {beats}/{unit} is not valid"));
         }
-        if !self.master_gain_db.is_finite() {
-            return Err("master gain is not a number".into());
+        if !self.master_gain_db.is_finite() || self.master_gain_db > LOUD {
+            return Err(format!("master gain {} dB cannot be", self.master_gain_db));
+        }
+        if !(0..=FAR).contains(&self.end) {
+            return Err(format!("the song would end at {}", self.end));
+        }
+        // They are counted up, and a key on its way to an instrument has 24 bits for its track.
+        if self.next_track_id >= 1 << 24 || self.next_clip_id.max(self.next_effect_id) >= 1 << 31 {
+            return Err("its numbers for tracks, clips or effects are too high".into());
         }
         let mut ids = std::collections::HashSet::new();
         for t in &self.tracks {
@@ -435,8 +486,11 @@ impl Project {
             if t.id >= self.next_track_id {
                 return Err(format!("track id {} is not below next_track_id {}", t.id, self.next_track_id));
             }
-            if !t.gain_db.is_finite() || !(-1.0..=1.0).contains(&t.pan) {
+            if !t.gain_db.is_finite() || t.gain_db > LOUD || !(-1.0..=1.0).contains(&t.pan) {
                 return Err(format!("track {} has an invalid gain or pan", t.id));
+            }
+            if t.sound_in.len() > 2 || t.sound_in.contains(&0) {
+                return Err(format!("track {} hears inputs {:?}, which cannot be", t.id, t.sound_in));
             }
             if t.input_channel > 16 {
                 return Err(format!("track {} listens to MIDI channel {}, which does not exist", t.id, t.input_channel));
@@ -509,7 +563,7 @@ impl Stamp {
     /// that is gone, or only has another time on it, does not count.
     pub fn outdated(&self, file: &Path) -> bool {
         let now = look(file);
-        now.is_some() && now != self.look && std::fs::read(file).is_ok_and(|b| print_of(b) != self.print)
+        now.is_some() && now != self.look && files::patiently(|| std::fs::read(file)).is_ok_and(|b| print_of(b) != self.print)
     }
 }
 
@@ -555,7 +609,7 @@ pub fn find(path: &Path) -> Result<PathBuf, DawError> {
     }
 }
 
-/// The folder a project file is in: its audio lives in `audio` there.
+/// The folder a project file is in.
 pub fn project_folder(path: &Path) -> PathBuf {
     if path.is_dir() { path.to_path_buf() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() }
 }
@@ -649,26 +703,207 @@ pub fn rename_files(p: &mut Project, to: impl Fn(&str) -> Option<String>) {
 }
 
 /// The out-of-sight folder for a saved project's working files (D-046): its crash journal, its
-/// waveform cache and its plugins' settings as loose files. `<per-user folder>/projects/<key>`,
+/// waveform cache and its older versions. `<per-user folder>/projects/<key>`,
 /// where the key is made from the project file's full path, so a copy of a project made in the
 /// file manager never shares it. `None` on a system with no per-user folder.
 pub fn side_dir(file: &Path) -> Option<PathBuf> {
-    let full = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
-    let dir = crucible_diagnostics::data_dir()?.join("projects").join(format!("{:016x}", path_key(&full)));
+    let (dir, full) = side_path(file)?;
     // A note for people, and for telling which project a folder belongs to. Best effort.
     if std::fs::create_dir_all(&dir).is_ok() && !dir.join(SIDE_NOTE).exists() {
-        let _ = std::fs::write(dir.join(SIDE_NOTE), format!("Crucible's working files for {}\n", full.display()));
+        let _ = std::fs::write(dir.join(SIDE_NOTE), format!("{SIDE_NOTE_SAYS}{}\n", full.display()));
     }
     Some(dir)
+}
+
+/// Where that is, and the file's full path. Makes nothing.
+fn side_path(file: &Path) -> Option<(PathBuf, PathBuf)> {
+    let full = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    Some((crucible_diagnostics::data_dir()?.join("projects").join(format!("{:016x}", path_key(&full))), full))
+}
+
+/// Whether this program has saved the project where it is, or worked on it there: that begins a journal for
+/// it. By another path to the same file too (`%TEMP%` is often a short one).
+pub fn is_known(file: &Path, print: u64) -> bool {
+    side_path(file).is_some_and(|(dir, _)| dir.join(JOURNAL_FILE).exists() || others(&dir).any(|d| begun_for(&d) == Some(print) && is_of(&d, file)))
+}
+
+/// The project's file whose working folder this is.
+pub fn project_of(side: &Path) -> Option<PathBuf> {
+    let note = std::fs::read_to_string(side.join(SIDE_NOTE)).ok()?;
+    note.strip_prefix(SIDE_NOTE_SAYS).map(|p| PathBuf::from(p.trim_end_matches(['\r', '\n'])))
+}
+
+/// The working folders of all other projects.
+pub fn others(side: &Path) -> impl Iterator<Item = PathBuf> {
+    side.parent().and_then(|root| std::fs::read_dir(root).ok()).into_iter().flatten().flatten().map(|e| e.path()).filter(move |d| *d != side)
+}
+
+/// Whether the project this working folder belongs to is `file`, by another path: a share has a letter
+/// on one day and none on the other. Asks the disk or share both are on.
+pub fn is_of(side: &Path, file: &Path) -> bool {
+    project_of(side).is_some_and(|was| matches!((std::fs::canonicalize(&was), std::fs::canonicalize(file)), (Ok(a), Ok(b)) if a == b))
+}
+
+/// A working folder this project had under another path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub dir: PathBuf,
+    /// The project's file as it was called then.
+    pub was: PathBuf,
+    /// That path leads to this very file. Otherwise it leads nowhere now: the project was moved, or this
+    /// is a copy of one that is out of reach, which nobody can tell. So nothing is taken from that one.
+    pub sure: bool,
+    /// When its journal was written last.
+    written: u64,
+}
+
+/// Those there are, the one used last first: the drive or share has another letter now, or the project's
+/// folder or file was moved or renamed. Known by the very version of the file they were last used with
+/// (`print`). A copy whose original is there is another project, and is given nothing of it.
+/// (Until 2026-12-28 nobody looked: what a crash had left and the older versions seemed lost.)
+pub fn under_other_paths(file: &Path, print: u64) -> Vec<Elsewhere> {
+    let Some(side) = side_dir(file) else { return Vec::new() };
+    let mut all: Vec<Elsewhere> = others(&side).filter(|dir| begun_for(dir) == Some(print)).filter_map(|dir| {
+        let (was, sure) = (project_of(&dir)?, is_of(&dir, file));
+        let written = look(&dir.join(JOURNAL_FILE)).map_or(0, |(_, t)| t);
+        (sure || !was.exists()).then_some(Elsewhere { dir, was, sure, written })
+    }).collect();
+    all.sort_by_key(|e| std::cmp::Reverse((e.sure, e.written)));
+    // With a sure one nothing has to be guessed.
+    let sure = all.iter().filter(|e| e.sure).count();
+    all.truncate(if sure > 0 { sure } else { all.len() });
+    all
+}
+
+/// Whether what a crash left in `there` is for the project at `file`, whose working folder is `side`. Not
+/// if `side` was used later than that: it was given them then, and they were saved or dropped. And under
+/// another name it is most likely another song, begun from the same file: only the first is given them.
+pub fn left_for(there: &Elsewhere, file: &Path, side: &Path) -> bool {
+    let same_name = there.was.file_name().zip(file.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    look(&side.join(JOURNAL_FILE)).is_none_or(|(_, written)| there.written > written) && (there.sure || same_name || !there.dir.join(OFFERED).exists())
+        && read_journal(&there.dir).is_ok_and(|l| !l.lines.is_empty())
+}
+
+/// Bring the crash journal of `there` to the working folder `side`. It is moved if that is surely this
+/// project's, and else copied.
+pub fn bring_journal(there: &Elsewhere, side: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(side)?;
+    let (from, to) = (there.dir.join(JOURNAL_FILE), side.join(JOURNAL_FILE));
+    if there.sure {
+        return files::replace(&from, &to);
+    }
+    files::save(&to, &std::fs::read(&from)?)?;
+    let _ = std::fs::write(there.dir.join(OFFERED), "");
+    Ok(())
+}
+
+/// How many of the last versions are kept, and for how many days the last one of each day.
+const VERSIONS: usize = 10;
+const VERSION_DAYS: u64 = 14;
+
+/// What a project's file held before one of its saves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    pub file: PathBuf,
+    /// When it was saved, in seconds since 1970.
+    pub saved: u64,
+    pub size: u64,
+}
+
+/// The versions kept in a project's working folder, the newest first.
+pub fn versions(side: &Path) -> Vec<Version> {
+    let mut all: Vec<Version> = std::fs::read_dir(side.join(VERSIONS_DIR)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_project_file(p)).filter_map(|file| {
+        let saved = file.file_stem()?.to_str()?.parse().ok()?;
+        let size = std::fs::metadata(&file).ok()?.len();
+        Some(Version { file, saved, size })
+    }).collect();
+    all.sort_by_key(|v| std::cmp::Reverse(v.saved));
+    all
+}
+
+/// Those of the project at `path`, a file or a folder, which may be damaged or gone: by another path to the
+/// same file too. Makes nothing.
+pub fn versions_of(path: &Path) -> Vec<Version> {
+    let file = find(path).unwrap_or_else(|_| path.to_path_buf());
+    let side = side_path(&file).map_or_else(|| project_folder(&file), |(dir, _)| dir);
+    let own = versions(&side);
+    if !own.is_empty() {
+        return own;
+    }
+    // By its name first: each place asked after can be a share that is gone.
+    let called = |d: &Path| project_of(d).is_some_and(|was| was.file_name().zip(file.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)));
+    others(&side).filter(|d| called(d) && is_of(d, &file)).map(|d| versions(&d)).find(|v| !v.is_empty()).unwrap_or_default()
+}
+
+/// Keep what `file` holds, byte for byte, before a save takes its place: the last ten versions, and
+/// the last one of each day for two weeks. (Until 2026-12-28 every save replaced the only one there
+/// was, so one wrong save lost the good version.) They are in the working folder, not beside the
+/// project: a folder that is synced or sent to somebody does not grow by them.
+pub fn keep_version(file: &Path, side: &Path) -> std::io::Result<()> {
+    let old = match files::patiently(|| std::fs::read(file)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    let before = versions(side);
+    if before.first().is_some_and(|v| v.size == old.len() as u64 && std::fs::read(&v.file).is_ok_and(|b| b == old)) {
+        return Ok(()); // saved again without a change
+    }
+    // By when it was saved; and later than the one before it, whatever the clock says.
+    let saved = look(file).map_or(0, |(_, written)| written / 1_000_000_000).max(before.first().map_or(0, |v| v.saved + 1));
+    let dir = side.join(VERSIONS_DIR);
+    files::create_dir_all(&dir)?;
+    files::save(&dir.join(format!("{saved}.{EXTENSION}")), &old)?;
+    let mut day = u64::MAX;
+    for (n, v) in versions(side).into_iter().enumerate() {
+        let last_of_its_day = std::mem::replace(&mut day, v.saved / 86_400) != v.saved / 86_400;
+        if n >= VERSIONS && !(last_of_its_day && v.saved + VERSION_DAYS * 86_400 > saved) {
+            let _ = std::fs::remove_file(v.file);
+        }
+    }
+    Ok(())
+}
+
+/// The project has a new name or place, and with it another working folder: its older versions go along.
+/// `keep`: they stay there too, as links to the same files, which take no room.
+pub fn move_versions(from: &Path, to: &Path, keep: bool) {
+    for v in versions(from) {
+        let Some(new) = v.file.file_name().map(|n| to.join(VERSIONS_DIR).join(n)).filter(|n| !n.exists()) else { continue };
+        let _ = std::fs::create_dir_all(to.join(VERSIONS_DIR));
+        let _ = match keep {
+            true => std::fs::hard_link(&v.file, &new).or_else(|_| std::fs::copy(&v.file, &new).map(drop)),
+            false => std::fs::rename(&v.file, &new),
+        };
+    }
+}
+
+/// The older versions kept in `there` are those of the project whose working folder is `side`. If the
+/// drive they were for is not there at all, the project may still be on it, and keeps them too.
+pub fn bring_versions(there: &Elsewhere, side: &Path) {
+    let away = there.was.ancestors().last().is_some_and(|root| !root.exists());
+    move_versions(&there.dir, side, away && !there.sure);
+}
+
+/// The project's own file, if `file` is one of its older versions.
+pub fn version_of(file: &Path) -> Option<PathBuf> {
+    let dir = file.parent().filter(|d| d.file_name().is_some_and(|n| n == VERSIONS_DIR))?;
+    project_of(dir.parent()?)
 }
 
 pub fn load(path: &Path) -> Result<Loaded, DawError> {
     let file = find(path)?;
     let fail = |why: String| DawError::new(Code::ProjectReadFailed, format!("{}: {why}", file.display()));
     let look = look(&file); // before it is read: a change in between is found by its print
-    let text = std::fs::read_to_string(&file).map_err(|e| fail(e.to_string()))?;
+    let text = files::patiently(|| std::fs::read_to_string(&file)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => fail("it is damaged, or not a Crucible project (not text)".into()),
+        _ => fail(e.to_string()),
+    })?;
     let stamp = Stamp { look, print: print_of(text.bytes()) };
-    let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| fail(format!("not valid JSON ({e})")))?;
+    // A power cut can leave a file empty, or full of nothing.
+    let damaged = |e: serde_json::Error| match text.trim_matches(['\0', ' ', '\r', '\n']) {
+        "" => fail("the file is empty".into()),
+        _ => fail(format!("it is damaged, or not a Crucible project (not valid JSON: {e})")),
+    };
+    let mut value: serde_json::Value = serde_json::from_str(&text).map_err(damaged)?;
     let format = value.get("format").and_then(|f| f.as_u64()).ok_or_else(|| fail("no format number".into()))?;
     if format > u64::from(FORMAT) {
         return Err(DawError::new(
@@ -693,10 +928,12 @@ pub fn load(path: &Path) -> Result<Loaded, DawError> {
     project.validate().map_err(fail)?;
     // Ticks 10,000 times finer from format 10 (D-050): the same places, in the new unit.
     if format < 10 {
-        project.scale_ticks(PPQ / OLD_PPQ).ok_or_else(|| fail("a position or length is too large".into()))?;
+        project.scale_ticks(PPQ / OLD_PPQ).ok_or_else(|| "a position or length is too large".to_string()).and_then(|()| project.validate()).map_err(fail)?;
     }
-    // Audio files to full paths (D-049). Before format 9 they were names in the `audio` folder.
-    let folder = project_folder(&file);
+    // Audio files to full paths (D-049). Before format 9 they were names in the `audio` folder. An
+    // older version was written in the project's folder, not where it is kept, and under its name.
+    let written = version_of(&file).unwrap_or_else(|| file.clone());
+    let folder = if written == file { project_folder(&file) } else { written.parent().map(Path::to_path_buf).unwrap_or_default() };
     let folder = std::path::absolute(&folder).unwrap_or(folder);
     let base = if format < 9 { folder.join("audio") } else { folder };
     rename_files(&mut project, |s| Some(full_path(&base, s)));
@@ -712,16 +949,14 @@ pub fn load(path: &Path) -> Result<Loaded, DawError> {
                 states.insert(name, bytes);
             }
         }
-    } else if let Some(stem) = file.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty()) {
+    } else if let Some(stem) = written.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty()) {
         // The file is the project: renaming it in the file manager renames the project.
         project.name = stem;
     }
     Ok(Loaded { project, file, states, old_layout, stamp })
 }
 
-/// Save atomically as `<name>.crucible` in `folder`, creating it if needed. Refuses a non-empty
-/// folder that is not already a Crucible project, so a typo cannot scatter files into an
-/// unrelated folder. Returns the file written.
+/// Save atomically as `<name>.crucible` in `folder`, creating it if needed. Returns the file written.
 pub fn save(project: &Project, folder: &Path, states: &States) -> Result<PathBuf, DawError> {
     check_target(folder)?;
     let file = file_in(folder, &project.name);
@@ -729,19 +964,13 @@ pub fn save(project: &Project, folder: &Path, states: &States) -> Result<PathBuf
     Ok(file)
 }
 
-/// Whether a project may be saved into `folder`: one that does not exist yet, an empty one, or
-/// one that holds a Crucible project (of either layout).
+/// Whether a project may be saved into `folder`: any there is, or one that does not exist yet. A
+/// project is one file (D-046), so it does no harm beside others; the commonest place for one is
+/// the folder its recordings are in. (Until 2026-12-28 that was refused: "already holds other files".
+/// The rule was from when a save made several.)
 pub fn check_target(folder: &Path) -> Result<(), DawError> {
-    let fail = |why: String| DawError::new(Code::ProjectSaveFailed, format!("{}: {why}", folder.display()));
-    if folder.exists() {
-        if !folder.is_dir() {
-            return Err(fail("exists and is not a folder".into()));
-        }
-        let is_project = folder.join(PROJECT_FILE).exists() || !project_files(folder).is_empty();
-        let empty = std::fs::read_dir(folder).map_err(|e| fail(e.to_string()))?.next().is_none();
-        if !is_project && !empty {
-            return Err(fail("the folder already holds other files and is not a Crucible project".into()));
-        }
+    if folder.exists() && !folder.is_dir() {
+        return Err(DawError::new(Code::ProjectSaveFailed, format!("{}: exists and is not a folder", folder.display())));
     }
     Ok(())
 }
@@ -751,7 +980,7 @@ pub fn check_target(folder: &Path) -> Result<(), DawError> {
 pub fn write(project: &Project, file: &Path, states: &States) -> Result<Stamp, DawError> {
     let fail = |why: String| DawError::new(Code::ProjectSaveFailed, format!("{}: {why}", file.display()));
     let folder = project_folder(file);
-    std::fs::create_dir_all(&folder).map_err(|e| fail(format!("creating the folder: {e}")))?;
+    files::create_dir_all(&folder).map_err(|e| fail(format!("creating the folder: {}", files::why(&folder, &e))))?;
     let mut stored = project.clone();
     let base = std::path::absolute(&folder).unwrap_or_else(|_| folder.clone());
     rename_files(&mut stored, |f| Some(stored_path(&base, f)));
@@ -766,12 +995,17 @@ pub fn write(project: &Project, file: &Path, states: &States) -> Result<Stamp, D
     json.push('\n');
     let tmp = folder.join(format!("{}.tmp", file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     let write = || -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
+        let mut f = files::create(&tmp)?;
         f.write_all(json.as_bytes())?;
-        f.sync_all()?;
+        f.sync()?;
         Ok(())
     };
-    let done = write().map_err(|e| fail(format!("writing {}: {e}", tmp.display()))).and_then(|()| std::fs::rename(&tmp, file).map_err(|e| fail(format!("replacing the project file: {e}"))));
+    let done = write()
+        .map_err(|e| fail(format!("writing {}: {}", tmp.display(), files::why(&tmp, &e))))
+        .and_then(|()| files::replace(&tmp, file).map_err(|e| match std::fs::metadata(file) {
+            Ok(m) if m.permissions().readonly() => fail(format!("it cannot be written over, because it is marked read-only ({e})")),
+            _ => fail(format!("replacing the project file: {e}")),
+        }));
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -842,9 +1076,9 @@ mod base64 {
 
 /// Append-only list of the commands applied since the last save. Each line is flushed to the
 /// operating system as it is written, so it survives a crash of the program. `folder` in these
-/// functions is the project's working folder ([`side_dir`]).
+/// functions is the project's working folder ([`side_dir`]), or the folder of one never saved.
 pub struct Journal {
-    file: File,
+    file: files::Out,
 }
 
 impl Journal {
@@ -852,9 +1086,14 @@ impl Journal {
     /// changes in it were made on ([`Stamp`]).
     pub fn open(folder: &Path, print: u64) -> Result<Journal, DawError> {
         let path = folder.join(JOURNAL_FILE);
-        let file = OpenOptions::new().create(true).append(true).open(&path);
-        let mut j = file.map(|file| Journal { file }).map_err(|e| DawError::new(Code::ProjectSaveFailed, format!("opening {}: {e}", path.display())))?;
-        if journal_is_for(folder).is_none() {
+        let off = |e| DawError::new(Code::JournalOff, format!("opening {}: {e}", path.display()));
+        let begun = read_journal(folder).map_err(off)?;
+        if begun.cut {
+            // Written again without the half a line, which would be a whole one with the next behind it.
+            return Journal::start_with(folder, begun.print.unwrap_or(print), &begun.lines.join("\n"));
+        }
+        let mut j = files::append(&path).map(|file| Journal { file }).map_err(off)?;
+        if begun.print.is_none() {
             j.append(&format!("{FOR}{print:016x}"))?;
         }
         Ok(j)
@@ -866,10 +1105,17 @@ impl Journal {
     /// save after the first on a share failed (Dzyan, 2026-11-28).
     pub fn start(folder: &Path, print: u64) -> Result<Journal, DawError> {
         let path = folder.join(JOURNAL_FILE);
-        let file = OpenOptions::new().create(true).write(true).truncate(true).open(&path);
-        let mut j = file.map(|file| Journal { file }).map_err(|e| DawError::new(Code::JournalOff, format!("starting {}: {e}", path.display())))?;
+        let mut j = files::create(&path).map(|file| Journal { file }).map_err(|e| DawError::new(Code::JournalOff, format!("starting {}: {e}", path.display())))?;
         j.append(&format!("{FOR}{print:016x}"))?;
         Ok(j)
+    }
+
+    /// A journal that holds `lines`, in place of one that could not be gone on with. What was in
+    /// that one is there until this one is, whole: the disk may still be full.
+    pub fn start_with(folder: &Path, print: u64, lines: &str) -> Result<Journal, DawError> {
+        let path = folder.join(JOURNAL_FILE);
+        files::save(&path, format!("{FOR}{print:016x}\n{lines}\n").as_bytes()).map_err(|e| DawError::new(Code::JournalOff, format!("writing {}: {e}", path.display())))?;
+        Journal::open(folder, print)
     }
 
     pub fn append(&mut self, command: &str) -> Result<(), DawError> {
@@ -917,6 +1163,11 @@ pub fn read_change(line: &str, before: &Project) -> Option<Result<(Option<String
     let text = line.strip_prefix(CHANGE)?;
     let read = || {
         let Change { step, mut project, order } = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        // The number of the version that crashed. The song goes on in this one, as an opened file does.
+        if project.format > FORMAT {
+            return Err(format!("it was written by a newer Crucible (format {})", project.format));
+        }
+        project.format = FORMAT;
         let mut clips: std::collections::HashMap<u32, Arc<Clip>> = before.clips.iter().map(|c| (c.id, c.clone())).collect();
         clips.extend(project.clips.drain(..).map(|c| (c.id, c)));
         for id in order {
@@ -928,35 +1179,111 @@ pub fn read_change(line: &str, before: &Project) -> Option<Result<(Option<String
     Some(read())
 }
 
+/// The project's name in what [`change_line`] wrote.
+pub fn name_in_change(line: &str) -> Option<String> {
+    serde_json::from_str::<Change>(line.strip_prefix(CHANGE)?).ok().map(|c| c.project.name)
+}
+
+/// How a line begins that holds what the keyboards played in a take that runs (`crucible-engine`'s
+/// `record.rs`). Not a change to the project until Stop makes one of it.
+pub const TAKE: &str = "!take ";
+/// What follows it when the take is over.
+pub const TAKE_END: &str = "end";
+
+/// A journal as it is on the disk.
+#[derive(Debug, Default)]
+pub struct Left {
+    /// The version of the project's file ([`Stamp`]) its changes were made on. `None`: it does not
+    /// say, as before 2026-12-23.
+    pub print: Option<u64>,
+    /// The commands, changes and takes in it, in order.
+    pub lines: Vec<String>,
+    /// Its last line has no end: the power went, or the disk was full.
+    pub cut: bool,
+}
+
+/// What a change that was cut off is marked with, so that it is never taken for a shorter one:
+/// `--db -1` may have been `--db -12`.
+const CUT: &str = "!cut off: ";
+
+/// Whether a line of a journal changed the project. A take has not yet, and a copy only filled the
+/// clipboard: it is there for a paste further on.
+pub fn is_change(line: &str) -> bool {
+    !line.starts_with(TAKE) && !line.starts_with("edit.copy ")
+}
+
+impl Left {
+    /// How many changes to the project it holds.
+    pub fn changes(&self) -> usize {
+        self.lines.iter().filter(|l| is_change(l)).count()
+    }
+}
+
+/// Read a folder's journal. None there is an empty one; one that cannot be read is an error. Bytes
+/// that are not text spoil the line they are in and no other. (Until 2026-12-28 both counted as an
+/// empty journal: nothing was said, and the next save emptied it.)
+pub fn read_journal(folder: &Path) -> std::io::Result<Left> {
+    let bytes = match std::fs::read(folder.join(JOURNAL_FILE)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Left::default()),
+        r => r?,
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut left = Left::default();
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match l.strip_prefix(FOR) {
+            Some(n) => left.print = left.print.or_else(|| u64::from_str_radix(n.trim(), 16).ok()),
+            None => left.lines.push(l.to_string()),
+        }
+    }
+    left.cut = bytes.last().is_some_and(|b| *b != b'\n');
+    if left.cut && let Some(l) = left.lines.last_mut() {
+        match l.strip_prefix(TAKE) {
+            None => l.insert_str(0, CUT),
+            Some(TAKE_END) => {}
+            // Of a take only the message that was being written is lost, or the line that had none yet.
+            Some(rest) => match rest.rfind(',') {
+                Some(n) => l.truncate(TAKE.len() + n + 1),
+                None => drop(left.lines.pop()),
+            },
+        }
+    }
+    Ok(left)
+}
+
 /// Commands left in the journal by a session that did not save. Empty if there are none.
 pub fn pending_journal(folder: &Path) -> Vec<String> {
-    std::fs::read_to_string(folder.join(JOURNAL_FILE))
-        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(FOR)).map(String::from).collect())
-        .unwrap_or_default()
+    read_journal(folder).unwrap_or_default().lines
 }
 
-/// The version of the project's file ([`Stamp`]) the journal's changes were made on. `None`: it
-/// does not say, as before 2026-12-23.
-pub fn journal_is_for(folder: &Path) -> Option<u64> {
-    let text = std::fs::read_to_string(folder.join(JOURNAL_FILE)).ok()?;
-    text.lines().find_map(|l| l.strip_prefix(FOR)).and_then(|n| u64::from_str_radix(n.trim(), 16).ok())
+/// The version of the project's file a folder's journal was begun for. There may be hundreds to ask, so
+/// only its first line is read.
+fn begun_for(folder: &Path) -> Option<u64> {
+    let mut line = [0; FOR.len() + 16];
+    std::fs::File::open(folder.join(JOURNAL_FILE)).ok()?.read_exact(&mut line).ok()?;
+    u64::from_str_radix(std::str::from_utf8(&line).ok()?.strip_prefix(FOR)?, 16).ok()
 }
 
-/// Empty a journal, in place (see [`Journal::start`]). A folder with no journal is left alone.
+/// Empty a journal, in place (see [`Journal::start`]). A folder with no journal is left alone. It still
+/// says which version of the project's file it was for: see [`under_other_paths`].
 pub fn clear_journal(folder: &Path) -> Result<(), DawError> {
-    let path = folder.join(JOURNAL_FILE);
+    let (path, begun) = (folder.join(JOURNAL_FILE), begun_for(folder));
     match OpenOptions::new().write(true).truncate(true).open(&path) {
-        Ok(_) => Ok(()),
+        Ok(mut f) => {
+            if let Some(print) = begun {
+                let _ = f.write_all(format!("{FOR}{print:016x}\n").as_bytes());
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(DawError::new(Code::JournalOff, format!("clearing {}: {e}", path.display()))),
     }
 }
 
-/// Move the journal aside instead of replaying it. Never deletes it.
-pub fn set_journal_aside(folder: &Path) -> Result<PathBuf, DawError> {
+/// Move the journal aside, into the folder `into`, instead of replaying it. Never deletes it.
+pub fn set_journal_aside(folder: &Path, into: &Path) -> Result<PathBuf, DawError> {
     let from = folder.join(JOURNAL_FILE);
     for n in 1..1000 {
-        let to = folder.join(format!("journal-set-aside-{n}.log"));
+        let to = into.join(format!("journal-set-aside-{n}.log"));
         if !to.exists() {
             return std::fs::rename(&from, &to)
                 .map(|()| to)
@@ -987,8 +1314,8 @@ mod tests {
         let mut p = Project::default();
         let id = p.add_track("Keys".into());
         p.tracks[0].instrument = Some(Instrument { class_id: "ABCD".into(), name: "Synth".into(), vendor: "Me".into(), version: String::new(), state: None });
-        p.add_clip(Clip { id: p.next_clip_id, track: id, name: "Gtr".into(), start: 0, length: PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Audio { source: "C:/a.wav".into(), source_length: PPQ, frames: 0, rate: 0 } });
-        p.add_clip(Clip { id: p.next_clip_id, track: id, name: "Notes".into(), start: 0, length: PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes: Vec::new() } });
+        p.add_clip(Clip { id: p.next_clip_id, track: id, name: "Gtr".into(), start: 0, length: PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content: Content::Audio { source: "C:/a.wav".into(), source_length: PPQ, frames: 0, rate: 0 } });
+        p.add_clip(Clip { id: p.next_clip_id, track: id, name: "Notes".into(), start: 0, length: PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content: Content::Midi { notes: Vec::new() } });
         p.validate().unwrap();
     }
 
@@ -1108,7 +1435,7 @@ mod tests {
         let t = p.add_track("Audio".into());
         for (n, f) in [&inside, &outside].iter().enumerate() {
             let content = Content::Audio { source: f.to_string_lossy().into_owned(), source_length: 10, frames: 480, rate: 48_000 };
-            p.add_clip(Clip { id: 0, track: t, name: format!("c{n}"), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content });
+            p.add_clip(Clip { id: 0, track: t, name: format!("c{n}"), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content });
         }
         p.next_effect_id = 2;
         p.tracks[0].effects.push(Effect { id: 1, kind: "ir".into(), bypass: false, params: Default::default(), file: Some(outside.to_string_lossy().into_owned()), rate: 0 });
@@ -1143,7 +1470,7 @@ mod tests {
         let mut p = Project::default();
         let t = p.add_track("Keys".into());
         let notes = vec![Note { pitch: 60, start: 0, length: PPQ, velocity: 100 }];
-        let clip = Clip { id: 0, track: t, name: "A".into(), start: 4 * PPQ, length: 8 * PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes } };
+        let clip = Clip { id: 0, track: t, name: "A".into(), start: 4 * PPQ, length: 8 * PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content: Content::Midi { notes } };
         p.check_clip(&clip).unwrap();
         p.add_clip(clip);
         save(&p, &dir, &States::new()).unwrap();
@@ -1151,7 +1478,7 @@ mod tests {
 
         // An audio clip may go on the same track (D-060); one on a track that is not there may not.
         let audio = Content::Audio { source: "x.wav".into(), source_length: 10, frames: 0, rate: 0 };
-        let bad = Clip { id: 9, track: t, name: "x".into(), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, content: audio };
+        let bad = Clip { id: 9, track: t, name: "x".into(), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content: audio };
         p.check_clip(&bad).unwrap();
         assert!(p.check_clip(&Clip { track: t + 1, ..bad }).unwrap_err().contains("does not exist"));
 
@@ -1173,9 +1500,9 @@ mod tests {
         let mut p = Project::default();
         let (keys, gtr) = (p.add_track("Keys".into()), p.add_track("Gtr".into()));
         let notes = vec![Note { pitch: 60, start: 240, length: 960, velocity: 100 }];
-        p.add_clip(Clip { id: 0, track: keys, name: "A".into(), start: 3_840, length: 7_680, offset: 480, gain_db: 0.0, fade_in: 0, fade_out: 0, content: Content::Midi { notes } });
+        p.add_clip(Clip { id: 0, track: keys, name: "A".into(), start: 3_840, length: 7_680, offset: 480, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content: Content::Midi { notes } });
         let audio = Content::Audio { source: "x.wav".into(), source_length: 1_920, frames: 48_000, rate: 48_000 };
-        p.add_clip(Clip { id: 0, track: gtr, name: "B".into(), start: 960, length: 1_440, offset: 120, gain_db: 0.0, fade_in: 96, fade_out: 192, content: audio });
+        p.add_clip(Clip { id: 0, track: gtr, name: "B".into(), start: 960, length: 1_440, offset: 120, gain_db: 0.0, fade_in: 96, fade_out: 192, mute: false, content: audio });
         p.end = 9_600;
         let mut v = serde_json::to_value(&p).unwrap();
         v["format"] = 9.into();
@@ -1195,6 +1522,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Q35: a muted clip is one after opening too; one that is not says nothing about it, and neither did
+    /// any file from before format 12.
+    #[test]
+    fn a_muted_clip_survives_saving() {
+        let dir = temp("muted");
+        let mut p = Project { name: "Song".into(), ..Default::default() };
+        let track = p.add_track("Keys".into());
+        let clip = |mute| Clip { id: 0, track, name: "A".into(), start: 0, length: PPQ, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute, content: Content::Midi { notes: Vec::new() } };
+        assert!(!serde_json::to_string(&clip(false)).unwrap().contains("mute"));
+        p.add_clip(clip(true));
+        p.add_clip(clip(false));
+        let file = save(&p, &dir, &States::new()).unwrap();
+        assert_eq!(load(&file).unwrap().project, p);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((v["format"].as_u64(), v["clips"][0]["mute"].as_bool(), v["clips"][1].get("mute")), (Some(12), Some(true), None));
+
+        v["format"] = 11.into();
+        v["clips"][0].as_object_mut().unwrap().remove("mute");
+        std::fs::write(&file, v.to_string()).unwrap();
+        let old = load(&file).unwrap().project;
+        assert!(old.clips.len() == 2 && old.clips.iter().all(|c| !c.mute) && old.format == FORMAT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn frames_at_is_the_exact_ratio_rounded_up() {
         assert_eq!(frames_at(44_100, 44_100, 48_000), 48_000);
@@ -1204,11 +1556,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_foreign_folder_newer_format_and_damage() {
+    fn refuses_what_is_no_project_a_newer_format_and_damage() {
         let dir = temp("foreign");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("notes.txt"), "mine").unwrap();
-        assert_eq!(save(&Project::default(), &dir, &States::new()).unwrap_err().code, Code::ProjectSaveFailed);
+        assert_eq!(save(&Project::default(), &dir.join("notes.txt"), &States::new()).unwrap_err().code, Code::ProjectSaveFailed, "not a folder");
         assert_eq!(load(&dir).unwrap_err().code, Code::ProjectReadFailed, "no project in the folder");
 
         let file = dir.join("X.crucible");
@@ -1253,6 +1605,7 @@ mod tests {
     fn journal_appends_clears_and_sets_aside() {
         let dir = temp("journal");
         std::fs::create_dir_all(&dir).unwrap();
+        let journal_is_for = |dir: &Path| read_journal(dir).unwrap().print;
         let mut j = Journal::open(&dir, 7).unwrap();
         j.append("track.add --name A").unwrap();
         j.append("track.gain --track #1 --db -6").unwrap();
@@ -1260,11 +1613,11 @@ mod tests {
         assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (2, Some(7)));
         drop(Journal::open(&dir, 8).unwrap());
         assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (2, Some(7)), "gone on with, it still belongs to the version it began on");
-        let aside = set_journal_aside(&dir).unwrap();
+        let aside = set_journal_aside(&dir, &dir).unwrap();
         assert!(aside.exists() && pending_journal(&dir).is_empty() && journal_is_for(&dir).is_none());
         Journal::open(&dir, 9).unwrap().append("x").unwrap();
         clear_journal(&dir).unwrap();
-        assert!(pending_journal(&dir).is_empty());
+        assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (0, Some(9)));
         std::fs::write(dir.join(JOURNAL_FILE), "track.add --name B\n").unwrap();
         assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (1, None), "one from before 2026-12-23 does not say");
         drop(Journal::open(&dir, 10).unwrap());
@@ -1272,6 +1625,233 @@ mod tests {
         drop(Journal::start(&dir, 11).unwrap());
         assert_eq!((pending_journal(&dir).len(), journal_is_for(&dir)), (0, Some(11)));
         clear_journal(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A power cut leaves bytes that are no text, or half a line. (Until 2026-12-28 one such byte made
+    /// the whole journal count as empty, and the next save emptied it.)
+    #[test]
+    fn a_damaged_journal_is_read_as_far_as_it_goes() {
+        let dir = temp("journal-damaged");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(JOURNAL_FILE);
+        std::fs::write(&file, b"!for 000000000000002a\ntrack.add --name A\ntrack.add --name \xE4\xBD\ntrack.gain --track #1 --db -12\n").unwrap();
+        let left = read_journal(&dir).unwrap();
+        assert_eq!((left.print, left.changes(), left.cut), (Some(42), 3, false));
+        assert_eq!((left.lines[0].as_str(), left.lines[2].as_str()), ("track.add --name A", "track.gain --track #1 --db -12"));
+        // Cut off: it is not the command it looks like. What is written next gets a line of its own.
+        std::fs::write(&file, "track.add --name A\ntrack.gain --track #1 --db -1").unwrap();
+        assert_eq!(read_journal(&dir).unwrap().lines[1], "!cut off: track.gain --track #1 --db -1");
+        Journal::open(&dir, 7).unwrap().append("track.add --name B").unwrap();
+        assert_eq!(read_journal(&dir).unwrap().lines, ["track.add --name A", "!cut off: track.gain --track #1 --db -1", "track.add --name B"]);
+        // Of a take only what was being written is lost.
+        for (cut, left) in [("!take 0 1 5:144:60:90,9:128:6", Some("!take 0 1 5:144:60:90,")), ("!take 0 1 5:144", None), ("!take 0", None), ("!take end", Some("!take end"))] {
+            std::fs::write(&file, format!("!for 2a\n!take 0 1 2:144:50:90,\n{cut}")).unwrap();
+            Journal::open(&dir, 7).unwrap().append("track.add --name B").unwrap();
+            let lines = std::iter::once("!take 0 1 2:144:50:90,").chain(left).chain(["track.add --name B"]).collect::<Vec<_>>();
+            let now = read_journal(&dir).unwrap();
+            assert_eq!((now.lines, now.print), (lines.into_iter().map(String::from).collect(), Some(42)), "{cut}");
+        }
+        // In use, or not to be read for another reason: an error, not an empty journal.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(read_journal(&dir).is_err() && Journal::open(&dir, 7).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_journal(&dir).unwrap().lines.is_empty(), "none there is an empty one");
+    }
+
+    /// The last ten versions, and the last one of each day for two weeks; each opens as what it was,
+    /// with the recordings in the project's folder found.
+    #[test]
+    fn older_versions_are_kept_and_open() {
+        let dir = std::path::absolute(temp("versions")).unwrap();
+        let mut p = Project { name: "Song".into(), ..Default::default() };
+        let t = p.add_track("Audio".into());
+        let take = dir.join("takes").join("one.wav").to_string_lossy().into_owned();
+        p.add_clip(Clip { id: 0, track: t, name: "c".into(), start: 0, length: 10, offset: 0, gain_db: 0.0, fade_in: 0, fade_out: 0, mute: false, content: Content::Audio { source: take, source_length: 10, frames: 480, rate: 48_000 } });
+        let file = file_in(&dir, "Song");
+        let side = side_dir(&file).unwrap();
+        for tempo in 100..112 {
+            p.tempo_bpm = f64::from(tempo);
+            keep_version(&file, &side).unwrap();
+            write(&p, &file, &States::new()).unwrap();
+            write(&p, &file, &States::new()).unwrap(); // saved twice: one version
+        }
+        keep_version(&file, &side).unwrap();
+        keep_version(&file, &side).unwrap();
+        let kept = versions(&side);
+        let tempos: Vec<f64> = kept.iter().map(|v| load(&v.file).unwrap().project.tempo_bpm).collect();
+        assert_eq!(tempos, (102..112).rev().map(f64::from).collect::<Vec<_>>(), "the last ten, the newest first");
+        let newest = load(&kept[0].file).unwrap();
+        assert_eq!(newest.project, p, "its name and its recording's full path are the project's");
+        assert_eq!(version_of(&kept[0].file), Some(file.clone()));
+        assert!(version_of(&file).is_none());
+
+        // Ten of today, then three a day over the last twenty days.
+        let now = kept[0].saved / 86_400 * 86_400 + 100_000;
+        for v in kept {
+            std::fs::remove_file(v.file).unwrap();
+        }
+        let at = |unix: u64| side.join(VERSIONS_DIR).join(format!("{unix}.{EXTENSION}"));
+        for n in 0..10 {
+            std::fs::write(at(now + n), "today").unwrap();
+        }
+        for (day, hour) in (1..20).flat_map(|d| [2, 10, 20].map(|h| (d, h))) {
+            std::fs::write(at(now / 86_400 * 86_400 - day * 86_400 + hour * 3600), "old").unwrap();
+        }
+        keep_version(&file, &side).unwrap();
+        let left: Vec<u64> = versions(&side).iter().map(|v| v.saved).collect();
+        assert_eq!(left.iter().filter(|s| **s >= now).count(), 10);
+        let days: Vec<u64> = left.iter().filter(|s| **s < now).map(|s| (s % 86_400) / 3600).collect();
+        assert!((12..=15).contains(&days.len()) && days.iter().all(|h| *h == 20), "{days:?}");
+        let _ = std::fs::remove_dir_all(&side);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A share that is reached another way, a stick with another letter, a folder moved after the crash:
+    /// the journal is found by the version it was made on. A copy never gets the original's.
+    #[test]
+    fn a_journal_is_found_under_another_path() {
+        let (a, b) = (temp("path-a"), temp("path-b"));
+        let p = Project { name: "Song".into(), tempo_bpm: 87.125, ..Default::default() };
+        let file = save(&p, &a, &States::new()).unwrap();
+        let print = load(&file).unwrap().stamp.print;
+        let side = side_dir(&file).unwrap();
+        Journal::start(&side, print).unwrap().append("track.add --name New").unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let other = b.join("Song.crucible");
+        std::fs::copy(&file, &other).unwrap();
+        assert!(under_other_paths(&other, print).is_empty(), "a copy: the original is still there");
+        std::fs::remove_file(&file).unwrap();
+        let found = under_other_paths(&other, print);
+        assert!(found.len() == 1 && found[0].dir == side && !found[0].sure, "moved: {found:?}");
+        assert!(under_other_paths(&other, print ^ 1).is_empty(), "and saved since");
+        let new = side_dir(&other).unwrap();
+        assert!(left_for(&found[0], &other, &new));
+        bring_journal(&found[0], &new).unwrap();
+        assert_eq!(read_journal(&new).unwrap().lines, ["track.add --name New"]);
+        // It is in both now, and offered here once; to a song of another name not at all any more.
+        assert!(!pending_journal(&side).is_empty() && !left_for(&found[0], &other, &new));
+        assert!(!left_for(&found[0], &b.join("Another.crucible"), &a) && left_for(&found[0], &b.join("more/Song.crucible"), &a));
+        clear_journal(&side).unwrap();
+        assert!(!left_for(&under_other_paths(&other, print)[0], &other, &a), "nothing in it");
+        for d in [&side, &new, &a, &b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A save fails at any one of its steps: the old file is whole, nothing is left beside it, and the
+    /// next save works. Another program that holds the file for a moment does not make it fail.
+    #[test]
+    fn a_save_that_fails_leaves_the_old_file() {
+        use crucible_diagnostics::files::faults;
+        let dir = temp("faults");
+        let old = Project { name: "Song".into(), ..Default::default() };
+        let new = Project { tempo_bpm: 90.0, ..old.clone() };
+        let file = save(&old, &dir, &States::new()).unwrap();
+        faults::start(0, 0);
+        write(&old, &file, &States::new()).unwrap();
+        let steps = faults::stop();
+        assert!(steps.len() >= 5, "{steps:?}");
+        for (n, step) in steps.iter().enumerate() {
+            for error in [112, 5, 3] {
+                faults::start(n + 1, error);
+                let e = write(&new, &file, &States::new()).unwrap_err();
+                faults::stop();
+                assert!(e.code == Code::ProjectSaveFailed && e.message.contains(&format!("os error {error}")), "{step}: {e}");
+                assert_eq!(load(&file).unwrap().project, old, "{step}, error {error}");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{step} left something");
+            }
+        }
+        write(&new, &file, &States::new()).unwrap();
+        assert_eq!(load(&file).unwrap().project, new);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The least a damaged file can do is to be refused in words: never a panic, never a project that
+    /// breaks the first command run on it. Every kind of file there has been, damaged in every way that a
+    /// failing stick, a sync program or a hand can think of. (CRUCIBLE_CHAOS=<many> for a long run.)
+    #[test]
+    fn damaged_files_are_refused_or_open_whole() {
+        let dir = temp("fuzz");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = Project { name: "Song".into(), end: 40 * PPQ, ..Default::default() };
+        let t = p.add_track("Keys".into());
+        p.tracks[0].instrument = Some(Instrument { class_id: "AB".into(), name: "Synth".into(), vendor: "V".into(), version: "1".into(), state: Some("track-1.vststate".into()) });
+        (p.tracks[0].sound_in, p.tracks[0].input, p.tracks[0].input_channel) = (vec![1, 2], Some("Axiom".into()), 3);
+        p.tracks[0].effects.push(Effect { id: 1, kind: "ir".into(), bypass: false, params: [("mix".to_string(), 40.0)].into(), file: Some("C:/ir/hall.wav".into()), rate: 48_000 });
+        p.next_effect_id = 2;
+        let notes = vec![Note { pitch: 60, start: 0, length: PPQ, velocity: 100 }; 3];
+        for (n, content) in [Content::Midi { notes }, Content::Audio { source: "C:/take.wav".into(), source_length: 8 * PPQ, frames: 96_000, rate: 48_000 }].into_iter().enumerate() {
+            p.add_clip(Clip { id: 0, track: t, name: format!("c{n}"), start: n as i64 * PPQ, length: 4 * PPQ, offset: PPQ, gain_db: -1.5, fade_in: n as i64 * 7, fade_out: n as i64 * 9, mute: n == 1, content });
+        }
+        p.validate().unwrap();
+        let states: States = [("track-1.vststate".to_string(), (0..90u8).collect())].into();
+        let file = save(&p, &dir, &states).unwrap();
+        let whole = std::fs::read(&file).unwrap();
+        // Every format there has been reads the same names, less one or another of them.
+        let old = [1, 6, 7, 9, 10, 11].map(|format| {
+            let mut v: serde_json::Value = serde_json::from_slice(&whole).unwrap();
+            v["format"] = format.into();
+            if format == 1 {
+                v.as_object_mut().unwrap().retain(|k, _| k != "clips" && k != "next_clip_id");
+            }
+            serde_json::to_vec(&v).unwrap()
+        });
+        let kinds: Vec<Vec<u8>> = std::iter::once(whole).chain(old).collect();
+        let many = std::env::var("CRUCIBLE_CHAOS").ok().and_then(|n| n.parse::<u64>().ok()).unwrap_or(1) * 600;
+        let (mut opened, mut refused) = (0, 0);
+        for seed in 1..=many {
+            let mut r = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut roll = |n: usize| {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                ((r >> 11) % n.max(1) as u64) as usize
+            };
+            let mut b = kinds[roll(kinds.len())].clone();
+            for _ in 0..1 + roll(3) {
+                let at = roll(b.len());
+                // (Mostly the last kind: a file cut to pieces is refused at once, and one in twenty that opens is little.)
+                match roll(12) {
+                    0 => b.truncate(at),
+                    1 => b[at] = roll(256) as u8,
+                    2 => drop(b.drain(at..(at + roll(60)).min(b.len()))),
+                    3 => { let piece = b[at..(at + roll(200)).min(b.len())].to_vec(); drop(b.splice(at..at, piece)) }
+                    _ => {
+                        // A number, or a whole value, for another.
+                        let Some(n) = b[at..].iter().position(u8::is_ascii_digit) else { continue };
+                        let end = b[at + n..].iter().position(|c| !c.is_ascii_digit()).map_or(b.len(), |e| at + n + e);
+                        let new = ["0", "-1", "9223372036854775807", "4294967295", "4294967296", "1e308", "-1e308", "1e999", "null", "\"x\"", "[]", "0.5", "65535", "{}"][roll(14)];
+                        drop(b.splice(at + n..end, new.bytes()));
+                    }
+                }
+                if b.is_empty() {
+                    break;
+                }
+            }
+            std::fs::write(&file, &b).unwrap();
+            match load(&file) {
+                Err(e) => {
+                    refused += 1;
+                    assert!(matches!(e.code, Code::ProjectReadFailed | Code::ProjectTooNew), "seed {seed}: {e}");
+                }
+                Ok(l) => {
+                    opened += 1;
+                    // What was accepted can be worked with, saved, and opened again as the same.
+                    l.project.validate().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                    let mut q = l.project.clone();
+                    q.add_track("More".into());
+                    q.validate().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                    let again = dir.join("Again.crucible");
+                    write(&l.project, &again, &l.states).unwrap();
+                    let back = load(&again).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                    assert!(back.project == Project { name: "Again".into(), ..l.project } && back.states == l.states, "seed {seed}: saved and opened, it is another project");
+                }
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), b, "seed {seed}: reading changed it");
+        }
+        assert!(opened > many / 20 && refused > many / 20, "{opened} opened, {refused} refused: this tests little");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

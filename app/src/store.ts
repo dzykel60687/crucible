@@ -1,10 +1,20 @@
 // UI state: the engine's state (the truth, replaced after every command) plus view-only choices
 // such as which track is selected. Views redraw when either changes.
 import { dropDrag, followPointer } from './drag'
-import { exec, PPQ, type Clip, type Reply, type State } from './engine'
+import { exec, PPQ, type Clip, type Reply, type State, type Track } from './engine'
 import { trail } from './trail'
 
 export type Tab = 'mixer' | 'piano' | 'clip' | 'console'
+
+/** What this computer remembers of the window between two starts, under one name each. The accent
+ *  colour, Reduce motion, Snap and the last Export were forgotten every time until 2026-12-28. */
+export function kept<T>(what: string, otherwise: T): T {
+  try {
+    const v = JSON.parse(localStorage.getItem(`crucible.${what}`) ?? 'null')
+    return typeof v === typeof otherwise && v !== null ? v : otherwise
+  } catch { return otherwise }
+}
+export const keep = (what: string, v: unknown) => { try { localStorage.setItem(`crucible.${what}`, JSON.stringify(v)) } catch { /* private mode: not remembered, still applied */ } }
 
 export const ui = {
   selTrack: null as number | null,
@@ -12,8 +22,8 @@ export const ui = {
   selClips: new Set<number>(),
   selClip: null as number | null,
   /** Grid for clip edits, in beats; 0 = off, -1 = a bar, whatever the time signature (`grid`).
-   *  Hold Alt while dragging to ignore it. */
-  snap: 1,
+   *  Hold Alt while dragging to ignore it. Remembered on this computer (`keep`). */
+  snap: kept('snap', 1),
   /** Where the keyboard's Delete and arrows act: wherever was clicked last. */
   focus: 'timeline' as 'timeline' | 'piano',
   tab: 'mixer' as Tab,
@@ -26,6 +36,13 @@ export const ui = {
   log: [] as { kind: 'cmd' | 'ok' | 'err' | 'help'; text: string }[],
   /** Problems put in the console since it was last looked at: the count on its tab. */
   unseen: 0,
+}
+
+/** Give the keys to the notes in the piano roll or to the clips, and show who has them. */
+export function focus(to: typeof ui.focus) {
+  if (ui.focus === to) return
+  ui.focus = to
+  changed()
 }
 
 export let state: State = {
@@ -96,16 +113,19 @@ export const onProject = (f: () => void) => openers.push(f)
  *  files, a fader in hand) stops there: what it still had to do would land in the next one. */
 export let projectNo = 0
 
-const page = document.getElementById('app')!
-let covered = false, coming = 0
+const page = document.getElementById('app')!, below = [document.getElementById('arrange')!, document.getElementById('panel')!]
+let covered = false, barFree = false, coming = 0
 /** Another project was asked for and is not here yet. */
 export const opening = () => coming > 0
 /** The page is out of reach for the mouse, Tab and Enter behind a dialog or a menu (`over`), and while
  *  another project is on its way. What was done then was done to that one: Delete on a clip still in
- *  view took a clip of the next song (2026-12-23). */
-export function reach(over = covered) {
+ *  view took a clip of the next song (2026-12-23). `bar`: the top bar stays in reach (an effect's
+ *  settings, which one wants to hear). */
+export function reach(over = covered, bar = barFree) {
   covered = over
-  page.inert = covered || opening()
+  barFree = bar
+  page.inert = (covered && !barFree) || opening()
+  for (const e of below) e.inert = covered && barFree
 }
 
 function anotherProject() {
@@ -117,6 +137,8 @@ function anotherProject() {
 }
 
 function logLine(kind: 'cmd' | 'ok' | 'err' | 'help', text: string) {
+  // Thousands of note numbers are not for reading. The session log has them.
+  if (text.length > 400 && kind === 'cmd') text = `${text.slice(0, 400)}… (${text.length.toLocaleString('en')} characters)`
   ui.log.push({ kind, text })
   if (ui.log.length > 500) ui.log.splice(0, ui.log.length - 500)
 }
@@ -137,7 +159,7 @@ export function note(title: string, text: string) {
  *  `all` of them: the caller says what went wrong. */
 export async function run(line: string, opts: { quiet?: boolean; handles?: string[] | 'all' } = {}): Promise<Reply[]> {
   logLine('cmd', line)
-  const other = /(^|;)\s*project\.(new|open)\b/.test(line), typing = document.activeElement
+  const other = /(^|;)\s*project\.(new|open|recover)\b/.test(line), typing = document.activeElement
   if (other) { projectNo++; coming++; reach(); dropDrag() }
   let replies: Reply[]
   try {
@@ -160,7 +182,8 @@ export async function run(line: string, opts: { quiet?: boolean; handles?: strin
   for (const r of replies) {
     if (r.ok) {
       if (r.text && !opts.quiet) logLine('ok', r.text)
-      if (/^project\.(new|open)\b/.test(r.command)) anotherProject()
+      if (/^project\.(new|open|recover)\b/.test(r.command)) anotherProject()
+      if (r.data?.fade_cut) toast('info', 'The cut went through a fade', 'The fade now ends, or begins, at the cut.')
     } else {
       logLine('err', `${r.code}: ${r.message}`)
       if (r.help) logLine('help', r.help)
@@ -173,7 +196,7 @@ export async function run(line: string, opts: { quiet?: boolean; handles?: strin
 
 /** What of the state can change with no command from this window: a knob turned in a plugin's own
  *  window, a take ended by the device going away, a file changed on the disk. */
-const byItself = (s: State) => JSON.stringify([s.dirty, s.undo, s.redo, s.file, s.missing, s.outlines, s.project.clips.length])
+const byItself = (s: State) => JSON.stringify([s.dirty, s.undo, s.redo, s.file, s.missing, s.outlines, s.journal_off, s.project.clips.length])
 
 /** Ask the engine something: no console line and no message. What changed there by itself comes with
  *  the answer and is shown. Until 2026-12-22 these answers were read for their own part only, and a
@@ -243,6 +266,20 @@ export function track(id: number | null) {
   return state.project.tracks.find((t) => t.id === id)
 }
 
+let rowsOf: Track[] | null = null
+let rows = new Map<number, number>()
+/** Which row a track is, from the top, or -1. Looked up afresh when the tracks change: a search for
+ *  every clip of every frame took a third of the frame with 5,000 clips on 300 tracks (2026-12-28). */
+export function rowOf(id: number): number {
+  if (rowsOf !== state.project.tracks) {
+    rowsOf = state.project.tracks
+    rows = new Map(rowsOf.map((t, i) => [t.id, i]))
+  }
+  return rows.get(id) ?? -1
+}
+/** Any solo silences every track without one (the engine's rule). */
+export const soloed = () => state.project.tracks.some((t) => t.solo)
+
 // By id, looked up afresh when the clips change: selecting and dragging ask for every selected clip
 // at every move of the mouse, and a search each time was slow with thousands (2026-12-22).
 let listed: Clip[] | null = null
@@ -288,15 +325,29 @@ export function created(replies: { data?: any }[]): number[] {
 }
 
 // ------------------------------------------------------------------ toasts
-export function toast(kind: 'error' | 'info', title: string, text = '', code?: string) {
+export function toast(kind: 'error' | 'info', title: string, text = '', code?: string, button?: [label: string, run: () => void]) {
   trail('saw', `${kind === 'error' ? 'error message' : 'message'}: ${code ? code + ' ' : ''}${title}${text ? ' | ' + text : ''}`)
   const host = document.getElementById('toasts')!
   const el = document.createElement('div')
   el.className = `toast ${kind}`
-  el.innerHTML = `<b>${code ? `<span class="code">${esc(code)}</span>` : ''}${esc(title)}</b>${text ? `<p>${esc(text)}</p>` : ''}`
+  el.innerHTML = `<b>${code ? `<span class="code">${esc(code)}</span>` : ''}${esc(title)}</b>${text ? `<p>${esc(text)}</p>` : ''}${button ? `<button>${esc(button[0])}</button>` : ''}`
+  if (button) el.querySelector('button')!.onclick = button[1]
   host.appendChild(el)
   while (host.children.length > 4) host.firstElementChild!.remove()
-  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 150) }, kind === 'error' ? 6000 : 3000)
+  // An error can always be read again in the console, also one pushed out by four others.
+  if (kind === 'error' && !ui.log.slice(-8).some((l) => l.text.includes(text || title))) logLine('err', `${title}: ${text}`)
+  // It goes once it has been there to be read: not while the window is out of sight, an error not
+  // while another program is in front, and neither while the pointer is on it. "Playback stopped"
+  // was gone before the person came back to a stopped song (until 2026-12-28).
+  // One with a button stays until it can have been clicked, a long one until it can have been read.
+  let left = button ? 10_000 : kind === 'error' || text.length > 100 ? 6000 : 3000
+  const reading = setInterval(() => {
+    if (document.hidden || (kind === 'error' && !document.hasFocus()) || el.matches(':hover')) return
+    if ((left -= 250) > 0 && el.isConnected) return
+    clearInterval(reading)
+    el.classList.add('out')
+    setTimeout(() => el.remove(), 150)
+  }, 250)
 }
 
 /** Whether a clip's audio file is not where the project says (D-049): drawn red, silent. */
@@ -320,6 +371,31 @@ export const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path
 export function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
 }
+
+/** Keep `box` holding one element for each of `list`, in its order, and make anew only those that
+ *  changed. With 300 tracks every click built 12,000 parts of the page again and took a quarter of a
+ *  second (2026-12-28). `look` is the whole look of one, as text: what differs is made again by
+ *  `make`. One that was pressed or turned is made again too: it may show a value that the engine then
+ *  refused. Whatever else is in the box stays behind them. */
+export function eachOf<T>(box: HTMLElement, list: T[], id: (t: T) => number, look: (t: T) => string, make: (t: T, was?: HTMLElement) => HTMLElement) {
+  const had = (madeIn.get(box) ?? madeIn.set(box, new Map()).get(box))!, gone = new Set(had.keys())
+  list.forEach((t, i) => {
+    const k = id(t), l = look(t)
+    let m = had.get(k)
+    if (!m || m.look !== l) {
+      const el = make(t, m?.el), mine = { look: l, el }
+      const touched = () => { mine.look = '' }
+      el.addEventListener('pointerdown', touched, true)
+      el.addEventListener('wheel', touched, { capture: true, passive: true })
+      m?.el.replaceWith(el)
+      had.set(k, m = mine)
+    }
+    gone.delete(k)
+    if (box.children[i] !== m.el) box.insertBefore(m.el, box.children[i] ?? null)
+  })
+  for (const k of gone) { had.get(k)!.el.remove(); had.delete(k) }
+}
+const madeIn = new WeakMap<HTMLElement, Map<number, { look: string; el: HTMLElement }>>()
 
 export const fmtDb = (db: number) => (db <= -144 ? '-inf' : `${db > 0 ? '+' : ''}${db.toFixed(1)}`)
 export const fmtPan = (p: number) => (Math.abs(p) < 0.005 ? 'C' : `${p < 0 ? 'L' : 'R'}${Math.round(Math.abs(p) * 100)}`)
@@ -387,6 +463,37 @@ export function liveDrag(line: (v: number) => string) {
   }
 }
 
+/** The wheel in whole steps, however it comes: a mouse sends one event a notch, a touchpad a long row
+ *  of a few pixels each, and each of those counted as a notch until 2026-12-28: a swipe was tens of dB.
+ *  100 px of a touchpad are a step. Mostly sideways is none. */
+export function wheelSteps() {
+  let sum = 0, at = 0
+  return (e: WheelEvent): number => {
+    const across = Math.abs(e.deltaX) > Math.abs(e.deltaY)
+    if (across && !e.shiftKey) return 0 // (Shift turns the wheel sideways in Chromium.)
+    // A notch is 120 here, and down is minus. In pixels it is whatever Windows is set to scroll for it:
+    // 100, or 33 for one line, or a 1 that means a screen. The screen's scale changes neither; the
+    // interface size divides both, by up to 1.25. (Fewer pixels are never a notch, whatever they say.)
+    const { wheelDeltaX, wheelDeltaY } = e as unknown as { wheelDeltaX: number; wheelDeltaY: number }
+    const px = across ? e.deltaX : e.deltaY, notches = (across ? wheelDeltaX : wheelDeltaY) / -120
+    if (e.timeStamp - at > 500 || sum * px < 0) sum = 0
+    at = e.timeStamp
+    if ((e.deltaMode || Math.abs(px) >= 26) && Math.abs(notches) >= 0.6) { sum = 0; return Math.round(notches) || Math.sign(notches) }
+    sum += px
+    const n = Math.trunc(sum / 100)
+    sum -= n * 100
+    return n
+  }
+}
+/** Whether the turn of the wheel under way began on a fader. One that scrolls the track list goes on
+ *  scrolling when a slider comes under the pointer: until 2026-12-28 the list stopped and the level
+ *  changed instead. */
+let onFader = false, turnedAt = -Infinity
+addEventListener('wheel', (e) => {
+  if (e.timeStamp - turnedAt > 400) onFader = e.target instanceof Element && !!e.target.closest('.hfader, .fader')
+  turnedAt = e.timeStamp
+}, { capture: true, passive: true })
+
 /** A volume fader or slider (Dzyan, 2026-11-29: "way too sensitive, way too easy to drag too
  *  far, and hard to get back to exact value"). The drag moves it relative to where it was and
  *  slowly: the whole travel takes 600 pixels of mouse movement whatever the control's size
@@ -434,15 +541,19 @@ export function faderDrag(el: HTMLElement, axis: 'x' | 'y', get: () => number, p
       },
     })
   })
+  const steps = wheelSteps()
   el.addEventListener('wheel', (e) => {
+    if (!onFader) return
     e.preventDefault(); e.stopPropagation()
-    // Shift turns the wheel sideways in Chromium: deltaX then.
-    const dir = (e.deltaY || e.deltaX) < 0 ? 1 : -1
+    if (turning !== null) { clearTimeout(timer); timer = window.setTimeout(rest, 400) } // still at it
+    const n = -steps(e)
+    if (!n) return
+    const dir = Math.sign(n)
     if (turning === null) { typing++; turned = projectNo }
     // It moves between the ends of the scale, or from where the level is if that is past one: a notch
     // down from silence used to make it louder. The first notch up from there is the scale's bottom.
     const now = turning ?? get()
-    const to = now < -60 && dir > 0 ? -60 : now + dir * (e.shiftKey ? 0.1 : 0.5)
+    const to = now < -60 && dir > 0 ? -60 : now + n * (e.shiftKey ? 0.1 : 0.5)
     turning = Math.min(Math.max(12, now), Math.max(Math.min(-60, now), Math.round(to * 10) / 10))
     preview(turning)
     clearTimeout(timer)

@@ -7,13 +7,15 @@ publish.workspace = true
 
 [dependencies]
 vst3-host = { workspace = true }
+# The interfaces themselves, for src/module_loader.rs: the version vst3-host is built on.
+vst3 = "0.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 crucible-diagnostics = { workspace = true }
 
-# PLATFORM: Windows only, for src/editor_window.rs (seam 2). The version the other crates use.
+# PLATFORM: Windows only, for src/editor_window.rs and src/module_loader.rs (seam 2). The version the other crates use.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # The test instrument (D-044). Depending on it makes cargo build the plugin before these tests run.

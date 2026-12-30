@@ -13,11 +13,14 @@
   "app": {
     "windows": [
       {
+        "create": false,
         "title": "Crucible",
+        "center": true,
+        "preventOverflow": true,
         "width": 1440,
         "height": 900,
-        "minWidth": 1024,
-        "minHeight": 640,
+        "minWidth": 800,
+        "minHeight": 520,
         "backgroundColor": "#0e1014"
       }
     ],

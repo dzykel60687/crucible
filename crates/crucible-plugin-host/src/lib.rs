@@ -7,20 +7,25 @@
 //! It starts one child process per plugin (see [`ProbeCommand`]) and kills it after a
 //! timeout. The child calls [`probe_in_process`] and prints one marked JSON line.
 //!
-//! Portability: only `plugin_paths` (and later `editor_window` and `module_loader`) may
-//! contain OS-specific code. See docs/03-platform-notes.md.
+//! Portability: only `plugin_paths`, `editor_window` and `module_loader` may contain OS-specific
+//! code. See docs/03-platform-notes.md.
 
 pub mod catalog;
 pub mod editor_window;
+#[cfg(test)]
+mod faults;
 pub mod instance;
+pub mod module_loader;
 pub mod plugin_paths;
+pub mod suspects;
 
-pub use instance::{Instance, Loaded, Midi, PEDAL, Processor};
+pub use instance::{Instance, Loaded, Midi, PEDAL, Processor, Song};
 
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Prefix of the one stdout line the probe child writes. Plugins sometimes print their
@@ -30,6 +35,9 @@ pub const PROBE_MARKER: &str = "@@RUST_DAW_PROBE@@";
 /// Default time allowed for one plugin to load and report. Large sample-based
 /// instruments can be slow to instantiate, so this is generous.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a plugin that has been described gets to be taken down.
+const GOODBYE: Duration = Duration::from_secs(5);
 
 /// What the DAW needs to know about one plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,9 +62,16 @@ pub struct PluginSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassSummary {
     pub name: String,
+    /// VST3 sub-categories, as in `PluginSummary`.
     pub category: String,
     pub class_id: String,
     pub version: String,
+}
+
+impl ClassSummary {
+    pub fn is_instrument(&self) -> bool {
+        self.category.split('|').any(|s| s.trim().eq_ignore_ascii_case("Instrument"))
+    }
 }
 
 /// Outcome of probing one bundle.
@@ -166,24 +181,50 @@ pub fn probe_isolated(bundle: &Path, probe: &ProbeCommand, timeout: Duration) ->
         }
     };
 
-    // Drain both pipes on their own threads, so a chatty plugin cannot fill a pipe
-    // buffer and leave the child blocked forever.
-    let mut stdout = child.stdout.take().expect("stdout was piped");
+    // Drain both pipes on their own threads, so a chatty plugin cannot fill a pipe buffer and leave
+    // the child blocked for ever. They are not waited for: a program the plugin started (a licence
+    // service, an updater) holds the pipes too, for as long as it runs. Until 2026-12-28 the whole
+    // scan waited for it.
+    let stdout = child.stdout.take().expect("stdout was piped");
     let mut stderr = child.stderr.take().expect("stderr was piped");
-    let out_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
+    let (said, answer) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = BufReader::new(stdout);
+        let mut line = Vec::new();
+        // By bytes: a plugin's own chatter need not be text.
+        while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if let Some(found) = String::from_utf8_lossy(&line).strip_prefix(PROBE_MARKER) {
+                let _ = said.send(found.trim().to_string());
+            }
+            line.clear();
+        }
     });
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
+    let (words, last_words) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut some = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut some)
+            && n > 0
+        {
+            let _ = words.send(some[..n].to_vec()); // read on for a program that still writes
+        }
     });
 
     let start = Instant::now();
+    let (mut found, mut told) = (None, Instant::now());
     let status = loop {
+        // The answer is all that is wanted. A child that has given it may take its plugin down in
+        // peace, but one that crashes or hangs at that was asked all the same.
+        if found.is_none()
+            && let Ok(line) = answer.try_recv()
+        {
+            (found, told) = (Some(line), Instant::now());
+        }
         match child.try_wait() {
+            Ok(None) if found.is_some() && told.elapsed() >= GOODBYE => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
             Ok(Some(status)) => break Some(status),
             Ok(None) if start.elapsed() >= timeout => {
                 let _ = child.kill();
@@ -199,23 +240,23 @@ pub fn probe_isolated(bundle: &Path, probe: &ProbeCommand, timeout: Duration) ->
         }
     };
 
-    // Note: if the plugin spawned its own long-lived helper process that inherited the
-    // pipes, these joins wait for it. Acceptable for M0; revisit if a plugin does that.
-    let out = out_thread.join().unwrap_or_default();
-    let err = err_thread.join().unwrap_or_default();
-
+    // What a child wrote just before it ended is still on its way.
+    if status.is_some() && found.is_none() {
+        found = answer.recv_timeout(Duration::from_secs(2)).ok();
+    }
+    if let Some(line) = found {
+        return serde_json::from_str(&line).unwrap_or_else(|e| ProbeOutcome::Failed { path, detail: format!("unreadable probe output: {e}") });
+    }
     let Some(status) = status else {
         return ProbeOutcome::TimedOut { path, after_secs: timeout.as_secs() };
     };
-
-    if let Some(line) = out.lines().find_map(|l| l.strip_prefix(PROBE_MARKER)) {
-        return match serde_json::from_str::<ProbeOutcome>(line.trim()) {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                ProbeOutcome::Failed { path, detail: format!("unreadable probe output: {e}") }
-            }
-        };
+    let mut err = Vec::new();
+    while err.len() < 1 << 20
+        && let Ok(more) = last_words.recv_timeout(Duration::from_millis(500))
+    {
+        err.extend(more);
     }
+    let err = String::from_utf8_lossy(&err);
 
     ProbeOutcome::Crashed {
         path,
@@ -239,52 +280,55 @@ fn crash_summary(stderr: &str) -> String {
     if picked.is_empty() { "The plugin printed nothing.".into() } else { format!("Its last words: {}", picked.join(" | ")) }
 }
 
-/// Load one bundle in *this* process and summarise it. Only the probe child should call
-/// this: a crash in here takes the calling process down, which is the point of the child.
-pub fn probe_in_process(bundle: &Path) -> ProbeOutcome {
-    let path = bundle.to_path_buf();
-    match vst3_host::get_detailed_plugin_info(bundle) {
-        Ok(detailed) => {
-            let info = detailed.info;
-            let classes = detailed
-                .classes
-                .iter()
-                .filter(|c| c.category.contains("Audio Module Class"))
-                .map(|c| ClassSummary {
-                    name: c.name.clone(),
-                    category: c.category.clone(),
-                    class_id: c.class_id.clone(),
-                    version: c.version.clone(),
-                })
-                .collect();
-            let is_instrument =
-                info.category.split('|').any(|s| s.trim().eq_ignore_ascii_case("Instrument"));
-            ProbeOutcome::Ok(PluginSummary {
-                path,
-                name: info.name,
-                vendor: info.vendor,
-                version: info.version,
-                category: info.category,
-                class_id: info.uid,
-                is_instrument,
-                audio_inputs: info.audio_inputs,
-                audio_outputs: info.audio_outputs,
-                has_midi_input: info.has_midi_input,
-                has_editor: info.has_gui,
-                classes,
-            })
-        }
-        Err(e) => ProbeOutcome::Failed { path, detail: e.to_string() },
+/// Load one bundle in *this* process as a track would, and describe it: the first instrument in it
+/// in full (or the first plugin, if there is none), the others from the file's own list. The
+/// plugin comes back too, still loaded: whoever drops it takes it down.
+fn describe(bundle: &Path) -> Result<(PluginSummary, vst3_host::Plugin), String> {
+    let (vendor, classes) = module_loader::classes(bundle)?;
+    let main = classes.iter().find(|c| c.is_instrument()).or(classes.first()).ok_or("there is no plugin that makes or changes sound in it")?;
+    let mut host = vst3_host::Vst3Host::builder().build().map_err(|e| e.to_string())?;
+    let plugin = host.load_plugin_class(bundle, &main.class_id).map_err(|e| e.to_string())?;
+    let i = plugin.info();
+    let summary = PluginSummary {
+        path: bundle.to_path_buf(),
+        name: main.name.clone(),
+        vendor: if i.vendor.is_empty() { vendor } else { i.vendor.clone() },
+        version: main.version.clone(),
+        category: main.category.clone(),
+        class_id: main.class_id.clone(),
+        is_instrument: main.is_instrument(),
+        audio_inputs: i.audio_inputs,
+        audio_outputs: i.audio_outputs,
+        has_midi_input: i.has_midi_input,
+        has_editor: i.has_gui,
+        classes,
+    };
+    Ok((summary, plugin))
+}
+
+fn outcome(bundle: &Path) -> (ProbeOutcome, Option<vst3_host::Plugin>) {
+    match describe(bundle) {
+        Ok((s, plugin)) => (ProbeOutcome::Ok(s), Some(plugin)),
+        Err(detail) => (ProbeOutcome::Failed { path: bundle.to_path_buf(), detail }, None),
     }
+}
+
+/// Ask a plugin what it is, in this process. Only the probe child should: a crash in here takes the
+/// calling process down, which is the point of the child.
+pub fn probe_in_process(bundle: &Path) -> ProbeOutcome {
+    outcome(bundle).0
 }
 
 /// Probe and print the marked result line. Used by the CLI's hidden probe subcommand.
 /// Returns the process exit code.
 pub fn run_probe_child(bundle: &Path) -> i32 {
-    let outcome = probe_in_process(bundle);
+    let (outcome, plugin) = outcome(bundle);
     match serde_json::to_string(&outcome) {
         Ok(json) => {
             println!("{PROBE_MARKER}{json}");
+            let _ = std::io::stdout().flush();
+            // Only now: one that crashes when it is taken down works all the same (2026-12-28).
+            drop(plugin);
             0
         }
         Err(e) => {
@@ -423,6 +467,77 @@ mod tests {
         assert!(!p.process(&[Midi::note_on(0, 0, 60, 100)], &mut l, &mut r, false));
         assert!(l.iter().all(|x| *x == 0.0), "an unloaded plugin made sound");
         drop((p, off));
+        instance::bury();
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
+    }
+
+    /// Notes that begin and end while the plugin is busy, giving its settings to a save for instance, are
+    /// over. Until 2026-12-29 they were all struck together when it was back: half a bar of drums as one hit.
+    /// What is down then is struck, under the pedal too; and after a short pause a hit is late, not gone.
+    #[test]
+    fn notes_that_are_over_when_a_busy_plugin_is_back_are_not_struck() {
+        let bundle = test_bundle("busy");
+        let inst = Instance::load(&bundle, None, 48_000, 512).expect("load");
+        let mut p = inst.processor();
+        let pedal = |b| Midi { offset: 0, status: 0xB0, a: 64, b };
+        // The bottom octave of the test instrument rings on after its keys, as a drum does.
+        let mut back = |ms: u64, before: &[Midi], missed: &[&[Midi]]| {
+            let (mut l, mut r) = (vec![0.0f32; 480], vec![0.0f32; 480]);
+            assert!(p.process(before, &mut l, &mut r, false));
+            let (held, (tx, rx)) = (inst.clone(), std::sync::mpsc::channel());
+            let holder = std::thread::spawn(move || held.hold_for_test(Duration::from_millis(ms), tx));
+            rx.recv().unwrap();
+            for keys in missed {
+                p.process(keys, &mut l, &mut r, false);
+            }
+            holder.join().unwrap();
+            assert!(p.process(&[], &mut l, &mut r, false));
+            let (loud, down) = (l.iter().fold(0.0f32, |a, v| a.max(v.abs())), p.keys_down());
+            assert!(p.process(&[pedal(0), Midi::note_off(0, 0, 69), Midi::note_off(0, 0, 72)], &mut l, &mut r, false));
+            (loud, down)
+        };
+        let hit = |k| [Midi::note_on(0, 0, k, 100), Midi::note_off(300, 0, k)];
+        assert_eq!(back(250, &[], &[&hit(7), &hit(9), &hit(11), &hit(7)]), (0.0, 0), "hits that were over were struck");
+        let (loud, down) = back(250, &[Midi::note_on(0, 0, 69, 100)], &[&hit(9), &[Midi::note_off(0, 0, 69)], &[Midi::note_on(0, 0, 72, 100)]]);
+        assert!(loud > 0.15 && loud < 0.21 && down == 1 << 72, "what is down is struck, and nothing else: {loud}, {down:b}");
+        assert!(back(250, &[pedal(127)], &[&hit(72)]).0 > 0.15, "the pedal holds it");
+        assert!((0..20).any(|_| back(5, &[], &[&hit(9)]).0 > 0.05), "a hit is late after a short pause");
+        inst.unload();
+        instance::bury();
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
+    }
+
+    /// A plugin hears where the song is, at which tempo and in which time, whether it runs, and anew at
+    /// every block; and one with a single output channel is heard in both ears.
+    #[test]
+    fn a_plugin_follows_the_song_and_one_channel_fills_both_ears() {
+        let bundle = test_bundle("song");
+        let ProbeOutcome::Ok(summary) = probe_in_process(&bundle) else { panic!("the probe failed") };
+        let mono = summary.classes.iter().find(|c| c.name == crucible_test_synth::NAME_MONO).expect("the one with a single output").class_id.clone();
+        for (class, both) in [(&summary.class_id, false), (&mono, true)] {
+            let inst = Instance::load(&bundle, Some(class), 48_000, 512).expect("load");
+            let mut p = inst.processor();
+            let mut hear = |keys: &[Midi], song: Option<Song>| {
+                let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+                if let Some(s) = song {
+                    p.tell(s);
+                }
+                assert!(p.process(keys, &mut l, &mut r, true));
+                (l[63], r[63])
+            };
+            let song = Song { runs: true, frame: 96_000, quarters: 3.0, tempo: 90.0, signature: [7, 32] };
+            let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+            // Key 126: the tempo and the place. Key 125: beats in a bar, and whether the song runs.
+            let place = hear(&[Midi::note_on(0, 0, 126, 100)], Some(song));
+            let state = hear(&[Midi::note_off(0, 0, 126), Midi::note_on(0, 0, 125, 100)], Some(Song { quarters: 4.0, ..song }));
+            if both {
+                assert!(near(place, (0.09, 0.09)) && near(state, (7.0 / 32.0, 7.0 / 32.0)), "{place:?} {state:?}");
+            } else {
+                assert!(near(place, (0.09, 0.003)) && near(state, (7.0 / 32.0, 0.5)), "{place:?} {state:?}");
+                assert!(near(hear(&[], Some(Song { runs: false, ..song })), (7.0 / 32.0, 0.0)), "the song stands still");
+            }
+            inst.unload();
+        }
         instance::bury();
         let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
     }

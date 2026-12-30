@@ -130,7 +130,25 @@ fn budgets() {
     let id = e.project.clips[2_500].id;
     row("an edit that changes a clip (clip.move)", time(200, |k| drop(run(&mut e, &format!("clip.move #{id} {}", 400 + k)))), Some(1.0));
     row("undo", time(100, |_| drop(run(&mut e, "undo"))), Some(1.0));
+    // A long take, all of its notes changed at once.
+    run(&mut e, "clip.add T1 2000 1300; clip.rename #5001 \"Long take\"");
+    if let Content::Midi { notes } = &mut Arc::make_mut(e.project.clips.last_mut().unwrap()).content {
+        notes.extend((0..5_000).map(|k| Note { pitch: 30 + (k % 60) as u8, start: i64::from(k) * PPQ / 4, length: PPQ / 4, velocity: 100 }));
+    }
+    row("moving 5,000 notes (notes.move all)", time(200, |k| drop(run(&mut e, &format!("notes.move #5001 all --by {}", if k % 2 == 0 { 1 } else { -1 })))), Some(1.0));
+    row("one note of 5,000 (notes.velocity)", time(200, |k| drop(run(&mut e, &format!("notes.velocity #5001 2500 {}", if k % 2 == 0 { 1 } else { -1 })))), Some(1.0));
+    row("undo of it", time(100, |_| drop(run(&mut e, "undo"))), Some(1.0));
     let mut rev = e.sync(None)["revision"].as_u64();
+    let mut ms: Vec<f64> = (0..20)
+        .map(|k| {
+            run(&mut e, &format!("notes.velocity #5001 2500 {}", if k % 2 == 0 { 1 } else { -1 }));
+            let t0 = Instant::now();
+            rev = e.sync(rev)["revision"].as_u64();
+            t0.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    ms.sort_by(f64::total_cmp);
+    row("what the window fetches after it (sync)", (ms[10], ms[19]), None);
     let mut ms: Vec<f64> = (0..100)
         .map(|k| {
             run(&mut e, &format!("track.pan T3 {}", k % 90));

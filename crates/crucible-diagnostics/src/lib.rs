@@ -7,10 +7,12 @@
 //! Real-time rule: nothing here may be called from the audio callback. Library log records
 //! from threads marked with [`mark_realtime_thread`] are dropped, not written.
 //!
-//! Portability: this is a seam crate for one thing only, native crash capture, which lives in
-//! `platform_windows.rs` and `platform_other.rs`. Everything else is portable.
+//! Portability: a seam crate for what the system knows of this program and its files (native crash
+//! capture, how a child ended, administrator rights, who may come to the front, files in use or only
+//! online), all in `platform_windows.rs` and `platform_other.rs`. Everything else is portable.
 
 pub mod codes;
+pub mod files;
 mod session;
 mod system;
 
@@ -22,12 +24,14 @@ mod platform;
 mod platform;
 
 pub use codes::{Code, CodeExt, DawError, Severity, find_code};
-pub use platform::{describe_exit, exception_name, quiet_command};
+pub use platform::{LONGEST_SHOWN, as_administrator, describe_exit, exception_name, hold_for_test, let_in_front, link_for_test, only_online, quiet_command, show_in_folder, showable};
 pub use session::{
-    clock_before, dropped_realtime_records, error, data_dir, event, everything, file_stamp, finish, info, log_dirs, log_path, mark_realtime_thread, note, raw, report_dir,
-    set_verbose, source, start, start_child, warn,
+    clock_before, dropped_realtime_records, error, data_dir, event, everything, file_stamp, finish, info, local_time, log_dirs, log_path, mark_realtime_thread, note, raw, report_dir,
+    set_verbose, source, start, start_child, temp_dir, warn,
 };
 pub use system::{ProcessWatch, exe_fingerprint, process_memory_mb, system_summary};
+
+pub use platform::end_now;
 
 /// For the tests of every crate: where one of them keeps its files. Not there yet, and another place
 /// in every run. A test cannot always clean up after itself (the file of a loaded plugin is locked

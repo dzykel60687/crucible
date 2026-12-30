@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "The main window. Crucible's own exec command, and closing its own window after asking about unsaved changes; no file, shell or network access is granted to the page.",
   "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-destroy"]
+  "permissions": ["core:default", "core:window:allow-destroy", "core:window:allow-set-focus", "core:webview:allow-set-webview-zoom"]
 }

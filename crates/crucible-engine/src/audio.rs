@@ -12,8 +12,8 @@
 //!   callback: from files during export, from a disk thread's buffers during playback (M2).
 //!
 //! Where the sound comes from while mixing (2026-11-25, D-039):
-//! - A WAV at the project's rate is streamed from disk in blocks, never loaded whole.
-//! - Anything else (MP3, FLAC, or a file at another rate) is decoded, and converted to the
+//! - A WAV or AIFF at the project's rate is streamed from disk in blocks, never loaded whole.
+//! - Anything else (MP3, FLAC, M4A, OGG, or a file at another rate) is decoded, and converted to the
 //!   project's rate if needed, once, into memory (`Sources`), and played from there. The file in
 //!   the project folder stays exactly as it was imported. Memory: about 23 MB per stereo minute
 //!   at 48 kHz, four times that at 192 kHz.
@@ -36,20 +36,23 @@
 //! its own clips and nothing else; an export names it and refuses.
 //!
 //! Portability: std file I/O, `wav.rs` and `hound` (reading and writing WAV) and `symphonia` (MP3,
-//! FLAC), all pure Rust. No OS-specific code.
+//! FLAC, M4A, OGG), all pure Rust. No OS-specific code.
 
-use super::{Engine, REPLACE, already_there, clean_name, same_file};
+use super::{Engine, JOIN, REPLACE, already_there, clean_name, is_temporary, same_file};
 use crate::command::{Args, Kind, Reply, Spec, opt, req};
 use crate::Effect;
+use crate::formats::{self, AUDIO, MIDI};
+use crate::laps::HandOver;
+use crate::smf;
 use crate::wav::Wav;
-use crucible_diagnostics::{self as diag, Code, DawError};
+use crucible_diagnostics::{self as diag, Code, DawError, files};
 use crucible_project::{Clip, Content, Look, Project, look};
 use serde_json::json;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Peak resolution for waveforms: one value per this many frames (5.3 ms at 48 kHz).
 const FRAMES_PER_PEAK: usize = 256;
@@ -61,10 +64,17 @@ const BLOCK: usize = 4096;
 pub(crate) static SPECS: &[Spec<Engine>] = &[
     Spec {
         name: "audio.import",
-        args: &[req("file", Kind::Text, "path to a WAV, MP3 or FLAC file"), opt("convert", Kind::Bool, "agree to convert it to the project's rate if it has another one")],
-        help: "Check a WAV, MP3 or FLAC file for the project; it is used where it is, never copied. Then clip.place with the path it reports.",
+        args: &[req("file", Kind::Text, "path to a WAV, AIFF, MP3, FLAC, M4A or OGG file"), opt("convert", Kind::Bool, "agree to convert it to the project's rate if it has another one")],
+        help: "Check a WAV, AIFF, MP3, FLAC, M4A or OGG file for the project; it is used where it is, not copied, unless it is in the system's temporary folder. Then clip.place with the path it reports.",
         effect: Effect::File,
         run: audio_import,
+    },
+    Spec {
+        name: "audio.folder",
+        args: &[req("folder", Kind::Text, "a folder")],
+        help: "The WAV, AIFF, MP3, FLAC, M4A, OGG and MIDI files directly in a folder, in the order Explorer shows them by name (and, as `songs`, its Crucible projects).",
+        effect: Effect::Read,
+        run: audio_folder,
     },
     Spec {
         name: "clip.place",
@@ -74,6 +84,7 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             req("source", Kind::Text, "the audio file: its full path, as audio.import reported it, or one relative to the project's folder"),
             opt("name", Kind::Text, "clip name (default: the file name)"),
             opt("convert", Kind::Bool, "agree to convert it to the project's rate if it has another one"),
+            JOIN,
         ],
         help: "Put an imported audio file on a track as a new clip, full length.",
         effect: Effect::Edit,
@@ -92,9 +103,16 @@ pub(crate) static SPECS: &[Spec<Engine>] = &[
             req("missing", Kind::Text, "the missing file, as the project names it"),
             req("file", Kind::Text, "where that file is now"),
         ],
-        help: "A file the project uses has moved: use it from where it is now. Other missing files found in that same folder are used from there too. It must be the same recording (length and rate).",
+        help: "A file the project uses has moved: use it from where it is now. Other missing files that moved along with it, in the same folder or one beside it, are used from there too. It must be the same recording (length and rate).",
         effect: Effect::Edit,
         run: audio_locate,
+    },
+    Spec {
+        name: "project.export_check",
+        args: &[opt("start", Kind::Number, "from this beat (default 0)"), opt("end", Kind::Number, "to this beat (default: the whole song)")],
+        help: "Which tracks an export of this part would leave out though they hold something there, and why: muted, not soloed, or the instrument is not loaded.",
+        effect: Effect::Read,
+        run: export_check,
     },
     Spec {
         name: "project.export",
@@ -120,19 +138,63 @@ pub(crate) struct Info {
     pub rate: u32,
     pub channels: u16,
     pub kind: String,
+    /// "WAV" or "AIFF".
+    pub name: &'static str,
     /// The frames its header promises, where the file holds fewer: it was cut short.
     pub promised: Option<u64>,
 }
 
 pub(crate) fn unreadable(path: &Path, why: impl std::fmt::Display) -> DawError {
-    DawError::new(Code::AudioFileUnreadable, format!("{}: {why}", path.display()))
+    // Windows fetches it when it is read; offline, all it says is that the read failed.
+    let online = if diag::only_online(path) { ". This file is only online (OneDrive or a similar service), and it could not be fetched" } else { "" };
+    DawError::new(Code::AudioFileUnreadable, format!("{}: {why}{online}", path.display()))
 }
 
-/// Header facts of a WAV file: length, rate, channels, format. Clips are mono or stereo; impulse
+pub(crate) const NO_ROOM: &str = "there is not enough memory for it";
+
+/// Room for `n` more. How much a file needs is the file's word, and memory that is not there would end the program.
+pub(crate) fn room(v: &mut Vec<f32>, n: usize) -> Result<(), &'static str> {
+    v.try_reserve(n).map_err(|_| NO_ROOM)
+}
+
+/// What a reader says of a damaged file ("vorbis: codebook overspecified") is for the log, not for a musician.
+fn damaged(path: &Path, e: impl std::fmt::Display) -> String {
+    diag::info(format!("{}: {e}", path.display()));
+    "it is damaged".into()
+}
+
+/// Why a file could not be read. A disk or a share says it in its own words; a file that is over too soon is damaged.
+pub(crate) fn reason(path: &Path, e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => damaged(path, e),
+        std::io::ErrorKind::OutOfMemory => NO_ROOM.into(),
+        _ => e.to_string(),
+    }
+}
+
+/// The same for what symphonia says. It reads bits from memory with errors like a disk's.
+fn reason_of(path: &Path, e: symphonia::core::errors::Error) -> String {
+    match e {
+        symphonia::core::errors::Error::IoError(e) if e.to_string() != "unexpected end of bitstream" => reason(path, e),
+        e => damaged(path, e),
+    }
+}
+
+/// The rate a file states, if a sound can have it. What is converted grows with it: at 1 Hz, or at 4 GHz, that took
+/// gigabytes, and the program ended (2026-12-29).
+pub(crate) fn rate_fits(path: &Path, rate: f64) -> Result<u32, DawError> {
+    if (1_000.0..=1_000_000.0).contains(&rate) {
+        return Ok(rate as u32);
+    }
+    let says = if (0.0..=f64::from(u32::MAX)).contains(&rate) { format!("a sample rate of {rate} Hz") } else { "no sample rate".into() };
+    Err(unreadable(path, format!("its header makes no sense: {says}")))
+}
+
+/// Header facts of a WAV or AIFF file: length, rate, channels, format. Clips are mono or stereo; impulse
 /// responses for IR Reverb may also have four channels (true stereo), and `open_clip` refuses those.
 pub(crate) fn info(path: &Path) -> Result<Info, DawError> {
     let w = Wav::open(path)?;
-    Ok(Info { frames: w.frames, rate: w.rate, channels: w.channels as u16, kind: w.kind().to_string(), promised: w.promised })
+    Ok(Info { frames: w.frames, rate: w.rate, channels: w.channels as u16, kind: w.kind().to_string(), name: w.name, promised: w.promised })
 }
 
 /// A whole impulse response, one buffer per channel. IRs are short, so reading it all is fine;
@@ -164,11 +226,14 @@ pub(crate) fn read_ir_at(path: &Path, rate: u32) -> Result<Vec<Vec<f32>>, DawErr
         .collect()
 }
 
-/// Every channel of a WAV file, as floats, and its rate.
+/// Every channel of a WAV or AIFF file, as floats, and its rate.
 fn read_wav(path: &Path) -> Result<(Vec<Vec<f32>>, u32), DawError> {
     let mut w = Wav::open(path)?;
     let (ch, rate, frames) = (w.channels, w.rate, w.frames);
-    let mut out = vec![Vec::with_capacity(frames as usize); ch];
+    let mut out = vec![Vec::new(); ch];
+    for c in &mut out {
+        room(c, frames as usize).map_err(|e| unreadable(path, e))?;
+    }
     let mut at = 0;
     while at < frames {
         let x = w.read(at, 65_536)?;
@@ -199,6 +264,8 @@ pub(crate) struct Decoded {
     pub file_rate: u32,
     pub file_frames: u64,
     pub kind: String,
+    /// What is wrong with the file, in words, if anything is.
+    pub damaged: Option<String>,
 }
 
 impl Decoded {
@@ -266,22 +333,27 @@ pub(crate) fn plain_wav(path: &Path, rate: u32) -> Option<u64> {
     open_clip(path).ok().filter(|w| w.rate == rate).map(|w| w.frames)
 }
 
-/// Every channel of a WAV, MP3 or FLAC file, its rate, and its format in words.
-fn load_whole(path: &Path) -> Result<(Vec<Vec<f32>>, u32, String), DawError> {
+/// A file read whole: each channel, its rate, its format in words, and what is wrong with it, for the
+/// person (W5041).
+pub(crate) type Whole = (Vec<Vec<f32>>, u32, String, Option<String>);
+
+/// What to say of a file that holds less than it says it does.
+fn too_short(says: u64, has: u64, rate: u32) -> String {
+    let seconds = |frames: u64| frames as f64 / f64::from(rate.max(1));
+    format!("it says it is {:.2} s long, but only {:.2} s could be read", seconds(says), seconds(has))
+}
+
+/// Every channel of an audio file, its rate, and its format in words.
+fn load_whole(path: &Path) -> Result<Whole, DawError> {
     if !path.is_file() {
         return Err(DawError::new(Code::AudioMissing, path.display().to_string()));
     }
-    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-    if ext == "wav" || ext == "wave" {
-        let i = info(path)?;
-        if i.channels > 2 {
-            return Err(unreadable(path, format!("{} channels: an impulse response for IR Reverb, not a clip", i.channels)));
-        }
-        let (ch, rate) = read_wav(path)?;
-        Ok((ch, rate, format!("{} WAV", i.kind)))
-    } else {
-        decode_file(path)
+    let Some(i) = formats::on_disk(path)? else { return decode_file(path) };
+    if i.channels > 2 {
+        return Err(unreadable(path, format!("{} channels: an impulse response for IR Reverb, not a clip", i.channels)));
     }
+    let (ch, rate) = read_wav(path)?;
+    Ok((ch, rate, format!("{} {}", i.kind, i.name), i.promised.map(|n| too_short(n, i.frames, rate))))
 }
 
 /// The one rate converter, for import and export: rubato's FFT resampler in 64-bit floating
@@ -306,7 +378,8 @@ fn convert_channel(x: &[f32], from: u32, to: u32) -> Result<Vec<f32>, DawError> 
     let expected = crucible_project::frames_at(x.len() as u64, from, to) as usize;
     let mut skip = rs.output_delay();
     let (mut inbuf, mut outbuf) = (vec![0.0f64; rs.input_frames_max()], vec![0.0f64; rs.output_frames_max()]);
-    let mut out = Vec::with_capacity(expected);
+    let mut out = Vec::new();
+    room(&mut out, expected).map_err(|e| fail(e.into()))?;
     let mut pos = 0;
     while out.len() < expected {
         let need = rs.input_frames_next();
@@ -329,11 +402,15 @@ fn convert_channel(x: &[f32], from: u32, to: u32) -> Result<Vec<f32>, DawError> 
 
 /// File and rate to the sound held for them.
 type Held_ = std::collections::HashMap<(PathBuf, u32), Arc<Decoded>>;
-
+/// The same to a waveform's outline (`peaks_of`): it is as wide as the project's rate makes it.
+type Outlines = std::collections::HashMap<(PathBuf, u32), Arc<Vec<u8>>>;
 
 /// How long Play and an export wait to hear how the project's files are. A disk says at once; a
 /// network share that has gone away takes half a minute.
 const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Where a MIDI file is, what was in it, and whether it was read for a `midi.import` still to come (`Ahead`).
+type ReadMidi = (PathBuf, Arc<smf::Song>, bool);
 
 /// Sounds held in memory, by file and rate, and how each file the project names looked when last
 /// looked at. Shared between the engine and the mixers it builds; the sound is kept until another
@@ -341,16 +418,38 @@ const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 #[derive(Clone, Default)]
 pub(crate) struct Sources {
     held: Arc<Mutex<Held_>>,
+    outlines: Arc<Mutex<Outlines>>,
     looks: Arc<Mutex<std::collections::HashMap<String, Look>>>,
     /// The drives and shares `look_within` is still asking, and the files found changed that it has
     /// not told of yet.
     asked: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     news: Arc<Mutex<Vec<String>>>,
+    /// The MIDI file read last (`midi.import`), until it is placed.
+    midi: Arc<Mutex<Option<ReadMidi>>>,
 }
 
 impl Sources {
     fn lock(&self) -> MutexGuard<'_, Held_> {
         self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn outlines(&self) -> MutexGuard<'_, Outlines> {
+        self.outlines.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The outline of the file at `path`, at the project's `rate`: from the disk cache in `side` for a WAV
+    /// that plays from disk, from memory for anything held there. Reads the whole file the first time.
+    fn outline(&self, path: &Path, rate: u32, side: Option<&Path>) -> Result<Arc<Vec<u8>>, DawError> {
+        let key = (path.to_path_buf(), rate);
+        if let Some(p) = self.outlines().get(&key) {
+            return Ok(p.clone());
+        }
+        let p = Arc::new(match plain_wav(path, rate) {
+            Some(_) => cached_peaks(path, side)?,
+            None => peaks_from(&*self.get(path, rate)?),
+        });
+        self.outlines().insert(key, p.clone());
+        Ok(p)
     }
 
     fn looks(&self) -> MutexGuard<'_, std::collections::HashMap<String, Look>> {
@@ -363,6 +462,19 @@ impl Sources {
 
     fn news(&self) -> MutexGuard<'_, Vec<String>> {
         self.news.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn midi(&self) -> MutexGuard<'_, Option<ReadMidi>> {
+        self.midi.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Let go of the MIDI file at `path`: what was read of it, and whether that was for an import still to come.
+    pub(crate) fn take_midi(&self, path: &Path) -> Option<(Arc<smf::Song>, bool)> {
+        self.midi().take_if(|(p, ..)| p == path).map(|(_, s, ahead)| (s, ahead))
+    }
+
+    pub(crate) fn hold_midi(&self, path: &Path, song: Arc<smf::Song>, ahead: bool) {
+        *self.midi() = Some((path.to_path_buf(), song, ahead));
     }
 
     /// Whether `file` is there, looked for once (D-049): a network share that has gone away
@@ -385,11 +497,6 @@ impl Sources {
     /// `file` was gone when it was to be read.
     pub(crate) fn mark_gone(&self, file: &str) {
         self.looks().insert(file.to_string(), None);
-    }
-
-    /// Look for every file again (a project was opened).
-    pub(crate) fn forget_looks(&self) {
-        self.looks().clear();
     }
 
     /// Look at `files` once more, and return those that were changed, removed or put back since the
@@ -443,12 +550,16 @@ impl Sources {
         if let Some(d) = self.lock().get(&(path.to_path_buf(), rate)) {
             return Ok(d.clone());
         }
-        let (ch, file_rate, kind) = load_whole(path)?;
-        self.hold(path, rate, ch, file_rate, kind)
+        self.hold(path, rate, load_whole(path)?)
+    }
+
+    /// The same, if it is held already.
+    fn held(&self, path: &Path, rate: u32) -> Option<Arc<Decoded>> {
+        self.lock().get(&(path.to_path_buf(), rate)).cloned()
     }
 
     /// Hold sound already read from `path` (at `file_rate`), converting it to `rate` if needed.
-    pub(crate) fn hold(&self, path: &Path, rate: u32, ch: Vec<Vec<f32>>, file_rate: u32, kind: String) -> Result<Arc<Decoded>, DawError> {
+    pub(crate) fn hold(&self, path: &Path, rate: u32, (ch, file_rate, kind, damaged): Whole) -> Result<Arc<Decoded>, DawError> {
         let t0 = std::time::Instant::now();
         let file_frames = ch.first().map_or(0, |c| c.len() as u64);
         if file_frames == 0 {
@@ -456,7 +567,7 @@ impl Sources {
         }
         let ch = if file_rate == rate { ch } else { ch.iter().map(|c| convert_channel(c, file_rate, rate)).collect::<Result<Vec<_>, _>>()? };
         let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        let d = Arc::new(Decoded { name, ch, file_rate, file_frames, kind });
+        let d = Arc::new(Decoded { name, ch, file_rate, file_frames, kind, damaged });
         diag::event(
             "AUDIO",
             format!(
@@ -474,10 +585,6 @@ impl Sources {
         Ok(d)
     }
 
-    pub(crate) fn clear(&self) {
-        self.lock().clear();
-    }
-
     /// The project's rate changed: let go of everything held at another one. Whoever still plays
     /// it keeps his own hold on it.
     pub(crate) fn keep_rate(&self, rate: u32) {
@@ -486,6 +593,7 @@ impl Sources {
 
     /// Let go of the sound held for these files, at any rate. Returns the megabytes let go.
     pub(crate) fn release(&self, files: &[PathBuf]) -> f64 {
+        self.outlines().retain(|(p, _), _| !files.contains(p));
         let mut held = self.lock();
         let before: f64 = held.values().map(|d| d.megabytes()).sum();
         held.retain(|(p, _), _| !files.contains(p));
@@ -495,14 +603,17 @@ impl Sources {
     /// The files under `from` were copied to `to` (a save somewhere new): hold their sound under
     /// the new paths, so it is not decoded again.
     pub(crate) fn moved(&self, from: &Path, to: &Path) {
-        let mut held = self.lock();
-        let old: Vec<(PathBuf, u32)> = held.keys().filter(|(p, _)| p.starts_with(from)).cloned().collect();
-        for key in old {
-            if let (Ok(rel), Some(d)) = (key.0.strip_prefix(from).map(Path::to_path_buf), held.remove(&key)) {
-                // A file itself (rel empty) keeps its new name: joining "" would add a separator.
-                held.insert((if rel.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rel) }, key.1), d);
+        fn rename<T>(all: &mut std::collections::HashMap<(PathBuf, u32), T>, from: &Path, to: &Path) {
+            let old: Vec<(PathBuf, u32)> = all.keys().filter(|(p, _)| p.starts_with(from)).cloned().collect();
+            for key in old {
+                if let (Ok(rel), Some(d)) = (key.0.strip_prefix(from).map(Path::to_path_buf), all.remove(&key)) {
+                    // A file itself (rel empty) keeps its new name: joining "" would add a separator.
+                    all.insert((if rel.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rel) }, key.1), d);
+                }
             }
         }
+        rename(&mut *self.lock(), from, to);
+        rename(&mut *self.outlines(), from, to);
     }
 
     /// Memory held, in MB.
@@ -511,76 +622,339 @@ impl Sources {
     }
 }
 
-/// Decode a whole MP3 or FLAC file: one buffer per channel, its rate, and its format in words. A
-/// damaged frame is skipped, as players do; where the file breaks off, its sound ends. A drive or
-/// share that fails while it is read is an error: tried again, it may well give the rest.
-fn decode_file(path: &Path) -> Result<(Vec<Vec<f32>>, u32, String), DawError> {
-    decode(path, Box::new(File::open(path).map_err(|e| unreadable(path, e))?))
+/// Put `gap` frames of silence into `ch`: at its end, or at the `hole` a page left, in front of the sound that came
+/// since. The first packet behind a hole (its length is the other number) was blended with the last one before it,
+/// which is noise, so it is silent too. How many frames are silent now.
+fn silence(ch: &mut [Vec<f32>], gap: usize, hole: Option<(usize, usize)>) -> Result<usize, &'static str> {
+    let (at, noise) = hole.unwrap_or((ch[0].len(), 0));
+    for c in ch {
+        room(c, gap)?;
+        c.resize(c.len() + gap, 0.0);
+        c[at..].rotate_right(gap);
+        c[at + gap..at + gap + noise].fill(0.0);
+    }
+    Ok(gap + noise)
 }
 
-fn decode(path: &Path, file: Box<dyn symphonia::core::io::MediaSource>) -> Result<(Vec<Vec<f32>>, u32, String), DawError> {
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
+/// Decode a whole MP3, FLAC, M4A or OGG file. A damaged stretch is silent for as long as it was, so what follows
+/// stays in its place (until 2026-12-28 it was skipped, and the rest of the take came early); where the
+/// file breaks off, its sound ends; both are said, here in the log. A drive or share that fails while
+/// it is read is an error: tried again, it may well give the rest.
+///
+/// The silence an MP3 encoder adds at both ends is cut off here, and only where the file says how
+/// much it is. The decoder's own way goes by the length it has worked out, which for a file without
+/// a length in front is a guess from its first frames: until 2026-12-28 one with a varying bit rate
+/// lost its end that way, up to half the song, and of two files joined into one only the first was heard.
+/// For an M4A `mp4.rs` finds both ends.
+fn decode_file(path: &Path) -> Result<Whole, DawError> {
+    let whole = decode(path, Box::new(File::open(path).map_err(|e| unreadable(path, e))?))?;
+    if let Some(wrong) = &whole.3 {
+        diag::warn(Code::AudioDamaged, format!("{}: {wrong}", path.display()));
+    }
+    Ok(whole)
+}
+
+pub(crate) fn decode(path: &Path, file: Box<dyn symphonia::core::io::MediaSource>) -> Result<Whole, DawError> {
+    // Some damaged OGGs stop symphonia's Vorbis decoder with a panic (2026-12-29).
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_any(path, file))).unwrap_or_else(|_| Err(unreadable(path, "it is damaged")))
+}
+
+/// Where the file itself begins: behind the tags in front of it. Until 2026-12-29 the reader looked for the
+/// sound inside the tag as well, and gave up after a megabyte of cover picture.
+fn behind_tags(s: &mut (impl Read + Seek), bytes: u64) -> std::io::Result<u64> {
+    let mut at = 0;
+    loop {
+        let mut head = Vec::new();
+        s.seek(SeekFrom::Start(at))?;
+        s.take(10).read_to_end(&mut head)?;
+        let [b'I', b'D', b'3', _, _, flags, a, b, c, d] = head[..] else { return Ok(at) };
+        let len = [a, b, c, d].iter().fold(0, |n, v| n << 7 | u64::from(*v));
+        let next = at + 10 + len + if flags & 0x10 != 0 { 10 } else { 0 };
+        if (a | b | c | d) & 0x80 != 0 || next >= bytes {
+            return Ok(at);
+        }
+        at = next;
+    }
+}
+
+fn decode_any(path: &Path, mut file: Box<dyn symphonia::core::io::MediaSource>) -> Result<Whole, DawError> {
+    use symphonia::core::codecs::audio::{AudioDecoderOptions, well_known as codec};
     use symphonia::core::errors::Error;
-    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::probe::{Hint, Probe};
     use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
-    let mss = MediaSourceStream::new(file, Default::default());
+    use symphonia::default::formats::{FlacReader, IsoMp4Reader, MpaReader, OggReader};
+    let no = |why: &str| unreadable(path, why);
+    let bytes = file.byte_len().unwrap_or(0) as usize;
+    if bytes == 0 {
+        return Err(no("there is nothing in it"));
+    }
+    let disk = |e: std::io::Error| no(&reason(path, e));
+    let mut start = behind_tags(&mut file, bytes as u64).map_err(disk)?;
+    let (mut head, mut facts, mut pages) = (Vec::new(), Vec::new(), None);
+    file.seek(SeekFrom::Start(start)).and_then(|_| (&mut file).take(12).read_to_end(&mut head)).map_err(disk)?;
+    // The reader goes by the file's first bytes. One that knows every kind takes the first mark it sees in the
+    // first megabyte, and refused an MP3 whose cover picture held the letters of an M4A or OGG by chance.
+    let (kind, mut readers) = (formats::kind(&head), Probe::default());
+    match kind {
+        // The window knows it by its ending, so there the first is never read.
+        formats::Kind::Midi if path.extension().is_some_and(|x| ["mid", "midi"].iter().any(|m| x.eq_ignore_ascii_case(m))) => return Err(no("it is a MIDI file; midi.import reads it")),
+        formats::Kind::Midi => return Err(no("it is a MIDI file; give it a name that ends in .mid")),
+        formats::Kind::Mp4 => {
+            file.seek(SeekFrom::Start(start)).map_err(disk)?;
+            facts = crate::mp4::facts(&mut file).map_err(disk)?.map_err(no)?;
+            file = crate::mp4::to_its_end(file, start).map_err(disk)?;
+            readers.register_format::<IsoMp4Reader<'_>>();
+        }
+        formats::Kind::Ogg => {
+            let mut all = Vec::new();
+            file.seek(SeekFrom::Start(start)).and_then(|_| file.read_to_end(&mut all)).map_err(disk)?;
+            let mut p = crate::ogg::pages(all).map_err(no)?;
+            (file, start) = (Box::new(std::io::Cursor::new(std::mem::take(&mut p.good))), 0);
+            pages = Some(p);
+            readers.register_format::<OggReader<'_>>();
+        }
+        formats::Kind::Disk | formats::Kind::Other => {
+            readers.register_format::<FlacReader<'_>>();
+            readers.register_format::<MpaReader<'_>>();
+        }
+    }
+    let (mp4, ogg) = (kind == formats::Kind::Mp4, kind == formats::Kind::Ogg);
+    let unfit = |f: Option<&crate::mp4::Facts>| match f {
+        Some(f) if f.protected => Err(no("it is copy-protected, as songs bought from the iTunes Store before 2009 are")),
+        Some(f) if f.he_aac => Err(no(HE_AAC)),
+        _ => Ok(()),
+    };
+    if facts.iter().all(|f| f.protected) {
+        unfit(facts.first())?;
+    }
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|x| x.to_str()) {
         hint.with_extension(ext);
     }
-    let what = "not an audio format Crucible reads (WAV, MP3, FLAC)";
-    let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .map_err(|e| unreadable(path, format!("{what}: {e}")))?;
-    let (id, params) = {
-        let t = format.default_track(TrackType::Audio).ok_or_else(|| unreadable(path, "no audio track"))?;
-        let p = t.codec_params.as_ref().and_then(|p| p.audio()).ok_or_else(|| unreadable(path, what))?;
-        (t.id, p.clone())
+    let what = format!("not an audio format Crucible reads ({})", formats::WORDS);
+    // It counts from where it is made, so it is made at the front.
+    let mut mss = file.rewind().map(|_| MediaSourceStream::new(file, Default::default())).map_err(disk)?;
+    mss.seek(SeekFrom::Start(start)).map_err(disk)?;
+    let mut format = readers.probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()).map_err(|e| match e {
+        // Its words say no more, in words nobody knows: "core (probe): no suitable format reader found".
+        Error::Unsupported(_) if !mp4 => no(&what),
+        // A few letters of text end before a mark is found. A FLAC has its own right in front.
+        Error::IoError(e) if kind == formats::Kind::Other && !head.starts_with(b"fLaC") && e.kind() == std::io::ErrorKind::UnexpectedEof => no(&what),
+        e => no(&reason_of(path, e)),
+    })?;
+    let Some(track) = format.default_track(TrackType::Audio) else {
+        unfit(facts.first())?;
+        return Err(no(if mp4 { "its sound is of a kind Crucible does not read" } else { &what }));
     };
-    let mut dec = symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).map_err(|e| unreadable(path, e))?;
+    let (id, scale) = (track.id, track.time_base.filter(|_| mp4));
+    let facts = facts.into_iter().find(|f| f.track == id);
+    unfit(facts.as_ref())?;
+    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or_else(|| no(&what))?.clone();
+    if params.codec == codec::CODEC_ID_OPUS {
+        return Err(no("it holds Opus sound (voice messages often do), which Crucible does not read. It reads OGG Vorbis. Convert it to WAV or FLAC first"));
+    }
+    let count = |n: usize| if (1..=2).contains(&n) { Ok(()) } else { Err(no(&format!("{n} channels; Crucible reads mono and stereo files"))) };
+    if let Some(c) = &params.channels {
+        count(c.count())?;
+    }
+    // A FLAC says how long it is, and so does an MP3 whose encoder left a note of what it added, and an M4A
+    // or OGG. Any other MP3's length is a guess.
+    let (flac, mut lead, tail) = (params.codec == codec::CODEC_ID_FLAC, track.delay.unwrap_or(0) as usize, track.padding.unwrap_or(0) as usize);
+    // Where the clock stands at the first frame.
+    let mut clock = -(lead as i64);
+    let mut length = track.num_frames.filter(|n| if mp4 { *n > 0 } else { flac || ogg || lead + tail > 0 }).map(|n| n as usize);
+    let decoder = || {
+        symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default().gapless(false)).map_err(|e| match e {
+            Error::Unsupported(_) if params.codec == codec::CODEC_ID_AAC => no("it is a kind of AAC Crucible does not read. Convert it to WAV or FLAC first"),
+            e => no(&reason_of(path, e)),
+        })
+    };
+    // Not damaged, and another copy would not help.
+    if symphonia::default::get_codecs().get_audio_decoder(params.codec).is_none() {
+        return Err(no("its sound is of a kind Crucible does not read. Convert it to WAV or FLAC first"));
+    }
+    let mut dec = decoder()?;
     let (mut ch, mut rate, mut buf) = (Vec::<Vec<f32>>::new(), 0u32, Vec::<f32>::new());
-    let mut kind = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_uppercase();
+    // Silence goes in for what is damaged, as far as the length the file states; but a number that
+    // so few bytes cannot hold is itself damage (silence packs to 300 frames a byte). Where nothing is
+    // stated, a minute of it at most. `early`: how much is missing before the sound read last.
+    let within = |length: Option<usize>| length.map_or(0, |n| n.min(bytes.saturating_mul(300)));
+    let mut most = within(length);
+    // The times in an OGG can jump by hours, and are not believed that far.
+    let fits = |lost: usize, has: usize, gap: usize, most: usize, rate: u32| {
+        let minutes = (lost + gap).div_ceil(60 * rate as usize);
+        minutes <= 1 || has + gap < most && (!ogg || minutes <= 10)
+    };
+    // What an OGG lost, and the hole whose length is not known yet: where the sound behind it begins, how long its
+    // first packet is, and the time from which on the clock is right again.
+    let mut missing = pages.as_ref().map(|p| p.lost(id));
+    let mut hole = None::<(usize, usize, i64)>;
+    let (mut lost, mut early, mut broken, mut joined) = (0, 0, None, false);
+    // Of the first packets of an AAC: how many there were, and how many hold the upper half of HE-AAC.
+    let (mut seen, mut upper, mut packets, mut hurt, mut begun) = (0, 0, 0, false, false);
+    let mut failed = 0;
     loop {
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
             Ok(None) => break,
-            Err(Error::IoError(e)) if e.kind() != std::io::ErrorKind::UnexpectedEof => return Err(unreadable(path, e)),
+            Err(Error::IoError(e)) if e.kind() != std::io::ErrorKind::UnexpectedEof => return Err(disk(e)),
             Err(e) if ch.first().is_some_and(|c| !c.is_empty()) => {
-                kind.push_str(&format!(", broken off at {:.2} s ({e})", ch[0].len() as f64 / f64::from(rate.max(1))));
+                joined = matches!(e, Error::ResetRequired);
+                broken = (!joined).then(|| damaged(path, e));
                 break;
             }
-            Err(e) => return Err(unreadable(path, e)),
+            Err(e) => return Err(no(&reason_of(path, e))),
         };
+        // An index can name the same bytes again and again: no file has more packets than bytes.
+        packets += 1;
+        if packets > bytes {
+            return Err(no("it is damaged"));
+        }
         if packet.track_id != id {
             continue;
         }
+        let pts = packet.pts.get();
+        if let Some(l) = missing.as_mut().filter(|_| !begun) {
+            // One cut out of a longer one begins late, and what it calls its length is the time at its end; one
+            // that begins below 0 has that much more in front. One whose first pages of sound are damaged began at 0.
+            begun = true;
+            (clock, lead) = if l.began_at_0(pts) { (pts.min(0), 0) } else { (pts, lead) };
+            lead = lead.max(usize::try_from(clock.saturating_neg()).unwrap_or(0));
+            length = length.and_then(|end| usize::try_from((end as i64).checked_sub(clock)?.checked_sub(lead as i64)?).ok());
+            most = within(length);
+        }
+        if params.codec == codec::CODEC_ID_AAC && seen < 32 {
+            (seen, upper) = (seen + 1, upper + usize::from(crate::mp4::carries_sbr(&packet.data)));
+            if upper > 16 {
+                return Err(no(HE_AAC));
+            }
+        }
         let b = match dec.decode(&packet) {
             Ok(b) => b,
-            Err(Error::DecodeError(_)) => continue,
-            Err(e) => return Err(unreadable(path, e)),
+            // Damaged bits can mean anything: that they go on after the end, or a kind of sound nobody makes. The
+            // packet is in memory, so no error here is the disk's.
+            Err(e) => {
+                if !hurt && lost == 0 {
+                    damaged(path, e); // once is enough for the log
+                }
+                hurt = true;
+                // Whether there are one or two channels an AAC decoder takes from the first packet for good. (A new one
+                // takes its time, and a file can be damaged from end to end.)
+                failed += 1;
+                if ch.is_empty() && params.codec == codec::CODEC_ID_AAC && (failed <= 100 || failed % 100 == 0) {
+                    dec = decoder()?;
+                }
+                continue;
+            }
         };
         if ch.is_empty() {
             let n = b.spec().channels().count();
-            if !(1..=2).contains(&n) {
-                return Err(unreadable(path, format!("{n} channels; Crucible reads mono and stereo files")));
-            }
-            rate = b.spec().rate();
+            count(n)?;
+            rate = rate_fits(path, f64::from(b.spec().rate()))?;
             ch = vec![Vec::new(); n];
         }
         buf.resize(b.samples_interleaved(), 0.0);
         b.copy_to_slice_interleaved(&mut buf);
+        // Where this packet belongs, counted from the first one: past the end of what there is if one
+        // before it was damaged. The clock of an M4A can be a coarse one, so there only then.
+        let at = match scale {
+            Some(t) => i64::try_from(i128::from(pts) * i128::from(rate) * i128::from(t.numer.get()) / i128::from(t.denom.get())).unwrap_or(0),
+            None => pts.saturating_sub(clock),
+        };
+        let gap = if mp4 && !hurt { 0 } else { usize::try_from(at).unwrap_or(0).saturating_sub(ch[0].len()) };
+        // Behind a lost page symphonia lets the clock go on as if there were none, up to the end of the next page.
+        // Only then is it seen how much is missing.
+        let behind = hole.take_if(|h| h.2 <= pts).map(|h| (h.0, h.1));
+        let fit = fits(lost, ch[0].len(), gap, most, rate);
+        if gap > 0 && fit {
+            lost += silence(&mut ch, gap, behind).map_err(no)?;
+        }
+        early = if fit { 0 } else { gap };
+        hurt = false;
         let n = ch.len();
+        while let Some((_, until)) = missing.as_mut().and_then(|l| l.holes.pop_front_if(|h| h.0 <= pts)) {
+            let blended = if params.codec == codec::CODEC_ID_VORBIS { buf.len() / n } else { 0 };
+            hole = Some((ch[0].len(), blended, until));
+        }
+        for c in &mut ch {
+            room(c, buf.len() / n).map_err(no)?;
+        }
         for (k, v) in buf.iter().enumerate() {
             ch[k % n].push(*v);
         }
     }
-    if ch.is_empty() || ch[0].is_empty() {
-        return Err(unreadable(path, "no audio in the file"));
+    if upper > 2 && upper * 2 > seen {
+        return Err(no(HE_AAC));
     }
-    Ok((ch, rate, kind))
+    if let (Some(l), Some((from, blended, _))) = (&missing, hole) {
+        // The stream's last page is behind a hole. It ends sooner than its packets do, so its start says more. (How long
+        // its first packet counts depends on the lost one before it: it can be 10 ms off, and there is no page behind it
+        // that would put it right.)
+        let has = ch[0].len();
+        let (is, was) = l.last.map_or((l.end, has), |start| (start, from));
+        let gap = usize::try_from(is.saturating_sub(clock)).unwrap_or(0).saturating_sub(was);
+        // The silence may reach right up to the length the file states.
+        if gap > 0 && fits(lost, was, gap, most + lead + 1, rate) {
+            lost += silence(&mut ch, gap, Some((from, blended))).map_err(no)?;
+        } else {
+            early = early.max(gap);
+        }
+    }
+    if pages.is_some_and(|p| p.joined) {
+        (joined, broken) = (true, None);
+    }
+    let slack = if flac { 0 } else { 1_152 }; // an MP3 encoder may count a frame more or less than there are
+    for c in &mut ch {
+        c.drain(..lead.min(c.len()));
+        // The end is cut only where this is all there is: another file may have been joined on.
+        if let Some(n) = length.filter(|n| c.len() <= n + tail + slack) {
+            c.truncate(n);
+        }
+    }
+    if ch.is_empty() || ch[0].is_empty() {
+        return Err(no(if hurt { "it is damaged" } else { "no audio in the file" }));
+    }
+    let long = |frames: usize| match frames as f64 / f64::from(rate.max(1)) {
+        s if s < 1.0 => format!("{:.0} ms", s * 1000.0),
+        s => format!("{s:.2} s"),
+    };
+    let (has, mut wrong) = (ch[0].len(), Vec::new());
+    if lost > 0 {
+        wrong.push(format!("{} of it cannot be read and are silent", long(lost)));
+    }
+    if early > 0 {
+        wrong.push(format!("{} of it are missing, and what follows comes that much too early", long(early)));
+    }
+    match (length, broken) {
+        (Some(n), _) if has + slack < n => wrong.push(too_short(n as u64, has as u64, rate)),
+        (_, Some(_)) => wrong.push(format!("it breaks off after {}", long(has))),
+        _ => {}
+    }
+    // Damage at the very end, or in front of the sound: no silence shows it.
+    if wrong.is_empty() && (hurt && (mp4 || ogg) || missing.is_some_and(|l| l.damaged)) {
+        wrong.push("a part of it is damaged".into());
+    }
+    if joined {
+        wrong.push("a second recording follows in the same file; only the first came in".into());
+    }
+    if let Some(why) = facts.map_or(Ok(None), |f| f.trim(&mut ch, rate)).map_err(no)? {
+        diag::info(format!("{}: {why}", path.display()));
+    }
+    let bits = params.bits_per_sample.or_else(|| params.extra_data.as_ref()?.get(5).map(|b| u32::from(*b)));
+    let words = match (params.codec, bits) {
+        (codec::CODEC_ID_AAC, _) => "AAC".into(),
+        (codec::CODEC_ID_ALAC, Some(bits)) => format!("ALAC {bits}-bit"),
+        (codec::CODEC_ID_VORBIS, _) => "OGG Vorbis".into(),
+        (codec::CODEC_ID_FLAC, _) => "FLAC".into(),
+        (codec::CODEC_ID_MP3, _) => "MP3".into(),
+        _ => path.extension().and_then(|x| x.to_str()).unwrap_or("").to_uppercase(),
+    };
+    Ok((ch, rate, words, (!wrong.is_empty()).then(|| wrong.join("; "))))
 }
+
+const HE_AAC: &str = "it is HE-AAC, a low-bitrate kind of AAC. Crucible would play it without its treble, so it does not take it. Convert it to WAV or FLAC first";
 
 /// A file named in a command (D-049): a full path, or one relative to the project's folder (to
 /// the current folder for a project never saved). Always returned in full.
@@ -613,8 +987,7 @@ fn refresh_within(e: &mut Engine, files: Vec<String>, wait: std::time::Duration)
     }
     let paths: Vec<PathBuf> = changed.iter().map(PathBuf::from).collect();
     e.sources.release(&paths);
-    for (file, path) in changed.iter().zip(&paths) {
-        e.peaks.remove(path);
+    for file in &changed {
         *e.outlines.entry(file.clone()).or_default() += 1;
     }
     diag::event("AUDIO", format!("files changed, gone or back since they were last looked at: {}", changed.join(", ")));
@@ -626,46 +999,123 @@ pub(crate) fn refresh_all(e: &mut Engine) {
 }
 
 /// Copy into the folder `into` the audio files the project uses that `wanted` picks and that are
-/// not in that folder already, and use the copies from then on (Save as with `--copy-audio`; a
-/// file in the unsaved project's own folder, which goes once it is saved). A file of the same
-/// name and bytes already there is used as it is; a different one gets a free name ("take 2.wav").
+/// not in that folder already, however deep, and use the copies from then on (Save as with
+/// `--copy-audio`; a file in the unsaved project's own folder, which goes once it is saved). A file of
+/// the same name and bytes already there is used as it is; a different one gets a free name ("take 2.wav").
 ///
-/// Every copy made goes into `made`, also when a later one fails.
-pub(crate) fn gather(e: &mut Engine, into: &Path, made: &mut Vec<PathBuf>, wanted: impl Fn(&Path) -> bool) -> Result<Gathered, DawError> {
+/// Every file that is in that folder is named by its path there, whichever way it was reached: another case
+/// of the letters, a link, a share with a letter and without. Named by another one (until 2026-12-29) it was
+/// missing as soon as the folder went somewhere else. And those that went along with the folder the project
+/// was in are named by where they are now (`moved_along`).
+///
+/// Every copy made goes into `made`, also when a later one fails. `also`: files that are not the project's.
+/// `None`: stopped after one of them (`Engine::progress`), and the project is as it was.
+pub(crate) fn gather(e: &mut Engine, into: &Path, made: &mut Vec<PathBuf>, also: Vec<String>, wanted: impl Fn(&Path) -> bool) -> Result<Option<Gathered>, DawError> {
     let fail = |what: &Path, err: std::io::Error| DawError::new(Code::ProjectSaveFailed, format!("copying {} into {}: {err}", what.display(), into.display()));
     let Gathered { mut bytes, mut moved, mut missing } = Gathered::default();
-    for f in crucible_project::audio_files(&e.project) {
-        let from = PathBuf::from(&f);
-        if !wanted(&from) || from.parent().is_some_and(|d| super::same_folder(d, into)) {
-            continue;
+    let progress = e.progress();
+    progress.cancel.store(false, Relaxed);
+    let same = e.folder.as_deref() == Some(into);
+    // In full, as the files are: by a short path (a command's) none was seen to lie in it.
+    let into = &std::path::absolute(into).unwrap_or_else(|_| into.to_path_buf());
+    // Saved again in its place, only what came since is asked about: a share takes its time for each file.
+    let (known, mut went) = match e.file.clone() {
+        Some(_) if same => (crucible_project::audio_files(&e.saved).into_iter().collect(), Default::default()),
+        Some(was) => {
+            // The folder it was in, by its new name, or the one above, if Save as made a folder in it: with it
+            // went the song's own file.
+            let along: Vec<&Path> = into.ancestors().take(2).filter(|d| was.file_name().is_some_and(|n| d.join(n).is_file())).collect();
+            (std::collections::HashSet::new(), moved_along(e, &was, &along))
         }
-        if !from.is_file() {
+        None => Default::default(),
+    };
+    let here = std::fs::canonicalize(into).ok();
+    // Where a folder really is, asked once for each: one on a share that is gone takes half a minute to say so.
+    let mut really = std::collections::HashMap::new();
+    let all: Vec<String> = crucible_project::audio_files(&e.project).into_iter().chain(also).collect();
+    progress.total.store(all.len() as u64, Relaxed);
+    for (n, f) in all.into_iter().enumerate() {
+        progress.done.store(n as u64, Relaxed);
+        let from = went.remove(&f).map_or_else(|| PathBuf::from(&f), PathBuf::from);
+        let (inside, copy) = (from.starts_with(into), wanted(&from));
+        let ask = copy || (!inside && !known.contains(&f) && e.sources.there(&f));
+        if copy && !from.is_file() {
             let why = format!("{} is missing, so it is not in the project's folder", from.display());
             diag::warn(Code::AudioMissing, &why);
             missing.push(why);
             continue;
         }
-        std::fs::create_dir_all(into).map_err(|err| fail(&from, err))?;
-        let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav");
-        let (name, there) = free_name(into, name, &from);
-        let to = into.join(name);
-        if !there {
-            let tmp = to.with_extension("copy.part");
-            bytes += std::fs::copy(&from, &tmp).and_then(|n| std::fs::rename(&tmp, &to).map(|()| n)).map_err(|err| {
-                let _ = std::fs::remove_file(&tmp);
-                fail(&from, err)
-            })?;
-            made.push(to.clone());
+        let own = here.as_ref().filter(|_| ask).and_then(|h| {
+            let folder = from.parent()?;
+            let there: &Option<PathBuf> = really.entry(folder.to_path_buf()).or_insert_with(|| std::fs::canonicalize(folder).ok());
+            Some(into.join(there.as_ref()?.strip_prefix(h).ok()?).join(from.file_name()?))
+        });
+        let to = match own {
+            Some(own) if !inside => own,
+            None if copy => {
+                let (to, copied) = files::create_dir_all(into).and_then(|()| bring(&from, into)).map_err(|err| fail(&from, err))?;
+                if let Some(n) = copied {
+                    bytes += n;
+                    made.push(to.clone());
+                }
+                if progress.cancel.load(Relaxed) {
+                    return Ok(None);
+                }
+                to
+            }
+            _ => from,
+        };
+        if to != Path::new(&f) {
+            moved.insert(f, to.to_string_lossy().into_owned());
         }
-        e.sources.moved(&from, &to);
-        if let Some(p) = e.peaks.remove(&from) {
-            e.peaks.insert(to.clone(), p);
-        }
-        e.sources.mark_there(&to.to_string_lossy());
-        moved.insert(f, to.to_string_lossy().into_owned());
+    }
+    moved.extend(went); // what only undo and redo use
+    for (f, to) in &moved {
+        e.sources.moved(Path::new(f), Path::new(to));
+        e.sources.mark_there(to);
     }
     crucible_project::rename_files(&mut e.project, |f| moved.get(f).cloned());
-    Ok(Gathered { bytes, moved, missing })
+    Ok(Some(Gathered { bytes, moved, missing }))
+}
+
+/// The folder of the project's file `was` has been moved or renamed in Explorer, and is one of `places` now:
+/// the recordings that are gone from it and have the same place there. What each was called, and is. It has
+/// to be the same recording, as for `audio.locate`; one that is not found is shown as missing from here on.
+/// (Until 2026-12-29 the song was "Saved", and looked for every one of them in the old folder.)
+pub(crate) fn moved_along(e: &Engine, was: &Path, places: &[&Path]) -> std::collections::HashMap<String, String> {
+    let mut found = std::collections::HashMap::new();
+    let Some(old) = std::path::absolute(was).ok().and_then(|w| w.parent().map(Path::to_path_buf)) else { return found };
+    let gone = !old.is_dir(); // asked once: a share that is gone takes half a minute to say so
+    for f in crucible_project::audio_files(&e.project).into_iter().chain(super::only_in_steps(e)) {
+        let Ok(rel) = Path::new(&f).strip_prefix(&old) else { continue };
+        if !gone && Path::new(&f).is_file() {
+            continue;
+        }
+        match places.iter().filter_map(|d| std::path::absolute(d.join(rel)).ok()).find(|p| p.is_file() && same_recording(e, &f, p).is_ok()) {
+            Some(p) => drop(found.insert(f, p.to_string_lossy().into_owned())),
+            None => e.sources.mark_gone(&f),
+        }
+    }
+    found
+}
+
+/// Copy a file into a folder, unless the same one is there already. Where it is now, and how many bytes
+/// were copied, if they were. The folder is there: only a save makes one.
+fn bring(from: &Path, into: &Path) -> std::io::Result<(PathBuf, Option<u64>)> {
+    let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav");
+    let (name, there) = free_name(into, name, from);
+    let to = into.join(name);
+    if there {
+        return Ok((to, None));
+    }
+    let tmp = to.with_extension("copy.part");
+    match files::copy(from, &tmp).and_then(|n| files::replace(&tmp, &to).map(|()| n)) {
+        Ok(n) => Ok((to, Some(n))),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
 }
 
 /// What `gather` did.
@@ -706,13 +1156,13 @@ pub(crate) fn release_unused(e: &Engine, before: &Project) {
 /// but the song is still that long, and the window draws its end there); or where the person
 /// moved the end to, if that is further out. 0 for a project with nothing in it.
 pub(crate) fn song_end(p: &Project, m: &Mixer) -> u64 {
-    let last_clip = p.clips.iter().map(|c| c.start + c.length).max().unwrap_or(0).max(0);
-    m.end_frame().max((last_clip as f64 * p.frames_per_tick()).round() as u64).max(set_end(p))
+    let last_clip = p.clips.iter().map(|c| c.end()).max().unwrap_or(0).max(0);
+    m.end_frame().max(p.frame_at(last_clip) as u64).max(set_end(p))
 }
 
 /// The frame the person moved the song's end to (D-043), or 0 if it is at the last sound.
 pub(crate) fn set_end(p: &Project) -> u64 {
-    (p.end.max(0) as f64 * p.frames_per_tick()).round() as u64
+    p.frame_at(p.end.max(0)) as u64
 }
 
 /// Whether two files hold the same bytes. Sizes first, then 64 KB at a time.
@@ -764,35 +1214,104 @@ pub(crate) fn rate_refused(what: &str, file_rate: u32, rate: u32, seconds: f64) 
     )
 }
 
+/// Numbers in a name count as numbers, and capitals as small letters: "take 2" before "Take 10".
+fn explorer_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let (x, y) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (x.chars().peekable(), y.chars().peekable());
+    while let (Some(&c), Some(&d)) = (x.peek(), y.peek()) {
+        if c.is_ascii_digit() && d.is_ascii_digit() {
+            let number = |s: &mut std::iter::Peekable<std::str::Chars>| {
+                let mut n = String::new();
+                while let Some(c) = s.next_if(char::is_ascii_digit) {
+                    n.push(c);
+                }
+                n.trim_start_matches('0').to_string()
+            };
+            let (m, n) = (number(&mut x), number(&mut y));
+            match m.len().cmp(&n.len()).then_with(|| m.cmp(&n)) {
+                std::cmp::Ordering::Equal => continue,
+                o => return o,
+            }
+        }
+        match c.cmp(&d) {
+            std::cmp::Ordering::Equal => (x.next(), y.next()),
+            o => return o,
+        };
+    }
+    x.peek().is_some().cmp(&y.peek().is_some()).then_with(|| a.cmp(b))
+}
+
+/// For a folder dropped on the window (2026-12-28: it was "no such file").
+fn audio_folder(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let dir = file_arg(e, a.need_text("folder")?);
+    let all = std::fs::read_dir(&dir).map_err(|err| DawError::new(Code::FileRead, format!("{}: {err}", dir.display())))?;
+    let (mut names, songs): (Vec<String>, Vec<String>) = all.flatten()
+        // A name that begins with a dot is a Mac's own note beside the real file. The kind comes with the
+        // list: asking the disk about each file of a big folder takes seconds.
+        .filter(|f| f.file_type().is_ok_and(|t| !t.is_dir()))
+        .filter_map(|f| f.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.') && [AUDIO, MIDI, &["crucible"]].iter().any(|k| formats::ends_in(Path::new(n), k)))
+        .partition(|n| !n.to_ascii_lowercase().ends_with(".crucible"));
+    names.sort_by(|a, b| explorer_order(a, b));
+    let full = |names: &[String]| -> Vec<PathBuf> { names.iter().map(|n| dir.join(n)).collect() };
+    let files = full(&names);
+    Ok(Reply::new(format!("{}: {}\n{}", dir.display(), super::clips::plural(files.len(), "file"), names.join("\n")).trim_end().to_string(), json!({ "files": files, "songs": full(&songs) })))
+}
+
 fn audio_import(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
-    // Used where it is (D-049): nothing is copied, and the file is never written to.
-    let src = file_arg(e, a.need_text("file")?);
+    // Used where it is (D-049): the file is never written to.
+    let asked = file_arg(e, a.need_text("file")?);
+    let mut src = match e.brought.get(&asked) {
+        Some(copy) if !asked.is_file() => copy.clone(),
+        _ => asked.clone(),
+    };
     if !src.is_file() {
-        return Err(unreadable(&src, "no such file"));
+        return Err(unreadable(&asked, if asked.is_dir() { "that is a folder; audio.folder lists the audio files in it" } else { "no such file" }));
     }
     // One imported before and changed since is read afresh.
     refresh(e, vec![src.to_string_lossy().into_owned()]);
-    let ext = src.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
     let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
     let (rate, convert) = (e.project.sample_rate, a.flag("convert") == Some(true));
-    // What is in the file. A WAV says so in its header; MP3 and FLAC are decoded now, which is
+    // What is in the file. A WAV or AIFF says so in its header; the others are decoded now, which is
     // needed anyway for the waveform and for playing.
-    let wav = ext == "wav" || ext == "wave";
-    let (file_rate, channels, promised, mut raw) = if wav {
-        let i = info(&src)?;
+    let (file_rate, channels, damaged, mut raw) = if let Some(i) = formats::on_disk(&src)? {
         if i.frames == 0 {
             return Err(unreadable(&src, "no audio in the file"));
         }
-        (i.rate, i.channels, i.promised, None)
+        let damaged = i.promised.map(|n| too_short(n, i.frames, i.rate));
+        if let Some(wrong) = &damaged {
+            diag::warn(Code::AudioDamaged, format!("{}: {wrong}", src.display()));
+        }
+        (i.rate, i.channels, damaged, None)
+    } else if let Some(d) = e.sources.held(&src, rate) {
+        (d.file_rate, d.ch.len() as u16, d.damaged.clone(), None)
     } else {
-        let (ch, r, kind) = decode_file(&src)?;
-        (r, ch.len() as u16, None, Some((ch, kind)))
+        let (ch, r, kind, damaged) = decode_file(&src)?;
+        (r, ch.len() as u16, damaged, Some((ch, kind)))
     };
     // A four-channel WAV is an impulse response for IR Reverb (fx.file), never a clip.
     let ir = channels > 2;
+    // One that an archive or mail program unpacked for the moment is gone when that program is closed,
+    // so it is brought along: at once, also when the person is still to be asked about its rate. (Until
+    // 2026-12-28 the clip was red the next day.) By now it is known to be something a clip can use.
+    if !ir && is_temporary(&src) {
+        if let Some(folder) = &e.folder {
+            crate::folder_there(folder)?;
+        }
+        let into = e.work_folder()?;
+        let (to, _) = bring(&src, &into).map_err(|err| DawError::new(Code::FileWrite, format!("copying {} into {}: {err}", src.display(), into.display())))?;
+        refresh(e, vec![to.to_string_lossy().into_owned()]);
+        e.sources.moved(&src, &to);
+        e.brought.insert(asked.clone(), to.clone());
+        src = to;
+    }
     if file_rate != rate && !convert && !ir {
-        let frames = match &raw { Some((ch, _)) => ch[0].len() as u64, None => info(&src)?.frames };
-        return Err(rate_refused(&src.display().to_string(), file_rate, rate, frames as f64 / f64::from(file_rate)));
+        let frames = match (&raw, e.sources.held(&src, rate)) {
+            (Some((ch, _)), _) => ch[0].len() as u64,
+            (None, Some(d)) => d.file_frames,
+            (None, None) => info(&src)?.frames,
+        };
+        return Err(rate_refused(&asked.display().to_string(), file_rate, rate, frames as f64 / f64::from(file_rate)));
     }
     // A WAV at the project's rate plays from disk; anything else is held in memory.
     let (file_frames, kind, held) = match plain_wav(&src, rate) {
@@ -801,17 +1320,15 @@ fn audio_import(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             (i.frames, format!("{}, {} channels (an impulse response for IR Reverb)", i.kind, i.channels), None)
         }
         Some(frames) => {
-            if let Ok(p) = cached_peaks(&src, e.side().as_deref()) {
-                e.peaks.insert(src.clone(), Arc::new(p));
-            }
+            let _ = e.sources.outline(&src, rate, e.side().as_deref()); // the window asks for it next
             (frames, info(&src)?.kind, None)
         }
         None => {
             let d = match raw.take() {
-                Some((ch, kind)) => e.sources.hold(&src, rate, ch, file_rate, kind)?,
+                Some((ch, kind)) => e.sources.hold(&src, rate, (ch, file_rate, kind, damaged.clone()))?,
                 None => e.sources.get(&src, rate)?,
             };
-            e.peaks.insert(src.clone(), Arc::new(peaks_from(&d)));
+            let _ = e.sources.outline(&src, rate, None);
             (d.file_frames, d.kind.clone(), Some(d))
         }
     };
@@ -825,13 +1342,12 @@ fn audio_import(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     if let Some(d) = &held {
         what.push_str(&format!("; held in memory: {:.0} MB", d.megabytes()));
     }
-    if let Some(n) = promised {
-        what.push_str(&format!("; the file was cut short: it says it is {:.2} s long", n as f64 / f64::from(file_rate)));
-    }
+    let place = if src == asked { "used where it is".to_string() } else { format!("copied out of the temporary folder {}, which is cleared away by itself", asked.parent().unwrap_or(&asked).display()) };
+    let wrong = damaged.as_ref().map_or(String::new(), |w| format!("\n{}: the file is damaged or incomplete: {w}", Code::AudioDamaged.id()));
     Ok(Reply::new(
-        format!("Imported '{name}' ({what}), used where it is: {source}"),
+        format!("Imported '{name}' ({what}), {place}: {source}{wrong}"),
         json!({ "source": source, "name": name, "frames": file_frames, "rate": file_rate, "channels": channels, "format": kind, "seconds": secs,
-                "converted": file_rate != rate && !ir, "memory_mb": held.map(|d| d.megabytes()) }),
+                "converted": file_rate != rate && !ir, "memory_mb": held.map(|d| d.megabytes()), "copied": src != asked, "damaged": damaged }),
     ))
 }
 
@@ -844,9 +1360,7 @@ fn clip_place(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     let source = path.to_string_lossy().into_owned();
     let rate = e.project.sample_rate;
-    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-    if ext == "wav" || ext == "wave" {
-        let i = info(&path)?;
+    if let Some(i) = formats::on_disk(&path)? {
         if i.channels > 2 {
             return Err(DawError::new(Code::ClipEditRefused, format!("{source} has {} channels: it is an impulse response for IR Reverb (fx.file), not a clip", i.channels)));
         }
@@ -888,6 +1402,7 @@ fn clip_place(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         gain_db: 0.0,
         fade_in: 0,
         fade_out: 0,
+        mute: false,
         content: Content::Audio { source, source_length, frames: file_frames, rate: file_rate },
     };
     e.project.check_clip(&clip).map_err(|m| DawError::new(Code::ClipEditRefused, m))?;
@@ -908,27 +1423,95 @@ fn clip_place(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 fn audio_peaks(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let source = a.need_text("source")?.to_string();
     let path = file_arg(e, &source);
-    let peaks = match e.peaks.get(&path) {
-        Some(p) => p.clone(),
-        None => {
-            // Peaks are at the project's rate: from the disk cache for a WAV that plays from
-            // disk, from memory for anything held there.
-            let p = Arc::new(match plain_wav(&path, e.project.sample_rate) {
-                Some(_) => cached_peaks(&path, e.side().as_deref())?,
-                None => peaks_from(&*e.sources.get(&path, e.project.sample_rate)?),
-            });
-            e.peaks.insert(path.clone(), p.clone());
-            p
-        }
-    };
+    let peaks = e.sources.outline(&path, e.project.sample_rate, e.side().as_deref())?;
     Ok(Reply::new(
         format!("{source}: {} peaks, {FRAMES_PER_PEAK} frames each", peaks.len()),
         json!({ "source": source, "frames_per_peak": FRAMES_PER_PEAK, "full": PEAK_FULL, "peaks": base64(&peaks) }),
     ))
 }
 
-/// A missing file has moved (D-049): use it from where it is now, and look beside it for the
-/// other files the project is missing, as files usually move together. One undo step.
+/// What `audio.peaks`, `audio.import` or `midi.import` is going to read from the disk, to be read before the command
+/// runs and without the engine, which would do nothing else meanwhile: a file that is only online comes
+/// down first, and a share can be slow. (Until 2026-12-28 Play, Stop and Save waited for every outline.)
+/// What is read is where the command looks for it (`Sources`), so the command itself is the same.
+pub struct Ahead {
+    path: PathBuf,
+    rate: u32,
+    side: Option<PathBuf>,
+    sources: Sources,
+    /// An import: whether another rate may be converted.
+    import: Option<bool>,
+    /// A MIDI file: nothing of the above but its path.
+    midi: bool,
+}
+
+impl Engine {
+    /// See [`Ahead`]. `None`: nothing to be read, or not known here; the command says what is wrong.
+    pub fn ahead(&mut self, tokens: &[crate::command::Token]) -> Option<Ahead> {
+        let name = tokens.first()?.text.as_str();
+        let (specs, arg, import, midi) = match name {
+            "audio.peaks" => (SPECS, "source", false, false),
+            "audio.import" => (SPECS, "file", true, false),
+            "midi.import" => (smf::SPECS, "file", false, true),
+            _ => return None,
+        };
+        let args = crate::command::parse(crate::command::find(specs, name)?, &tokens[1..]).ok()?;
+        let path = file_arg(self, args.text(arg)?);
+        // Out of the temporary folder it is copied, which must not wait.
+        if import && is_temporary(&path) {
+            return None;
+        }
+        if import {
+            refresh(self, vec![path.to_string_lossy().into_owned()]);
+        }
+        Some(Ahead { path, rate: self.project.sample_rate, side: self.side(), sources: self.sources.clone(), import: import.then(|| args.flag("convert") == Some(true)), midi })
+    }
+
+    /// An error if another project was opened since this was asked for. The command is not to be run then:
+    /// what was read went with the project before, so the engine would read it all again, for nobody.
+    pub fn wants(&self, ahead: &Ahead) -> Result<(), DawError> {
+        if Arc::ptr_eq(&self.sources.held, &ahead.sources.held) {
+            return Ok(());
+        }
+        Err(DawError::new(Code::AudioFileUnreadable, format!("{}: left alone, as another project was opened meanwhile", ahead.path.display())))
+    }
+}
+
+impl Ahead {
+    /// Read it. An error is the command's answer: run now, it would only wait for the same again.
+    pub fn read(&self) -> Result<(), DawError> {
+        let (path, rate) = (&self.path, self.rate);
+        if self.midi {
+            self.sources.hold_midi(path, Arc::new(smf::read(path)?), true);
+            return Ok(());
+        }
+        if !path.is_file() {
+            return Ok(());
+        }
+        if let Some(convert) = self.import {
+            // Four channels, or another rate and no yes to it: the command asks, and needs no sound for that.
+            if Wav::open(path).is_ok_and(|w| w.channels > 2 || (w.rate != rate && !convert)) {
+                return Ok(());
+            }
+            if plain_wav(path, rate).is_none() && self.sources.held(path, rate).is_none() {
+                let whole = load_whole(path)?;
+                let (frames, file_rate) = (whole.0[0].len(), whole.1);
+                if file_rate != rate && !convert {
+                    return Err(rate_refused(&path.display().to_string(), file_rate, rate, frames as f64 / f64::from(file_rate)));
+                }
+                self.sources.hold(path, rate, whole)?;
+            }
+        }
+        self.sources.outline(path, rate, self.side.as_deref()).map(|_| ())
+    }
+}
+
+/// A missing file has moved (D-049): use it from where it is now, and look for the other files the
+/// project is missing where they are if they moved along with it, as files usually do: in the same folder,
+/// in one inside it, or in one beside it whose place has moved in the same way. One undo step.
+///
+/// By their place, never by their name alone: two mixes have a "Vocals.wav" each, equally long, and
+/// until 2026-12-28 finding the one gave its file to both.
 fn audio_locate(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let old = a.need_text("missing")?.to_string();
     let new = file_arg(e, a.need_text("file")?);
@@ -940,13 +1523,20 @@ fn audio_locate(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     same_recording(e, &old, &new)?;
     let mut moved = std::collections::HashMap::from([(old.clone(), new.to_string_lossy().into_owned())]);
-    if let Some(dir) = new.parent() {
-        for f in missing(&e.project, &e.sources).into_iter().filter(|f| *f != old) {
-            let Some(there) = Path::new(&f).file_name().map(|n| dir.join(n)) else { continue };
-            if there.is_file() && same_recording(e, &f, &there).is_ok() {
+    let mut used = crucible_project::audio_files(&e.project);
+    used.push(new.to_string_lossy().into_owned());
+    let (mut was, mut is) = (Path::new(&old).parent(), new.parent());
+    while let (Some(a), Some(b)) = (was, is) {
+        for f in missing(&e.project, &e.sources) {
+            let Some(there) = Path::new(&f).strip_prefix(a).ok().map(|rel| b.join(rel)).filter(|_| !moved.contains_key(&f)) else { continue };
+            if there.is_file() && !used.iter().any(|u| same_file(Path::new(u), &there)) && same_recording(e, &f, &there).is_ok() {
+                used.push(there.to_string_lossy().into_owned());
                 moved.insert(f, there.to_string_lossy().into_owned());
             }
         }
+        // One folder further out, while both have the same name: what is beside them moved too.
+        let same = a.file_name().zip(b.file_name()).is_some_and(|(x, y)| x.eq_ignore_ascii_case(y));
+        (was, is) = if same { (a.parent(), b.parent()) } else { (None, None) };
     }
     for to in moved.values() {
         e.sources.mark_there(to);
@@ -955,7 +1545,7 @@ fn audio_locate(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let still = missing(&e.project, &e.sources);
     let mut text = format!("Using {} for {old}", new.display());
     if moved.len() > 1 {
-        text.push_str(&format!("; {} more missing file{} found beside it", moved.len() - 1, if moved.len() == 2 { "" } else { "s" }));
+        text.push_str(&format!("; {} more missing file{} moved along with it and found", moved.len() - 1, if moved.len() == 2 { "" } else { "s" }));
     }
     if !still.is_empty() {
         text.push_str(&format!("\nStill missing: {}", still.join(", ")));
@@ -967,7 +1557,8 @@ fn audio_locate(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
 /// and rate (E5027 names both if not); for an impulse response, one IR Reverb can use, at the
 /// rate the old one was used at (so a yes to convert is never carried over to another rate).
 fn same_recording(e: &Engine, old: &str, new: &Path) -> Result<(), DawError> {
-    let want = e.project.clips.iter().find_map(|c| match &c.content {
+    let steps = e.undo.iter().chain(&e.redo).flat_map(|s| &s.before.clips);
+    let want = e.project.clips.iter().chain(steps).find_map(|c| match &c.content {
         Content::Audio { source, frames, rate, .. } if source == old && *frames > 0 => Some((*frames, *rate)),
         _ => None,
     });
@@ -980,12 +1571,10 @@ fn same_recording(e: &Engine, old: &str, new: &Path) -> Result<(), DawError> {
         }
         return Ok(());
     };
-    let ext = new.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (n, r) = if ext == "wav" || ext == "wave" {
-        let i = info(new)?;
+    let (n, r) = if let Some(i) = formats::on_disk(new)? {
         (i.frames, i.rate)
     } else {
-        let (ch, r, _) = decode_file(new)?;
+        let (ch, r, ..) = decode_file(new)?;
         (ch.first().map_or(0, |c| c.len() as u64), r)
     };
     if (n, r) != (frames, rate) {
@@ -1020,12 +1609,9 @@ fn cached_peaks(path: &Path, side: Option<&Path>) -> Result<Vec<u8>, DawError> {
     let peaks = peaks_of(path)?;
     // Best effort: a read-only project folder still works, it just recomputes next time.
     if cache.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) {
-        let tmp = cache.with_extension("part");
         let mut bytes = head;
         bytes.extend_from_slice(&peaks);
-        if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &cache)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = files::save(&cache, &bytes);
     }
     Ok(peaks)
 }
@@ -1120,6 +1706,9 @@ impl Voice {
 }
 
 impl Voice {
+    pub(crate) fn start(&self) -> u64 {
+        self.at
+    }
     /// The timeline frame just after the clip.
     pub(crate) fn end(&self) -> u64 {
         self.at + self.len
@@ -1222,7 +1811,9 @@ impl Strip {
         // While an export has the plugins (`paused`) this mixer leaves them alone.
         if let Some(inst) = self.inst.as_mut().filter(|_| !live.paused) {
             let (il, ir) = (&mut self.made.0[..n], &mut self.made.1[..n]);
-            inst.fill(start, live.rolling, &live.keys, il, ir);
+            inst.patient(live.until);
+            inst.waits(live.waits);
+            inst.fill(start, live.rolling, live.queue, &live.keys, il, ir);
             for j in 0..n {
                 tl[j] += il[j];
                 tr[j] += ir[j];
@@ -1236,8 +1827,9 @@ impl Strip {
                 *v = 0.0;
             }
         }
+        // (In a loop their time runs on: going back would jump a reverb's slow modulation inside its tail.)
         for e in &mut self.effects {
-            e.process(start, tl, tr);
+            e.process(start + live.turned, tl, tr);
         }
     }
 }
@@ -1271,12 +1863,12 @@ pub(crate) enum Part {
 /// mixed ahead by the feeder, like the audio. `live`: the tracks the keyboards played when Play
 /// was pressed, and any they were given since; a track only ever joins it until Stop, so its
 /// plugin changes threads at most once per run, and only in that direction. `handovers`: for each
-/// track that joined during the run, the frame from which the callback has it (`u64::MAX` until
-/// the feeder has let go of it, at the first block it mixes without it).
+/// track that joined during the run, the place from which the callback has it, once the feeder has let
+/// go of it, at the first block it mixes without it.
 #[derive(Default, Clone)]
 pub(crate) struct Split {
     pub live: Vec<u32>,
-    pub handovers: Vec<(u32, Arc<AtomicU64>)>,
+    pub handovers: Vec<(u32, Arc<HandOver>)>,
 }
 
 /// What the audio thread hands a live mixer before each block.
@@ -1284,8 +1876,16 @@ pub(crate) struct Split {
 pub(crate) struct LiveIn {
     /// The song is running: clips' notes play. Otherwise only the keyboards do.
     pub rolling: bool,
+    /// It is only waiting for what is mixed ahead: the clips' notes that are down stay down.
+    pub waits: bool,
+    /// How far the song has gone back in its loop since Play or the last jump (`laps.rs`).
+    pub turned: u64,
+    /// The callback only: the block's place in the queue, in frames.
+    pub queue: u64,
     /// An export has the plugins (`play::pause_live`): instruments are silent and left alone.
     pub paused: bool,
+    /// The mixer works ahead, and has until then for a plugin that is busy.
+    pub until: Option<std::time::Instant>,
     /// Keys played since the last block. Never grows past the room it was made with.
     pub keys: Vec<crate::rack::Key>,
     /// Some track hears the interface's inputs (D-057): the callback fills `input` before each
@@ -1298,6 +1898,8 @@ pub(crate) struct LiveIn {
 /// Everything needed to mix a project, built once (it allocates and reads impulse responses),
 /// then run block by block by `render` without allocating.
 pub(crate) struct Mixer {
+    /// The tempo its places are in: the song's frames per tick, as bits.
+    pub fpt: u64,
     pub voices: Vec<Voice>,
     strips: Vec<Strip>,
     /// Playback only: files that could not be used as they were placed. Their clips are silent (or
@@ -1318,12 +1920,35 @@ pub(crate) struct Mixer {
     /// Which strips the crew may take.
     shared: Vec<u16>,
     /// Feeder only: instruments this mixer no longer has because the callback takes them over
-    /// (`Split::handovers`). The feeder writes the frame where it took this mixer.
-    pub handovers: Vec<Arc<AtomicU64>>,
+    /// (`Split::handovers`). The feeder writes the place where it took this mixer.
+    pub handovers: Vec<Arc<HandOver>>,
+    /// Feeder only: the block lies in the last moment before the loop turns back.
+    pub seam: Option<Seam>,
+    /// The clips of that block as they lie before the loop's start.
+    before: (Vec<f32>, Vec<f32>),
     pub live: LiveIn,
     /// Mixers the audio thread is done with are strung together here until another thread
     /// frees them (`play.rs`): the audio thread itself never frees memory.
     pub next: Option<Box<Mixer>>,
+}
+
+/// The last 5 ms before a loop turns back: each track's clips cross over there to what lies just before the
+/// loop's start, so that sound cut off at the end or begun in the middle does not click, and a drum on the
+/// first beat keeps its edge. Nothing in an export has one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Seam {
+    /// Its first frame, and its length; the loop turns back after it.
+    pub from: u64,
+    pub len: u64,
+    /// How far back the same moment lies before the loop's start: the loop's length.
+    pub back: u64,
+}
+
+impl Seam {
+    /// The share of what lies before the start, at frame `at` of the song.
+    fn share(&self, at: u64) -> f32 {
+        fade_curve((at + 1).saturating_sub(self.from) as f64 / (self.len + 1) as f64) as f32
+    }
 }
 
 /// A clip's file ready to play, and how much of it there is at the project's rate: a WAV at that
@@ -1350,7 +1975,7 @@ fn clip_source(path: &Path, was: (u32, u64), rate: u32, sources: &Sources) -> Re
     Ok((src, frames, (now.1 < was.1).then(changed)))
 }
 
-/// Build the mixer. Muted tracks are left out; if any track is soloed, only soloed tracks play.
+/// Build the mixer. Muted tracks and clips are left out; if any track is soloed, only soloed tracks play.
 /// MIDI clips are silent until instruments exist (M3); placeholder audio clips have no file. Each
 /// file's header is checked here. One that is missing, unreadable or changed (E5028) stops an
 /// export; playback goes on without it, and `Mixer::problems` says why.
@@ -1373,7 +1998,6 @@ pub(crate) fn mixer(p: &Project, block: usize, held: Option<&Held>, sources: &So
 /// stopped), and the feeder none.
 pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources: &Sources, part: Part, rack: Option<&crate::rack::Rack>, split: Option<&Split>) -> Result<Mixer, DawError> {
     let any_solo = p.tracks.iter().any(|t| t.solo);
-    let fpt = p.frames_per_tick();
     let rate = f64::from(p.sample_rate);
     // By file and by what it was when the clip was placed: two clips of one file can differ in that.
     let mut checked = std::collections::HashMap::<(PathBuf, u32, u64), Option<(Src, u64)>>::new();
@@ -1399,7 +2023,7 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
             continue;
         }
         let first = voices.len();
-        for c in p.clips.iter().filter(|c| part != Part::Live && c.track == t.id && c.has_audio_file()) {
+        for c in p.clips.iter().filter(|c| part != Part::Live && c.track == t.id && !c.mute && c.has_audio_file()) {
             let Content::Audio { source, frames, rate: placed_rate, .. } = &c.content else { continue };
             let path = PathBuf::from(source);
             let as_placed = (path.clone(), *placed_rate, *frames);
@@ -1439,10 +2063,15 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
                 }
             };
             let Some((src, file_frames)) = got else { continue };
-            let from = (c.offset as f64 * fpt).round() as u64;
-            let len = ((c.length as f64 * fpt).round() as u64).min(file_frames.saturating_sub(from));
-            let frames_of = |t: i64| ((t as f64 * fpt).round() as u64).min(len);
-            voices.push(Voice { src, at: (c.start as f64 * fpt).round() as u64, from, len, gain: gain(c.gain_db), fade_in: frames_of(c.fade_in), fade_out: frames_of(c.fade_out) });
+            // All from places in the song: where the clip starts and ends, and where the first frame
+            // of its file lies. The two halves of a cut then share one frame there and one origin.
+            // Until 2026-12-28 start, offset and length were rounded each by itself, and a quarter of
+            // all cuts on the grid played one frame twice or left one out.
+            let (at, end) = (p.frame_at(c.start), p.frame_at(c.end()));
+            let from = (at - p.frame_at(c.start - c.offset)) as u64;
+            let len = ((end - at) as u64).min(file_frames.saturating_sub(from));
+            let frames_of = |t: i64| (p.frame_at(t) as u64).min(len);
+            voices.push(Voice { src, at: at as u64, from, len, gain: gain(c.gain_db), fade_in: frames_of(c.fade_in), fade_out: frames_of(c.fade_out) });
         }
         if voices.len() == first && inst.is_none() && input.is_none() {
             continue; // nothing on this track makes sound yet
@@ -1484,13 +2113,13 @@ pub(crate) fn mixer_for(p: &Project, block: usize, held: Option<&Held>, sources:
         (Part::Tape, Some(s)) => s.handovers.iter().map(|h| h.1.clone()).collect(),
         _ => Vec::new(),
     };
-    Ok(Mixer { voices, strips, problems, without, block, sum: (vec![0.0; block], vec![0.0; block]), ramp, crew: None, shared, handovers, live: LiveIn { rolling: part != Part::Live, paused: false, keys: Vec::with_capacity(256), listens, input: if listens { vec![0.0; block * crucible_audio_io::input::MAX_CHANNELS] } else { Vec::new() }, in_ch: 0 }, next: None })
+    Ok(Mixer { fpt: p.frames_per_tick().to_bits(), voices, strips, problems, without, block, sum: (vec![0.0; block], vec![0.0; block]), ramp, crew: None, shared, handovers, seam: None, before: if part == Part::Tape { (vec![0.0; block], vec![0.0; block]) } else { (Vec::new(), Vec::new()) }, live: LiveIn { rolling: part != Part::Live, waits: false, turned: 0, queue: 0, paused: false, until: None, keys: Vec::with_capacity(256), listens, input: if listens { vec![0.0; block * crucible_audio_io::input::MAX_CHANNELS] } else { Vec::new() }, in_ch: 0 }, next: None })
 }
 
 impl Mixer {
     /// A mixer with nothing in it: what the audio thread holds before the first real one.
     pub(crate) fn empty() -> Mixer {
-        Mixer { voices: Vec::new(), strips: Vec::new(), problems: Vec::new(), without: Vec::new(), block: 0, sum: (Vec::new(), Vec::new()), ramp: 0, crew: None, shared: Vec::new(), handovers: Vec::new(), live: LiveIn::default(), next: None }
+        Mixer { fpt: 0, voices: Vec::new(), strips: Vec::new(), problems: Vec::new(), without: Vec::new(), block: 0, sum: (Vec::new(), Vec::new()), ramp: 0, crew: None, shared: Vec::new(), handovers: Vec::new(), seam: None, before: (Vec::new(), Vec::new()), live: LiveIn::default(), next: None }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1567,7 +2196,7 @@ impl Mixer {
         for s in &mut self.strips {
             if let Some(inst) = &mut s.inst {
                 let k = s.made.0.len().min(64);
-                inst.fill(at, false, &[], &mut s.made.0[..k], &mut s.made.1[..k]);
+                inst.fill(at, false, 0, &[], &mut s.made.0[..k], &mut s.made.1[..k]);
             }
         }
     }
@@ -1582,7 +2211,7 @@ impl Mixer {
             let (l, r) = (&mut s.made.0, &mut s.made.1);
             let (mut done, mut quiet) = (0, 0);
             while quiet < enough && done < most && !stop.load(Relaxed) {
-                inst.fill(0, false, &[], l, r);
+                inst.fill(0, false, 0, &[], l, r);
                 let loud = l.iter().chain(r.iter()).any(|x| x.abs() >= RING_FLOOR);
                 (done, quiet) = (done + l.len(), if loud { 0 } else { quiet + l.len() });
             }
@@ -1592,6 +2221,14 @@ impl Mixer {
     /// The keyboards' keys and pedals go up at the next block, on every track.
     pub(crate) fn drop_keys(&mut self) {
         self.strips.iter_mut().filter_map(|s| s.inst.as_mut()).for_each(|i| i.drop_keys());
+    }
+
+    /// Before the first block: every fader is where it stands now. There is nothing yet that it could glide on from.
+    pub(crate) fn settle(&mut self) {
+        for s in &mut self.strips {
+            s.aim = s.level.get();
+            (s.now, s.ramp) = (s.aim, 0);
+        }
     }
 
     /// Each audible track's id and its peak since the last call.
@@ -1615,6 +2252,52 @@ impl Mixer {
     }
 }
 
+/// Add a track's clips, as they lie at the frames from `start` on (before the song's first there is silence),
+/// into a block that holds nothing yet.
+fn clips_into(
+    voices: &[Voice],
+    which: std::ops::Range<usize>,
+    start: i64,
+    (tl, tr): (&mut [f32], &mut [f32]),
+    (sl, sr): (&mut [f32], &mut [f32]),
+    fetch: &mut impl FnMut(usize, u64, &mut [f32], &mut [f32]) -> Result<(), DawError>,
+) -> Result<(), DawError> {
+    tl.fill(0.0);
+    tr.fill(0.0);
+    let end = (start + tl.len() as i64).max(0) as u64;
+    for i in which {
+        let v = &voices[i];
+        let (a, b) = (v.at.max(start.max(0) as u64), (v.at + v.len).min(end));
+        if a >= b {
+            continue;
+        }
+        let k = (b - a) as usize;
+        let (sl, sr) = (&mut sl[..k], &mut sr[..k]);
+        fetch(i, v.from + (a - v.at), sl, sr)?;
+        let o = (a as i64 - start) as usize;
+        let p0 = a - v.at; // where this block starts inside the clip
+        if p0 >= v.fade_in && p0 + (k as u64) + v.fade_out <= v.len {
+            for j in 0..k {
+                tl[o + j] += sl[j] * v.gain;
+                tr[o + j] += sr[j] * v.gain;
+            }
+        } else {
+            for j in 0..k {
+                let g = v.gain * v.fade_at(p0 + j as u64);
+                tl[o + j] += sl[j] * g;
+                tr[o + j] += sr[j] * g;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read what the clips hold at the frames from `start` on, for nobody to hear: their files are open then, and this
+/// much of them is in the computer's memory.
+pub(crate) fn read_ahead(m: &Mixer, start: u64, into: (&mut [f32], &mut [f32]), scratch: (&mut [f32], &mut [f32]), mut fetch: impl FnMut(usize, u64, &mut [f32], &mut [f32]) -> Result<(), DawError>) -> Result<(), DawError> {
+    clips_into(&m.voices, 0..m.voices.len(), start as i64, into, scratch, &mut fetch)
+}
+
 /// Mix timeline frames `start .. start + left.len()` (at most the mixer's block size) into `left`
 /// and `right`, overwriting them. Per track: its clips are summed, its effects run, then its gain
 /// and pan, into the master. `fetch(voice, file_frame, l, r)` supplies a clip's samples into the
@@ -1633,38 +2316,21 @@ pub(crate) fn render(
     let _no_denormals = crucible_dsp::denormal::NoDenormals::new();
     let n = left.len();
     debug_assert!(n <= m.block);
-    let end = start + n as u64;
-    let Mixer { voices, strips, live, sum, ramp, crew, shared, .. } = m;
+    let Mixer { voices, strips, live, sum, ramp, crew, shared, seam, before, .. } = m;
     let (ml, mr) = (&mut sum.0[..n], &mut sum.1[..n]);
     ml.fill(0.0);
     mr.fill(0.0);
     // 1. Each track's clips of audio go into its buffer, on this thread: it owns the open files.
     for s in strips.iter_mut() {
         let (tl, tr) = (&mut s.buf.0[..n], &mut s.buf.1[..n]);
-        tl.fill(0.0);
-        tr.fill(0.0);
-        for i in s.voices.clone() {
-            let v = &voices[i];
-            let (a, b) = (v.at.max(start), (v.at + v.len).min(end));
-            if a >= b {
-                continue;
-            }
-            let k = (b - a) as usize;
-            let (sl, sr) = (&mut scratch.0[..k], &mut scratch.1[..k]);
-            fetch(i, v.from + (a - v.at), sl, sr)?;
-            let o = (a - start) as usize;
-            let p0 = a - v.at; // where this block starts inside the clip
-            if p0 >= v.fade_in && p0 + (k as u64) + v.fade_out <= v.len {
-                for j in 0..k {
-                    tl[o + j] += sl[j] * v.gain;
-                    tr[o + j] += sr[j] * v.gain;
-                }
-            } else {
-                for j in 0..k {
-                    let g = v.gain * v.fade_at(p0 + j as u64);
-                    tl[o + j] += sl[j] * g;
-                    tr[o + j] += sr[j] * g;
-                }
+        clips_into(voices, s.voices.clone(), start as i64, (&mut *tl, &mut *tr), (&mut *scratch.0, &mut *scratch.1), &mut fetch)?;
+        if let Some(seam) = seam.filter(|_| !s.voices.is_empty()) {
+            let (pl, pr) = (&mut before.0[..n], &mut before.1[..n]);
+            clips_into(voices, s.voices.clone(), start as i64 - seam.back as i64, (&mut *pl, &mut *pr), (&mut *scratch.0, &mut *scratch.1), &mut fetch)?;
+            for j in 0..n {
+                let w = seam.share(start + j as u64);
+                tl[j] += w * (pl[j] - tl[j]);
+                tr[j] += w * (pr[j] - tr[j]);
             }
         }
     }
@@ -1835,8 +2501,8 @@ impl Converter {
 /// Where an export's samples go: a WAV writer, or the MP3 encoder and its file. Either one
 /// measures the peak of what it is given and counts the samples it had to clip.
 enum Sink {
-    Wav { w: hound::WavWriter<std::io::BufWriter<File>>, bits: String, dither: bool, full: f32, noise: Xorshift },
-    Mp3 { enc: Box<mp3lame_encoder::Encoder>, file: std::io::BufWriter<File>, buf: Vec<u8> },
+    Wav { w: hound::WavWriter<std::io::BufWriter<files::Out>>, bits: String, dither: bool, full: f32, noise: Xorshift },
+    Mp3 { enc: Box<mp3lame_encoder::Encoder>, file: std::io::BufWriter<files::Out>, buf: Vec<u8> },
 }
 
 impl Sink {
@@ -1904,6 +2570,83 @@ const RING_CAP: u64 = 60;
 /// Sample rates an export can be written at.
 pub(crate) const EXPORT_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 
+/// The finished export gets its name; or, if another program holds the file that has it and does not let
+/// go, a free one beside it. (Until 2026-12-28 the export, perhaps minutes of mixing, was deleted.)
+fn take_name(tmp: &Path, file: &Path) -> std::io::Result<PathBuf> {
+    let Err(err) = files::replace(tmp, file) else { return Ok(file.to_path_buf()) };
+    let part = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let free = (2..1000).map(|n| file.with_file_name(format!("{} {n}.{}", part(file.file_stem()), part(file.extension())))).find(|f| !f.exists());
+    match free.filter(|_| file.is_file()) {
+        Some(other) => std::fs::rename(tmp, &other).map(|()| other),
+        None => Err(err),
+    }
+}
+
+/// A track that an export leaves out: its id, its name, and why.
+struct Left {
+    track: u32,
+    name: String,
+    why: String,
+    /// Not by the person's own choice.
+    missing: bool,
+}
+
+/// The tracks that hold something between two places in the song and are not heard there. Notes on a
+/// track without an instrument were never heard, so nobody misses them here.
+fn left_out(e: &Engine, start: i64, end: i64) -> Vec<Left> {
+    let p = &e.project;
+    let any_solo = p.tracks.iter().any(|t| t.solo);
+    let holds = |t: u32, what: &dyn Fn(&Clip) -> bool| p.clips.iter().any(|c| c.track == t && c.start < end && c.end() > start && what(c));
+    let notes = |c: &Clip| {
+        let (from, to) = (c.offset + (start - c.start).max(0), c.offset + (end - c.start).min(c.length));
+        matches!(&c.content, Content::Midi { notes } if notes.iter().any(|n| n.start < to && n.start + n.length > from))
+    };
+    let mut out = Vec::new();
+    for t in &p.tracks {
+        let plays = t.instrument.as_ref().filter(|_| holds(t.id, &|c| !c.mute && notes(c)));
+        let sounds = plays.is_some() || holds(t.id, &|c| !c.mute && c.has_audio_file());
+        let hushed = holds(t.id, &|c| c.mute && (c.has_audio_file() || t.instrument.is_some() && notes(c)));
+        let gone = plays.filter(|_| e.rack.loaded(t.id).is_none());
+        let why = match gone {
+            _ if sounds && t.mute => "muted".to_string(),
+            _ if sounds && any_solo && !t.solo => "not soloed".to_string(),
+            Some(i) => format!("{} is not loaded", i.name),
+            None if hushed => "muted clips".to_string(),
+            None => continue,
+        };
+        let missing = gone.is_some() && !t.mute && (!any_solo || t.solo);
+        out.push(Left { track: t.id, name: t.name.clone(), why, missing });
+    }
+    out
+}
+
+fn left_text(left: &[Left]) -> String {
+    left.iter().map(|l| format!("{} ({})", l.name, l.why)).collect::<Vec<_>>().join(", ")
+}
+
+fn left_json(left: &[Left]) -> serde_json::Value {
+    json!(left.iter().map(|l| json!({ "track": l.track, "name": l.name, "why": l.why })).collect::<Vec<_>>())
+}
+
+/// The part of the song `--start` and `--end` name, in ticks.
+fn part(a: &Args) -> Result<(i64, i64), DawError> {
+    let at = |name: &str, or: i64| a.number(name).map_or(Ok(or), super::clips::ticks);
+    Ok((at("start", 0)?.max(0), at("end", i64::MAX)?))
+}
+
+fn export_check(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
+    let (start, end) = part(a)?;
+    let left = left_out(e, start, end);
+    let text = if left.is_empty() { "Nothing would be left out".to_string() } else { format!("Not in the file: {}", left_text(&left)) };
+    Ok(Reply::new(text, json!({ "left_out": left_json(&left) })))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Done once in the middle of this thread's next export.
+    pub(crate) static MIDWAY: std::cell::RefCell<Option<fn()>> = const { std::cell::RefCell::new(None) };
+}
+
 fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     let file = PathBuf::from(a.need_text("file")?);
     let fail = |why: String| DawError::new(Code::ExportFailed, format!("{}: {why}", file.display()));
@@ -1929,7 +2672,7 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             return Err(already_there(&file));
         }
         // Found out now, not after minutes of mixing.
-        if let Err(err) = std::fs::OpenOptions::new().append(true).open(&file) {
+        if let Err(err) = files::patiently(|| std::fs::OpenOptions::new().append(true).open(&file)) {
             return Err(fail(format!("it cannot be replaced: it is read-only, or another program has it open ({err})")));
         }
     }
@@ -1954,19 +2697,21 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         None if mp3 && p.sample_rate > 48_000 => 48_000,
         None => p.sample_rate,
     };
-    let fpt = p.frames_per_tick();
     let mut m = mixer_for(p, BLOCK, None, &e.sources, Part::All, Some(&e.rack), None)?;
     // The tracks' instruments and effects on several cores (D-055, D-056): the same samples, sooner.
     m.crew = crate::crew::Crew::new(crate::crew::hands(), false).map(Arc::new);
-    let start = (super::clips::ticks(a.number("start").unwrap_or(0.0))?.max(0) as f64 * fpt).round() as u64;
-    let mut end = match a.number("end") {
-        Some(b) => (super::clips::ticks(b)? as f64 * fpt).round() as u64,
-        None => m.end_frame().max(set_end(p)),
-    };
+    let (from, to) = part(a)?;
+    let absent = left_out(e, from, to);
+    let start = p.frame_at(from) as u64;
+    let mut end = if to == i64::MAX { m.end_frame().max(set_end(p)) } else { p.frame_at(to).max(0) as u64 };
     if end <= start {
         return Err(DawError::new(
             Code::ExportFailed,
-            if a.number("end").is_none() { "nothing to export: no audible audio clips, and no notes on a track with a loaded instrument".to_string() } else { "the end is not after the start".to_string() },
+            match a.number("end") {
+                None if absent.is_empty() => "nothing to export: no audible audio clips, and no notes on a track with a loaded instrument".to_string(),
+                None => format!("nothing to export: nothing can be heard there. Left out: {}", left_text(&absent)),
+                Some(_) => "the end is not after the start".to_string(),
+            },
         ));
     }
     // A whole-song export does not cut an instrument that is still ringing where the song would
@@ -1997,7 +2742,7 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         b.set_brate(mp3lame_encoder::Bitrate::Kbps320).map_err(|err| fail(format!("MP3 encoder: {err}")))?;
         b.set_quality(mp3lame_encoder::Quality::Best).map_err(|err| fail(format!("MP3 encoder: {err}")))?;
         let enc = b.build().map_err(|err| fail(format!("MP3 encoder: {err}")))?;
-        let f = File::create(&tmp).map_err(|err| fail(err.to_string()))?;
+        let f = files::create(&tmp).map_err(|err| fail(files::why(&tmp, &err)))?;
         Sink::Mp3 { enc: Box::new(enc), file: std::io::BufWriter::new(f), buf: Vec::new() }
     } else {
         let spec = hound::WavSpec {
@@ -2006,7 +2751,8 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             bits_per_sample: match bits.as_str() { "16" => 16, "24" => 24, _ => 32 },
             sample_format: if bits == "32f" { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
         };
-        let w = hound::WavWriter::create(&tmp, spec).map_err(|err| fail(err.to_string()))?;
+        let f = files::create(&tmp).map_err(|err| fail(files::why(&tmp, &err)))?;
+        let w = hound::WavWriter::new(std::io::BufWriter::new(f), spec).map_err(|err| fail(err.to_string()))?;
         let full = match bits.as_str() { "16" => 32768.0f32, "24" => 8_388_608.0, _ => 1.0 };
         Sink::Wav { w, bits: bits.clone(), dither, full, noise: Xorshift(0x9E37_79B9_7F4A_7C15) }
     };
@@ -2026,12 +2772,21 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     // Instruments leave the live sound for the length of the export and are told it is one, so
     // a sampled instrument takes the time it needs per block instead of skipping notes.
     let instruments = e.rack.any_loaded();
+    // How each has done so far, to tell what fails from here on.
+    let counted = |i: &crucible_plugin_host::Instance| (i.counters().failed.load(Relaxed), i.counters().bad.load(Relaxed));
+    let any_solo = p.tracks.iter().any(|t| t.solo);
+    let playing: Vec<_> = p.tracks.iter().filter(|t| !t.mute && (!any_solo || t.solo)).filter_map(|t| e.rack.loaded(t.id).map(|i| (t.id, t.name.clone(), i.clone(), counted(i)))).collect();
+    let mut refused = Vec::new();
     if instruments {
         super::play::pause_live(e, true);
-        e.rack.offline(true, p.sample_rate);
-        m.ring_out(p.sample_rate, &progress.cancel);
+        refused = e.rack.offline(true, p.sample_rate);
     }
-    let result = (|| -> Result<(), DawError> {
+    // A fault in here is an answer like any other (E9002): what was set up for the export is taken back
+    // below. Until 2026-12-28 it was not, and every instrument was silent from then on.
+    let mix = std::panic::AssertUnwindSafe(|| -> Result<(), DawError> {
+        if instruments {
+            m.ring_out(e.project.sample_rate, &progress.cancel);
+        }
         let out = sink.as_mut().expect("made above");
         let mut put = |l: &[f32], r: &[f32]| out.write(l, r, &mut peak, &mut overs).map_err(fail);
         loop {
@@ -2042,10 +2797,15 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
                 end = (pos + BLOCK as u64).min(ring_cap);
             }
             progress.done.store(pos - start, Relaxed);
+            #[cfg(test)]
+            if let Some(f) = MIDWAY.with_borrow_mut(|f| f.take_if(|_| pos > start)) {
+                f();
+            }
             if progress.cancel.load(Relaxed) {
                 cancelled = true;
                 return Ok(());
             }
+            super::play::lend(e, t0.elapsed());
             let n = BLOCK.min((end - pos) as usize);
             render(&mut m, pos, &mut left[..n], &mut right[..n], (&mut sl, &mut sr), |i, from, l, r| {
                 if readers[i].is_none() {
@@ -2070,14 +2830,37 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
             c.finish(&mut put)?;
         }
         Ok(())
-    })();
+    });
+    let result = std::panic::catch_unwind(mix).unwrap_or_else(|fault| Err(DawError::caught(fault)));
     let (mixed_end, clips_end) = (m.end_frame(), m.clips_end());
-    m.let_go(pos); // an export stopped in the middle of a note leaves it sounding otherwise
+    // An export stopped in the middle of a note leaves it sounding otherwise.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.let_go(pos)));
     drop(m);
+    // An instrument that failed left a hole, and nobody hears that until the song is out.
+    // Counted before the device plays it again: what fails there is not in the file (until 2026-12-29 it was said).
+    let mut failed: Vec<String> = playing
+        .iter()
+        .filter_map(|(id, track, i, was)| {
+            let (now, who) = (counted(i), format!("{} on '{track}'", i.info().name));
+            match refused.iter().find(|r| r.0 == *id) {
+                Some((_, why)) => Some(format!("{who} would not be set up for an export and may be silent in it: {why}")),
+                None if now.0 > was.0 => Some(format!("{who} failed {} times while the file was made; it is silent there", now.0 - was.0)),
+                None if now.1 > was.1 => Some(format!("{who} gave {} samples that are not numbers; they are silent", now.1 - was.1)),
+                None => None,
+            }
+        })
+        .collect();
+    // One that would not be switched back is silent from here on. An export that was stopped, or failed, says
+    // so too (until 2026-12-29 only the log did).
+    let mut gone = Vec::new();
     if instruments {
-        e.rack.offline(false, e.project.sample_rate);
+        for (id, why) in e.rack.offline(false, e.project.sample_rate).into_iter().filter(|g| !refused.iter().any(|r| r.0 == g.0)) {
+            let track = e.project.tracks.iter().find(|t| t.id == id).map_or("", |t| t.name.as_str());
+            gone.push(format!("The instrument on '{track}' did not come back after the export and is silent now. Remove it and press Undo to load it again. {why}"));
+        }
         super::play::pause_live(e, false);
     }
+    let silent: String = gone.iter().map(|g| format!("\nE4013: {g}")).collect();
     progress.done.store(0, Relaxed);
     progress.total.store(0, Relaxed);
     let p = &e.project;
@@ -2091,14 +2874,18 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         Ok(()) if cancelled => {
             drop(sink);
             let _ = std::fs::remove_file(&tmp);
-            return Ok(Reply::new("Export stopped; no file was written", json!({ "cancelled": true })));
+            return Ok(Reply::new(format!("Export stopped; no file was written{silent}"), json!({ "cancelled": true, "failed": gone })));
         }
-        Ok(()) => sink.finish().and_then(|()| std::fs::rename(&tmp, &file).map_err(|err| err.to_string())).map_err(fail),
+        Ok(()) => sink.finish().and_then(|()| take_name(&tmp, &file).map_err(|err| err.to_string())).map_err(fail),
     };
-    if let Err(err) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
+    let wanted = file.clone();
+    let file = match written {
+        Ok(name) => name,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(DawError { message: gone.iter().fold(err.message, |m, g| format!("{m}. {g}")), ..err });
+        }
+    };
     let frames = end - start;
     let secs = frames as f64 / f64::from(p.sample_rate);
     let rang = (end - first_end) as f64 / f64::from(p.sample_rate);
@@ -2125,6 +2912,27 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
         if peak > 0.0 { format!("{peak_db:+.2} dBFS") } else { "silence".to_string() },
         t0.elapsed().as_secs_f64()
     );
+    if file != wanted {
+        let why = format!("{} is in use by another program, so the finished export is beside it as {}", wanted.display(), file.display());
+        diag::warn(Code::ExportKeptBeside, &why);
+        text.push_str(&format!("\nW5034: {why}"));
+    }
+    if !absent.is_empty() {
+        let said = format!("Not in the file: {}", left_text(&absent));
+        let code = if absent.iter().any(|l| l.missing) {
+            diag::warn(Code::ExportIncomplete, format!("{}: {said}", file.display()));
+            "W5040: "
+        } else {
+            ""
+        };
+        text.push_str(&format!("\n{code}{said}."));
+    }
+    for f in &failed {
+        diag::warn(Code::ExportIncomplete, format!("{}: {f}", file.display()));
+        text.push_str(&format!("\nW5040: {f}."));
+    }
+    text.push_str(&silent);
+    failed.extend(gone);
     if overs > 0 {
         let fix = if mp3 { "; MP3 players will clip them" } else { " or export 32-bit float" };
         text.push_str(&format!("\nW5020: {overs} samples were above full scale and were clipped. Lower the master by {peak_db:.1} dB{fix}."));
@@ -2134,15 +2942,16 @@ fn project_export(e: &mut Engine, a: &Args) -> Result<Reply, DawError> {
     }
     Ok(Reply::new(
         text,
-        json!({ "file": file, "frames": frames, "seconds": secs, "rate": out_rate, "tail_seconds": tail_s, "ring_seconds": rang, "ring_cut": ring_cut, "format": format, "peak_dbfs": if peak > 0.0 { Some(peak_db) } else { None }, "clipped": overs }),
+        json!({ "file": file, "frames": frames, "seconds": secs, "rate": out_rate, "tail_seconds": tail_s, "ring_seconds": rang, "ring_cut": ring_cut, "format": format, "peak_dbfs": if peak > 0.0 { Some(peak_db) } else { None }, "clipped": overs, "left_out": left_json(&absent), "failed": failed }),
     ))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The machine-checkable tests from docs/04-audio-quality.md, plus the refusals.
     use super::*;
     use crate::command;
+    use crate::wav::tests::{comm, form, ssnd};
 
     fn run(e: &mut Engine, line: &str) -> Result<Reply, DawError> {
         let mut last = Reply::text("");
@@ -2449,7 +3258,8 @@ mod tests {
         let source = import_place(&mut e, &ok, "Gtr", 0.0);
         import_place(&mut e, &other, "Bass", 0.0);
         assert_eq!(Path::new(&source), ok);
-        assert!(e.work().is_none(), "an unsaved project needs no folder of its own for imports");
+        let own = e.work().unwrap().to_path_buf();
+        assert!(std::fs::read_dir(&own).unwrap().flatten().all(|f| f.path().extension().is_none_or(|x| x != "wav")), "nothing is copied for an import");
         let before = root.join("before.wav");
         run(&mut e, &format!("project.export \"{}\"", before.display())).unwrap();
 
@@ -2632,15 +3442,15 @@ mod tests {
         let source = import_place(&mut e, &f, "Gtr", 0.0);
         run(&mut e, "project.save").unwrap();
         let (name, before) = (e.project().name.clone(), e.project().clone());
-        let other = dir.parent().unwrap().join("not-a-project");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("notes.txt"), "someone else's folder").unwrap();
+        let other = dir.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(other.join("New Name.crucible.tmp")).unwrap(); // in the way of the file
         let err = run(&mut e, &format!("project.save \"{}\" --copy-audio", other.join("New Name.crucible").display())).unwrap_err();
         assert_eq!(err.code, Code::ProjectSaveFailed, "{}", err.message);
         assert_eq!(e.project().name, name, "not renamed");
         assert!(e.project() == &before, "nothing else changed either");
         assert!(e.project().clips.iter().any(|c| matches!(&c.content, Content::Audio { source: s, .. } if *s == source)));
         assert!(!e.is_dirty(), "no unsaved changes appeared");
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1, "the copy it had made is gone again");
     }
 
     /// A3: a linked file replaced by one at another rate, or by a shorter one, is refused by
@@ -2801,28 +3611,37 @@ mod tests {
 
     /// A mono 16-bit FLAC of whole blocks, as plainly as the format allows: its samples not
     /// compressed at all. For the tests of reading one.
-    fn flac(samples: &[i16]) -> Vec<u8> {
-        const BLOCK: usize = 4096;
+    pub(crate) fn flac(samples: &[i16]) -> Vec<u8> {
+        assert!(samples.len().is_multiple_of(4096));
+        let mut f = flac_head(samples.len() as u64);
+        f.extend(samples.chunks(4096).enumerate().flat_map(|(n, block)| flac_frame(n as u32, block)));
+        f
+    }
+
+    /// The front of such a FLAC, which says how many samples it has (0: it does not say).
+    pub(crate) fn flac_head(samples: u64) -> Vec<u8> {
+        let mut f = b"fLaC\x80\0\0\x22".to_vec(); // one block of facts, 34 bytes, the last one
+        f.extend([4096u16.to_be_bytes(), 4096u16.to_be_bytes()].concat());
+        f.extend([0; 6]); // frame sizes: unknown
+        f.extend(((48_000u64 << 44) | (15 << 36) | samples).to_be_bytes()); // rate, mono, 16 bits, length
+        f.extend([0; 16]); // no checksum of the whole
+        f
+    }
+
+    /// Its frame number `n`: 4096 samples.
+    pub(crate) fn flac_frame(n: u32, block: &[i16]) -> Vec<u8> {
         fn crc(bits: u32, poly: u32, data: &[u8]) -> u32 {
             let top = 1 << (bits - 1);
             data.iter().fold(0, |c, b| (0..8).fold(c ^ (u32::from(*b) << (bits - 8)), |c, _| if c & top != 0 { (c << 1) ^ poly } else { c << 1 })) & ((1 << bits) - 1)
         }
-        assert!(samples.len().is_multiple_of(BLOCK) && samples.len() / BLOCK < 128);
-        let mut f = b"fLaC\x80\0\0\x22".to_vec(); // one block of facts, 34 bytes, the last one
-        f.extend([(BLOCK as u16).to_be_bytes(), (BLOCK as u16).to_be_bytes()].concat());
-        f.extend([0; 6]); // frame sizes: unknown
-        f.extend(((48_000u64 << 44) | (15 << 36) | samples.len() as u64).to_be_bytes()); // rate, mono, 16 bits, length
-        f.extend([0; 16]); // no checksum of the whole
-        for (n, block) in samples.chunks(BLOCK).enumerate() {
-            let mut frame = vec![0xFF, 0xF8, 0xCA, 0x08, n as u8]; // 4096 samples, 48 kHz, mono, 16 bits
-            frame.push(crc(8, 0x07, &frame) as u8);
-            frame.push(0x02); // as they are
-            frame.extend(block.iter().flat_map(|s| s.to_be_bytes()));
-            let c = crc(16, 0x8005, &frame) as u16;
-            frame.extend(c.to_be_bytes());
-            f.extend(frame);
-        }
-        f
+        let mut frame = vec![0xFF, 0xF8, 0xCA, 0x08]; // 4096 samples, 48 kHz, mono, 16 bits
+        frame.extend(char::from_u32(n).unwrap().to_string().bytes()); // its number is written as UTF-8 writes a letter's
+        frame.push(crc(8, 0x07, &frame) as u8);
+        frame.push(0x02); // as they are
+        frame.extend(block.iter().flat_map(|s| s.to_be_bytes()));
+        let c = crc(16, 0x8005, &frame) as u16;
+        frame.extend(c.to_be_bytes());
+        frame
     }
 
     /// Files cut short (a download or a copy that broke off) play as far as they go, and one
@@ -2833,18 +3652,28 @@ mod tests {
         let tone: Vec<i16> = sine_stereo(48_000.0, 440.0, 24 * 4096).as_chunks::<2>().0.iter().map(|f| (f[0] * 32_767.0) as i16).collect();
         let whole = flac(&tone);
         std::fs::write(inp.join("whole.flac"), &whole).unwrap();
-        let (ch, rate, _) = decode_file(&inp.join("whole.flac")).unwrap();
-        assert!(rate == 48_000 && ch.len() == 1 && ch[0].iter().map(|v| (v * 32_768.0) as i16).eq(tone.iter().copied()), "a whole one, bit for bit");
-        // The same two seconds as an MP3, made by Crucible.
+        let (ch, rate, _, wrong) = decode_file(&inp.join("whole.flac")).unwrap();
+        assert!(rate == 48_000 && ch.len() == 1 && wrong.is_none() && ch[0].iter().map(|v| (v * 32_768.0) as i16).eq(tone.iter().copied()), "a whole one, bit for bit");
+        // The same two seconds as an MP3 and a WAV, made by Crucible.
         import_place(&mut e, &inp.join("whole.flac"), "Gtr", 0.0);
-        run(&mut e, &format!("project.export \"{}\"", inp.join("whole.mp3").display())).unwrap();
-        for ext in ["flac", "mp3"] {
+        for ext in ["mp3", "wav"] {
+            run(&mut e, &format!("project.export \"{}\"", inp.join(format!("whole.{ext}")).display())).unwrap();
+        }
+        for ext in ["flac", "mp3", "wav"] {
             let whole = std::fs::read(inp.join(format!("whole.{ext}"))).unwrap();
             let cut = inp.join(format!("cut.{ext}"));
             std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
             let r = run(&mut e, &format!("audio.import \"{}\"", cut.display())).unwrap();
             let frames = r.data["frames"].as_u64().unwrap();
             assert!((40_000..=52_000).contains(&frames), "{ext}: about half of 98,304 frames: {frames}");
+            assert!(r.text.contains("W5041") && r.data["damaged"].as_str().is_some_and(|w| w.starts_with("it says it is 2.05 s long, but only ")), "{ext}: {}", r.text);
+            // The window reads it first, beside the engine: said all the same.
+            let line = format!("audio.import \"{}\"", inp.join(format!("cut again.{ext}")).display());
+            std::fs::copy(&cut, inp.join(format!("cut again.{ext}"))).unwrap();
+            e.ahead(&command::split_statements(&line).unwrap()[0]).unwrap().read().unwrap();
+            assert!(run(&mut e, &line).unwrap().data["damaged"].is_string(), "{ext}: read ahead");
+            let good = run(&mut e, &format!("audio.import \"{}\"", inp.join(format!("whole.{ext}")).display())).unwrap();
+            assert!(good.data["damaged"].is_null() && !good.text.contains("W5041"), "{ext}: {}", good.text);
             run(&mut e, &format!("clip.place Gtr 8 \"{0}\"; project.export \"{1}\" --replace; undo", cut.display(), dir.join("x.wav").display())).unwrap();
         }
         // A share that fails in the middle is not the end of the file: tried again, it may give the
@@ -2880,6 +3709,464 @@ mod tests {
             let err = run(&mut e, &format!("audio.import \"{}\"", inp.join(name).display())).unwrap_err();
             assert_eq!(err.code, Code::AudioFileUnreadable, "{name}: {}", err.message);
         }
+    }
+
+    /// Two real files, of the same made-up sound: a quiet tone with a click at every quarter second.
+    pub(crate) const TONE_M4A: &[u8] = include_bytes!("testdata/tone.m4a");
+    pub(crate) const TONE_OGG: &[u8] = include_bytes!("testdata/tone.ogg");
+
+    /// `f` may change each page of an OGG; its checksum is made again, or no reader would look at it.
+    pub(crate) fn each_page(b: &mut [u8], mut f: impl FnMut(&mut [u8])) {
+        let mut at = 0;
+        while b.len() > at + 27 && b[at..at + 4] == *b"OggS" {
+            let n = usize::from(b[at + 26]);
+            let Some(sizes) = b.get(at + 27..at + 27 + n) else { return };
+            let to = at + 27 + n + sizes.iter().map(|v| usize::from(*v)).sum::<usize>();
+            let Some(page) = b.get_mut(at..to) else { return };
+            f(page);
+            page[22..26].fill(0);
+            let sum = page.iter().fold(0u32, |c, v| (0..8).fold(c ^ u32::from(*v) << 24, |c, _| if c >> 31 == 1 { c << 1 ^ 0x04C1_1DB7 } else { c << 1 }));
+            page[22..26].copy_from_slice(&sum.to_le_bytes());
+            at = to;
+        }
+    }
+
+    fn decoded(name: &str, b: &[u8]) -> Result<Whole, DawError> {
+        decode(Path::new(name), Box::new(std::io::Cursor::new(b.to_vec())))
+    }
+
+    /// Where the loudest sample is near each click, which is 4 samples long. Not the first one: an AAC has
+    /// lost it where its encoder puts nothing in front.
+    fn clicks(x: &[f32]) -> Vec<usize> {
+        (1..8).map(|k| &x[k * 12_000..k * 12_000 + 200]).map(|x| (0..200).max_by(|a, b| x[*a].abs().total_cmp(&x[*b].abs())).unwrap()).collect()
+    }
+
+    #[test]
+    fn real_m4a_and_ogg_come_in_whole() {
+        let (_, _, inp) = project("real");
+        for (name, b, frames, kind) in [("tone.m4a", TONE_M4A, 96_256, "AAC"), ("tone.ogg", TONE_OGG, 96_000, "OGG Vorbis")] {
+            // Whatever its name says.
+            for name in [name, "tone.mp3", "tone.wav", "tone"] {
+                let f = inp.join(name);
+                std::fs::write(&f, b).unwrap();
+                let (ch, rate, words, wrong) = load_whole(&f).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!((ch.len(), ch[0].len(), rate, &words[..], wrong), (1, frames, 48_000, kind, None), "{name}");
+                assert!(clicks(&ch[0]).iter().all(|at| (99..=104).contains(at)), "{name}: {:?}", clicks(&ch[0]));
+            }
+        }
+        let (ch, _, _, wrong) = decoded("x.ogg", &TONE_OGG[..TONE_OGG.len() * 3 / 4]).unwrap();
+        assert!(ch[0].len() > 48_000 && wrong.as_ref().is_some_and(|w| w.contains("it breaks off after 1.")), "{} frames, {wrong:?}", ch[0].len());
+    }
+
+    #[test]
+    fn a_joined_ogg_gives_its_first_part() {
+        let mut other = TONE_OGG.to_vec();
+        each_page(&mut other, |page| page[14] ^= 0x55);
+        for second in [&other[..], TONE_OGG] {
+            let (ch, _, _, wrong) = decoded("radio.ogg", &[TONE_OGG, second].concat()).unwrap();
+            assert_eq!((ch[0].len(), wrong.as_deref()), (96_000, Some("a second recording follows in the same file; only the first came in")));
+            assert!(clicks(&ch[0]).iter().all(|at| (99..=104).contains(at)));
+        }
+    }
+
+    /// Cut out of a longer stream: its clock stands at a minute where it begins. (The length in it is the time
+    /// at its end, so it was called damaged, and a minute of silence was put in front.)
+    #[test]
+    fn an_ogg_that_starts_late_is_whole() {
+        let whole = decoded("x.ogg", TONE_OGG).unwrap();
+        let mut late = TONE_OGG.to_vec();
+        each_page(&mut late, |page| {
+            let at = u64::from_le_bytes(page[6..14].try_into().unwrap());
+            if at > 0 && at < u64::MAX {
+                page[6..14].copy_from_slice(&(at + 60 * 48_000).to_le_bytes());
+            }
+        });
+        let (ch, _, _, wrong) = decoded("x.ogg", &late).unwrap();
+        assert!(ch == whole.0 && wrong.is_none(), "{} frames, {wrong:?}", ch[0].len());
+    }
+
+    /// A drum hit fits into one page, the first and the last; and an encoder ends its last block where it likes.
+    #[test]
+    fn an_ogg_ends_where_it_says() {
+        // Its packets, each whole.
+        let (mut packets, mut part) = (Vec::new(), Vec::new());
+        each_page(&mut TONE_OGG.to_vec(), |page| {
+            let n = usize::from(page[26]);
+            let mut at = 27 + n;
+            for size in page[27..27 + n].iter().map(|v| usize::from(*v)) {
+                part.extend_from_slice(&page[at..at + size]);
+                at += size;
+                if size < 255 {
+                    packets.push(std::mem::take(&mut part));
+                }
+            }
+        });
+        let page = |flags: u8, seq: u32, ends: u64, packets: &[Vec<u8>]| {
+            let sizes: Vec<u8> = packets.iter().flat_map(|p| std::iter::repeat_n(255u8, p.len() / 255).chain([(p.len() % 255) as u8])).collect();
+            [&b"OggS\0"[..], &[flags], &ends.to_le_bytes(), &[7, 0, 0, 0], &seq.to_le_bytes(), &[0; 4], &[u8::try_from(sizes.len()).unwrap()], &sizes, &packets.concat()].concat()
+        };
+        let hit = |sound: &[Vec<u8>], ends: u64| {
+            let mut b = [page(2, 0, 0, &packets[..1]), page(0, 1, 0, &packets[1..3]), page(4, 2, ends, sound)].concat();
+            each_page(&mut b, |_| ());
+            let (ch, _, _, wrong) = decoded("hit.ogg", &b).unwrap();
+            (ch[0].len() as u64, wrong)
+        };
+        let whole = decoded("x.ogg", TONE_OGG).unwrap().0.remove(0).len() as u64;
+        assert_eq!(whole, 96_000);
+        for ends in [5_952, 5_951, 5_500, 5_000, 128] {
+            assert_eq!(hit(&packets[3..12], ends), (ends, None));
+        }
+        // Cut out of a longer one, at two seconds.
+        assert_eq!(hit(&packets[3..12], 100_000), (5_952, None));
+    }
+
+    #[test]
+    fn opus_is_named() {
+        let page = |flags: u8, seq: u32, at: u64, packet: &[u8]| {
+            [&b"OggS\0"[..], &[flags], &at.to_le_bytes(), &[7, 0, 0, 0], &seq.to_le_bytes(), &[0; 4], &[1, packet.len() as u8], packet].concat()
+        };
+        let mut b = [page(2, 0, 0, b"OpusHead\x01\x01\x38\x01\x80\xBB\0\0\0\0\0"), page(0, 1, 0, b"OpusTags\x04\0\0\0test\0\0\0\0"), page(4, 2, 960, &[0xF8, 0xFF, 0xFE])].concat();
+        each_page(&mut b, |_| ());
+        let e = decoded("voice.ogg", &b).unwrap_err();
+        assert!(e.code == Code::AudioFileUnreadable && e.message.contains("it holds Opus sound (voice messages often do)"), "{e}");
+    }
+
+    /// The pages of the real one: two in front of the sound, and six with it.
+    fn pages() -> Vec<Vec<u8>> {
+        let mut all = Vec::new();
+        each_page(&mut TONE_OGG.to_vec(), |p| all.push(p.to_vec()));
+        all
+    }
+
+    fn ends(page: &[u8]) -> usize {
+        u64::from_le_bytes(page[6..14].try_into().unwrap()) as usize
+    }
+
+    /// A download program makes the file as long as it will be and fills it from the front.
+    #[test]
+    fn an_ogg_with_an_empty_tail_comes_in() {
+        let whole = decoded("x.ogg", TONE_OGG).unwrap().0;
+        for tail in [30_000, 100_000] {
+            let (ch, _, _, wrong) = decoded("x.ogg", &[TONE_OGG, &vec![0; tail]].concat()).unwrap_or_else(|e| panic!("{e}"));
+            assert!(ch == whole && wrong.is_none(), "{tail} bytes behind it: {} frames, {wrong:?}", ch[0].len());
+        }
+        // Half of it is there; and half of a page is none.
+        let half: usize = pages()[..5].iter().map(Vec::len).sum();
+        for there in [half, half + 2_000] {
+            let (ch, _, _, wrong) = decoded("x.ogg", &[&TONE_OGG[..there], &[0; 100_000]].concat()).unwrap_or_else(|e| panic!("{e}"));
+            assert!(ch[0] == whole[0][..56_000] && wrong.as_deref() == Some("it breaks off after 1.17 s"), "{} frames, {wrong:?}", ch[0].len());
+        }
+    }
+
+    /// What follows a lost page stays in its place, and what is lost is silent and told. (It came early, by as much
+    /// as the page held, with the silence behind it; and near the end nothing was said.)
+    #[test]
+    fn a_damaged_page_of_an_ogg_is_silent_and_told() {
+        let (whole, pages) = (decoded("x.ogg", TONE_OGG).unwrap().0.remove(0), pages());
+        // Any one of them, and two at once: side by side, and with a good one between.
+        for hit in [&[2][..], &[3], &[4], &[5], &[6], &[3, 4], &[3, 5], &[2, 4, 6]] {
+            for lost in [false, true] {
+                // One bit of it wrong, or not there at all.
+                let b: Vec<u8> = pages.iter().enumerate().filter(|(k, _)| !lost || !hit.contains(k)).flat_map(|(k, p)| {
+                    let mut p = p.clone();
+                    let middle = p.len() / 2;
+                    p[middle] ^= if hit.contains(&k) { 4 } else { 0 };
+                    p
+                }).collect();
+                // Without a trace of it nobody knows that the first one is missing (a recording cut out of a longer
+                // one begins as late), and nothing says where the last page begins.
+                if lost && (hit.contains(&2) || hit.contains(&6)) {
+                    continue;
+                }
+                let (mut ch, _, _, wrong) = decoded("x.ogg", &b).unwrap_or_else(|e| panic!("{hit:?}: {e}"));
+                let (x, wrong) = (ch.remove(0), wrong.unwrap_or_else(|| panic!("{hit:?}: nothing is said")));
+                assert!(x.len() == whole.len() && wrong.contains("of it cannot be read and are silent"), "{hit:?}, {lost}: {} frames, {wrong}", x.len());
+                // A packet is blended with the one before it, so the first behind a hole is lost as well.
+                let mut good = 0;
+                for (k, p) in pages.iter().enumerate().skip(2) {
+                    if hit.contains(&k) {
+                        assert!(x[good..ends(p)].iter().all(|v| *v == 0.0), "{hit:?}, {lost}: page {k} is not silent");
+                        good = ends(p) + 1_024;
+                    } else {
+                        assert!(x[good..ends(p)] == whole[good..ends(p)], "{hit:?}, {lost}: page {k} is not in its place");
+                        good = ends(p);
+                    }
+                }
+            }
+        }
+        // The last one: what is before it comes in. One in front of the sound says how to read it.
+        let hurt = |k: usize| {
+            let mut all = pages.clone();
+            let middle = all[k].len() / 2;
+            all[k][middle] ^= 4;
+            decoded("x.ogg", &all.concat())
+        };
+        let (ch, _, _, wrong) = hurt(7).unwrap();
+        assert!(ch[0] == whole[..94_016] && wrong.as_deref() == Some("it breaks off after 1.96 s"), "{} frames, {wrong:?}", ch[0].len());
+        for k in [0, 1] {
+            let e = hurt(k).unwrap_err();
+            assert!(e.code == Code::AudioFileUnreadable && e.message.ends_with("x.ogg: it is damaged"), "{e}");
+        }
+    }
+
+    /// The page with another number, time or stream, and its sum put right.
+    fn put(p: &[u8], number: usize, end: usize, stream: Option<u32>) -> Vec<u8> {
+        let mut p = p.to_vec();
+        p[6..14].copy_from_slice(&(end as u64).to_le_bytes());
+        if let Some(s) = stream {
+            p[14..18].copy_from_slice(&s.to_le_bytes());
+        }
+        p[18..22].copy_from_slice(&(number as u32).to_le_bytes());
+        each_page(&mut p, |_| ());
+        p
+    }
+
+    /// One bit in the middle of it is wrong.
+    fn hurt(p: &[u8]) -> Vec<u8> {
+        let (mut p, middle) = (p.to_vec(), p.len() / 2);
+        p[middle] ^= 4;
+        p
+    }
+
+    /// The tone again and again: two pages of its head, then five a round, then its last one.
+    fn long_ogg(rounds: usize) -> Vec<Vec<u8>> {
+        // The first packet of all sounds of nothing; behind another round it is 576 frames.
+        const ROUND: usize = 94_016 + 576;
+        let p = pages();
+        let mut all = p[..2].to_vec();
+        for k in 0..rounds {
+            all.extend(p[2..7].iter().map(|p| put(p, 0, ends(p) + k * ROUND, None)));
+        }
+        all.push(put(&p[7], 0, ends(&p[7]) + (rounds - 1) * ROUND, None));
+        all.iter().enumerate().map(|(k, p)| put(p, k, ends(p), None)).collect()
+    }
+
+    /// A stream recorded from the middle begins late, and a piece of a page in front of it is no reason for hours of
+    /// silence. Where so many bytes are damaged that the time fits them, the sound stays in its place.
+    #[test]
+    fn what_is_lost_in_front_of_an_ogg_is_as_long_as_its_bytes() {
+        let (whole, p) = (decoded("x.ogg", TONE_OGG).unwrap().0.remove(0), pages());
+        for late in [20, 3 * 3_600] {
+            let mut b = p[..2].concat();
+            b.extend(&p[2][p[2].len() - 1_500..]);
+            b.extend(p[3..].iter().enumerate().flat_map(|(k, p)| put(p, 61 + k, ends(p) + late * 48_000, None)));
+            let (ch, _, _, wrong) = decoded("x.ogg", &b).unwrap();
+            let from = whole.len() - ch[0].len();
+            assert!(from.abs_diff(ends(&p[2])) <= 1_024 && ch[0][1_024..] == whole[from + 1_024..], "{late} s: {} frames", ch[0].len());
+            assert_eq!(wrong.as_deref(), Some("a part of it is damaged"), "{late} s");
+        }
+        let long = long_ogg(20);
+        let whole = decoded("x.ogg", &long.concat()).unwrap().0.remove(0);
+        for (many, zeros) in [(2, false), (2, true), (50, false), (50, true)] {
+            let b: Vec<u8> = long.iter().enumerate().flat_map(|(k, p)| if !(2..2 + many).contains(&k) { p.clone() } else if zeros { vec![0; p.len()] } else { hurt(p) }).collect();
+            let (ch, _, _, wrong) = decoded("x.ogg", &b).unwrap();
+            let from = ends(&long[1 + many]);
+            assert!(ch[0].len() == whole.len() && ch[0][..from].iter().all(|v| *v == 0.0) && ch[0][from + 1_024..] == whole[from + 1_024..], "{many} pages, {zeros}: {} of {} frames, {wrong:?}", ch[0].len(), whole.len());
+            assert!(wrong.is_some_and(|w| w.contains("cannot be read and are silent")));
+        }
+    }
+
+    /// Between the pages of the sound lie those of another stream: lyrics, chapters, a video. What is damaged there is
+    /// nothing to the sound, and what is damaged of the sound is not that stream's.
+    #[test]
+    fn a_second_stream_in_an_ogg_changes_nothing() {
+        let (whole, p) = (decoded("x.ogg", TONE_OGG).unwrap().0.remove(0), pages());
+        let other = |k: usize, flags: u8, end: usize| {
+            let mut b = [&b"OggS\0"[..], &[flags], &[0; 20], &[1, 60], &[b'x'; 60]].concat();
+            b[14] = 55;
+            put(&b, k, end, None)
+        };
+        // Both first pages in front; or, against the book, all of the first stream's head before the second stream.
+        for grouped in [true, false] {
+            let mux = |p: &[Vec<u8>], hit: Option<usize>| {
+                let first = other(0, 2, 0);
+                let mut b = if grouped { [&p[0][..], &first, &p[1]].concat() } else { [&p[0][..], &p[1], &first].concat() };
+                for (k, sound) in p[2..].iter().enumerate() {
+                    let o = other(k + 1, if k == 5 { 4 } else { 0 }, ends(&pages()[k + 2]));
+                    b.extend([if hit == Some(k) { hurt(&o) } else { o }, sound.clone()].concat());
+                }
+                b
+            };
+            // In the odd order symphonia does not see where the sound ends inside its last packet.
+            let read = |b: &[u8]| {
+                let (mut ch, _, _, wrong) = decoded("x.ogg", b).unwrap_or_else(|e| panic!("{grouped}: {e}"));
+                assert!(ch[0].len() == whole.len() || !grouped && ch[0].len() == whole.len() + 64, "{grouped}: {} frames, {wrong:?}", ch[0].len());
+                ch[0].truncate(whole.len());
+                (ch, wrong)
+            };
+            let (ch, wrong) = read(&mux(&p, None));
+            assert!(ch[0] == whole && wrong.is_none(), "{grouped}: {} frames, {wrong:?}", ch[0].len());
+            for k in 2..7 {
+                let mut q = p.clone();
+                q[k] = hurt(&q[k]);
+                let (ch, wrong) = read(&mux(&q, None));
+                let (from, to) = (if k == 2 { 0 } else { ends(&p[k - 1]) }, ends(&p[k]));
+                assert!(ch[0].len() == whole.len() && ch[0][from..to].iter().all(|v| *v == 0.0) && ch[0][to + 1_024..] == whole[to + 1_024..], "{grouped}, {k}: {} frames, {wrong:?}", ch[0].len());
+                assert!(wrong.is_some_and(|w| w.contains("cannot be read and are silent")), "{grouped}, {k}");
+            }
+            // The sound has a radio station's numbers and times, and only the other stream is damaged.
+            let q: Vec<Vec<u8>> = p.iter().enumerate().map(|(k, p)| if k < 2 { p.clone() } else { put(p, k + 60, ends(p) + 960_000, None) }).collect();
+            let ch = read(&mux(&q, Some(0))).0;
+            assert!(ch[0] == whole, "{grouped}: {} frames", ch[0].len());
+        }
+    }
+
+    /// A download program that fetches the end first and then stops leaves the last page behind a hole of any length.
+    #[test]
+    fn a_long_hole_before_the_last_page_of_an_ogg_is_silent() {
+        let long = long_ogg(60);
+        let (whole, n) = (decoded("x.ogg", &long.concat()).unwrap().0.remove(0), long.len());
+        for zeros in [true, false] {
+            let from = n - 1 - 46 * 5;
+            let b: Vec<u8> = long.iter().enumerate().flat_map(|(k, p)| if !(from..n - 1).contains(&k) { p.clone() } else if zeros { vec![0; p.len()] } else { hurt(p) }).collect();
+            let (ch, _, _, wrong) = decoded("x.ogg", &b).unwrap();
+            let there = ends(&long[from - 1]);
+            assert!(ch[0].len() == whole.len() && ch[0][..there] == whole[..there] && ch[0][there..whole.len() - 4_096].iter().all(|v| *v == 0.0), "{zeros}: {} of {} frames, {wrong:?}", ch[0].len(), whole.len());
+            assert!(wrong.is_some_and(|w| w.contains("cannot be read and are silent") && !w.contains("early")), "{zeros}");
+        }
+    }
+
+    /// A healthy file of a kind nobody here reads is not a damaged one: another copy would not help.
+    #[test]
+    fn a_kind_of_sound_nobody_reads_is_not_called_damaged() {
+        // MPEG Layer II, 192 kbit/s at 48 kHz, as radio stations keep their recordings.
+        let frame = [&[0xFF, 0xFD, 0xA4, 0x04][..], &[0; 572]].concat();
+        for name in ["radio.mp3", "radio.mp2"] {
+            let e = decoded(name, &frame.repeat(100)).unwrap_err();
+            assert!(e.message.ends_with("its sound is of a kind Crucible does not read. Convert it to WAV or FLAC first"), "{e}");
+        }
+    }
+
+    /// A recording of a radio station has the station's numbers and times behind its own first pages, and some programs
+    /// leave numbers out: where no time is missing, nothing is.
+    #[test]
+    fn numbers_left_out_in_an_ogg_are_no_loss() {
+        let whole = decoded("x.ogg", TONE_OGG).unwrap().0;
+        for (every, late) in [(1, 0), (2, 0), (1, 3 * 3_600 * 48_000)] {
+            let (mut b, mut k) = (TONE_OGG.to_vec(), 0u32);
+            each_page(&mut b, |p| {
+                if k > 1 {
+                    let at = ends(p) + late;
+                    p[6..14].copy_from_slice(&(at as u64).to_le_bytes());
+                    p[18..22].copy_from_slice(&(k * every + 48_211).to_le_bytes());
+                }
+                k += 1;
+            });
+            let (ch, _, _, wrong) = decoded("x.ogg", &b).unwrap();
+            assert!(ch == whole && wrong.is_none(), "{every}, {late}: {} frames, {wrong:?}", ch[0].len());
+        }
+    }
+
+    /// Its clock jumps an hour ahead in the middle: silence for it was 700 MB of memory, out of a file of 1 MB.
+    #[test]
+    fn a_jump_of_the_clock_is_not_an_hour_of_silence() {
+        let p = pages();
+        let mut all = p[..2].to_vec();
+        let later = |p: &[u8], round: usize| {
+            let at = ends(p) + round * 94_016 + if round < 20 { 0 } else { 3_600 * 48_000 };
+            [&p[..6], &(at as u64).to_le_bytes(), &p[14..]].concat()
+        };
+        for round in 0..40 {
+            all.extend(p[2..7].iter().map(|p| later(p, round)));
+        }
+        all.push(later(&p[7], 39));
+        for (k, p) in all.iter_mut().enumerate() {
+            p[18..22].copy_from_slice(&(k as u32).to_le_bytes());
+        }
+        let mut b = all.concat();
+        each_page(&mut b, |_| ());
+        let (ch, _, _, wrong) = decoded("x.ogg", &b).unwrap();
+        let (n, wrong) = (ch[0].len(), wrong.unwrap());
+        assert!(n < 41 * 94_016 + 600 * 48_000, "{n} frames, {wrong}");
+        assert!(wrong.contains("of it are missing, and what follows comes that much too early"), "{wrong}");
+    }
+
+    /// One damaged packet of an M4A costs its own 21 ms, whatever the decoder makes of its bits.
+    #[test]
+    fn a_damaged_spot_in_an_m4a_is_silent_and_told() {
+        // In the middle; and the very first packet, which then says that there are two channels.
+        for (at, what) in [(13_000, &[0xFF; 64][..]), (80, &[0x20]), (80, &[0x21])] {
+            let mut b = TONE_M4A.to_vec();
+            b[at..at + what.len()].copy_from_slice(what);
+            let (ch, _, _, wrong) = decoded("x.m4a", &b).unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert!(ch[0].len() == 96_256 && wrong.as_ref().is_some_and(|w| w.contains("ms of it cannot be read and are silent")), "{at}: {} frames, {wrong:?}", ch[0].len());
+            let c = clicks(&ch[0]);
+            assert!(c.iter().filter(|at| !(99..=104).contains(*at)).count() <= 1 && (99..=104).contains(&c[6]), "{at}: {c:?}");
+        }
+        // Nothing of it can be read.
+        let mut b = TONE_M4A.to_vec();
+        b[80..24_272].fill(0x20);
+        let e = decoded("x.m4a", &b).unwrap_err();
+        assert!(e.message.ends_with("x.m4a: it is damaged"), "{e}");
+        // The last packet: nothing comes after it that would show the gap.
+        let mut b = TONE_M4A.to_vec();
+        b[24_272 - 250..24_272].fill(0xFF);
+        let wrong = decoded("x.m4a", &b).unwrap().3;
+        assert!(wrong.is_some(), "it is told");
+    }
+
+    /// The size of what is converted goes by the rate the file states: at 1 Hz, or at 4 GHz, that was gigabytes, and
+    /// the program ended.
+    #[test]
+    fn a_rate_no_sound_has_is_refused() {
+        let (mut e, _, inp) = project("odd-rate");
+        let x = [1i16; 2_000];
+        let files = |rate: u32| {
+            let sound: Vec<u8> = x.iter().flat_map(|v| v.to_be_bytes()).collect();
+            let mut aiff = form(&[comm(1, 2_000, 16, rate.max(1), None), ssnd(0, &sound)], false);
+            let mut m4a = crate::mp4::tests::alac(1, rate, &x);
+            m4a.scale = 48_000;
+            if rate == 0 {
+                aiff[28..38].fill(0);
+            }
+            let wav = [&b"RIFF\xC4\x0F\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0"[..], &rate.to_le_bytes(), &[0, 0, 0, 0, 2, 0, 16, 0], b"data\xA0\x0F\0\0", &sound].concat();
+            [("x.aif", aiff), ("x.wav", wav), ("x.m4a", crate::mp4::tests::m4a(&[m4a], 48_000, None, true))]
+        };
+        for rate in [0, 1, 999, 1_000_001, 16_000_057, u32::MAX] {
+            for (name, b) in files(rate) {
+                std::fs::write(inp.join(name), b).unwrap();
+                for convert in ["", " --convert"] {
+                    let err = run(&mut e, &format!("audio.import \"{}\"{convert}", inp.join(name).display())).unwrap_err();
+                    assert!(err.code == Code::AudioFileUnreadable && err.message.contains("its header makes no sense"), "{name} at {rate} Hz: {err}");
+                }
+            }
+        }
+        for rate in [1_000, 1_000_000] {
+            for (name, b) in files(rate) {
+                std::fs::write(inp.join(name), b).unwrap();
+                let r = run(&mut e, &format!("audio.import \"{}\" --convert", inp.join(name).display())).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!((r.data["rate"].as_u64(), r.data["frames"].as_u64()), (Some(u64::from(rate)), Some(2_000)), "{name}");
+            }
+        }
+    }
+
+    /// 74 hours at the lowest rate there is would take 200 GB at the highest. The memory for it is asked for, not taken.
+    #[test]
+    fn a_conversion_too_big_for_the_memory_is_refused() {
+        let err = convert_channel(&vec![0.0; 1 << 28], 1_000, 192_000).unwrap_err();
+        assert!(err.code == Code::ConvertFailed && err.message.contains("there is not enough memory for it"), "{err}");
+    }
+
+    #[test]
+    fn an_aiff_plays_from_disk() {
+        let (mut e, dir, inp) = project("aiff");
+        let (a, out) = (inp.join("take.aif"), dir.join("mix.wav"));
+        let x: Vec<i16> = noise(2 * 9_600).iter().map(|v| (v * 32_768.0) as i16).collect();
+        let sound: Vec<u8> = x.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let file = |rate: u32| form(&[comm(2, 9_600, 16, rate, None), ssnd(0, &sound)], false);
+        std::fs::write(&a, file(48_000)).unwrap();
+        let r = run(&mut e, &format!("audio.import \"{}\"", a.display())).unwrap();
+        assert!(r.data["memory_mb"].is_null() && r.data["format"] == "16-bit" && r.text.contains("used where it is"), "{}", r.text);
+        run(&mut e, &format!("clip.place Gtr 0 \"{}\"", a.display())).unwrap();
+        assert!(run(&mut e, &format!("audio.peaks \"{}\"", a.display())).is_ok());
+        run(&mut e, &format!("project.export \"{}\" --bits 16 --dither off", out.display())).unwrap();
+        assert!(ints(&out).iter().copied().eq(x.iter().map(|v| i32::from(*v))), "bit for bit");
+        // As an impulse response too, and at another rate the question that a WAV gets.
+        run(&mut e, "fx.add Gtr irreverb").and_then(|_| run(&mut e, &format!("fx.file Gtr 1 \"{}\"", a.display()))).unwrap();
+        std::fs::write(&a, file(44_100)).unwrap();
+        assert_eq!(run(&mut e, &format!("audio.import \"{}\"", a.display())).unwrap_err().code, Code::SampleRateMismatch);
+        let r = run(&mut e, &format!("audio.import \"{}\" --convert", a.display())).unwrap();
+        assert!(r.data["format"] == "16-bit AIFF" && r.data["converted"] == true, "{}", r.text);
     }
 
     /// A1: a NaN or infinity in a file is silence for that one sample. It does not stick in an
@@ -3242,7 +4529,7 @@ mod tests {
         assert_eq!(r.data["format"], "MP3, 320 kbps");
         let bytes = std::fs::metadata(&out).unwrap().len();
         assert!((80_000..90_000).contains(&bytes), "2 s at 320 kbps is 80,000 bytes plus a few frames: {bytes}");
-        let (ch, rate, _) = decode_file(&out).unwrap();
+        let (ch, rate, ..) = decode_file(&out).unwrap();
         assert_eq!((rate, ch.len()), (48_000, 2));
         assert_eq!(ch[0].len(), 96_000, "the LAME tag lets the decoder trim the padding: exactly the mix's length");
         let peak = ch[0].iter().fold(0.0f32, |m, v| m.max(v.abs()));

@@ -4,7 +4,7 @@
 // it"). Everything here is a command (`track.source`, `track.add --input`, `input.status`).
 import { type Item } from './dialogs'
 import { type Track } from './engine'
-import { ask, changed, note, run, state } from './store'
+import { ask, changed, note, run, state, track } from './store'
 import { showLevel, tp } from './transport'
 
 /** What the engine last said. View state only. */
@@ -13,6 +13,8 @@ export const ins = {
   device: null as string | null,
   /** Why the inputs cannot be heard, or null. */
   trouble: null as string | null,
+  /** Why one track's input cannot be heard although the others can. */
+  byTrack: new Map<number, string>(),
   /** How many inputs the device has, once it is open (2 until then: most interfaces). */
   channels: 2,
   /** What the driver calls each input, and how loud each is just now in dB (null: silent). */
@@ -44,7 +46,7 @@ export function watchInputs() {
   let busy = false
   setInterval(async () => {
     if (busy || document.hidden || !hasInput()) {
-      if (!hasInput() && told) { told = ''; ins.trouble = null; ins.device = null; ins.names = []; ins.levels = [] }
+      if (!hasInput() && told) { told = ''; ins.trouble = null; ins.device = null; ins.names = []; ins.levels = []; ins.byTrack.clear() }
       return
     }
     busy = true
@@ -61,11 +63,15 @@ export function watchInputs() {
         for (const l of d.listening as { track: number; peak: [number | null, number | null] | null }[]) if (l.peak) showLevel(l.track, lin(l.peak[0]), lin(l.peak[1]))
         if (d.master) showLevel(0, lin(d.master[0]), lin(d.master[1]))
       }
-      const seen = JSON.stringify([d.device, ins.trouble])
+      // One track's own trouble: it asks for an input that this device does not have.
+      const own = (d.listening as { track: number; trouble?: string | null }[]).filter((l) => l.trouble).map((l) => [l.track, l.trouble!] as [number, string])
+      ins.byTrack = new Map(own)
+      const seen = JSON.stringify([d.device, ins.trouble, own])
       if (seen !== told) {
         // Into the console, not a message over the window (his word, 2026-12-05); the track's input
         // button turns red and says why.
         if (ins.trouble) note('The input cannot be heard', ins.trouble)
+        else for (const [id, why] of own) if (!told.includes(JSON.stringify([id, why]))) note(`The input of ${track(id)?.name ?? 'a track'} cannot be heard`, why)
         told = seen
         changed()
       }
@@ -86,12 +92,16 @@ const called = (n: number) => (nameOf(n) ? ` (${nameOf(n)})` : '')
 /** How loud input `n` is, 0 to 1 over the top 60 dB: the bar beside it in the menu. */
 const loud = (n: number) => { const db = ins.levels[n - 1]; return db == null ? 0 : Math.max(0, Math.min(1, (db + 60) / 60)) }
 
+/** Why this track's input cannot be heard, or null. */
+export const troubleOf = (t: Track): string | null => ins.trouble ?? ins.byTrack.get(t.id) ?? null
+
 /** The input button's tooltip: what it hears, or why it cannot be heard. */
 export function inputTitle(t: Track): string {
   const i = inputsOf(t)
   if (!i) return ''
   const what = i[0] === i[1] ? `Input ${i[0]}${called(i[0])}, in both ears` : `Inputs ${i[0]}${called(i[0])} left and ${i[1]}${called(i[1])} right`
-  if (ins.trouble) return `${what}: cannot be heard. ${ins.trouble} Click to choose another input; the console has the details.`
+  const trouble = troubleOf(t)
+  if (trouble) return `${what}: cannot be heard. ${trouble} Click to choose another input; the console has the details.`
   const dev = ins.device ? ` From ${ins.device}.` : ''
   return `${what}, heard live through this track's effects, fader and pan. Turn the interface's Direct Monitor off, or you hear it twice. Click to choose another input; Mute silences it.${dev}`
 }

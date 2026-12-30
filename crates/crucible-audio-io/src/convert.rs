@@ -53,7 +53,8 @@ fn to_i24(x: f32) -> i32 {
 }
 
 /// Convert interleaved `src` (source channel count `src_ch`) into the device's interleaved
-/// byte layout with `dev_ch` channels. Extra device channels get silence; extra source
+/// byte layout with `dev_ch` channels. Extra device channels get silence. A device with one channel
+/// gets the middle of all the source's (until 2026-12-28 the left one alone); otherwise extra source
 /// channels are dropped. `dst` must hold exactly `frames * dev_ch * bytes_per_sample` bytes.
 ///
 /// Allocation-free: safe to call from the audio thread.
@@ -62,7 +63,9 @@ pub fn write_interleaved(src: &[f32], src_ch: usize, dst: &mut [u8], dev_ch: usi
     let frames = dst.len() / (dev_ch * bps);
     for f in 0..frames {
         for c in 0..dev_ch {
-            let x = if c < src_ch { src.get(f * src_ch + c).copied().unwrap_or(0.0) } else { 0.0 };
+            let x = if dev_ch == 1 && src_ch > 1 {
+                src.get(f * src_ch..(f + 1) * src_ch).map_or(0.0, |s| s.iter().sum::<f32>() / src_ch as f32)
+            } else if c < src_ch { src.get(f * src_ch + c).copied().unwrap_or(0.0) } else { 0.0 };
             let x = if x.is_finite() { x } else { 0.0 };
             let at = (f * dev_ch + c) * bps;
             let out = &mut dst[at..at + bps];
@@ -200,6 +203,14 @@ mod tests {
         let out = conv(&[0.5, -0.5], 2, 4, DeviceSampleFormat::F32);
         let v: Vec<f32> = out.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
         assert_eq!(v, vec![0.5, -0.5, 0.0, 0.0]);
+    }
+
+    /// A speakerphone, a headset while its microphone is on: what is panned right is heard too.
+    #[test]
+    fn a_device_with_one_channel_gets_both_sides() {
+        let out = conv(&[0.5, -0.25, 0.0, 1.0, 0.25, 0.25], 2, 1, DeviceSampleFormat::F32);
+        let v: Vec<f32> = out.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(v, vec![0.125, 0.5, 0.25]);
     }
 
     #[test]

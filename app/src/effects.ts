@@ -71,12 +71,13 @@ export function openEffectEditor(trackId: number, slot: number) {
         ? c.options.length <= 4
           ? `<div class="seg">${c.options.map((o, i) => `<button data-p="${p.name}" data-v="${i}" class="${i === v ? 'on' : ''}">${esc(o)}</button>`).join('')}</div>`
           : `<select class="input" data-p="${p.name}" data-choice>${c.options.map((o, i) => `<option value="${i}" ${i === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`
-        : `<span><button class="switch ${v >= 0.5 ? 'on' : ''}" data-p="${p.name}" data-toggle title="${v >= 0.5 ? 'On' : 'Off'}"></button></span>`
+        : `<span><button class="switch ${v >= 0.5 ? 'on' : ''}" data-p="${p.name}" data-toggle role="switch" aria-checked="${v >= 0.5}" aria-label="${esc(p.label)}" title="${v >= 0.5 ? 'On' : 'Off'}"></button></span>`
     return `<div class="row" title="${esc(p.help)}"><span>${esc(p.label)}</span>${control}</div>`
   })
   if (k.needs_file) rows.unshift(`<div class="row"><span>Impulse response</span><span class="fx-file"><span${f.file ? ` title="${esc(f.file)}"` : ''}>${f.file ? esc(fileName(f.file)) : '<i>none yet</i>'}</span><button class="btn solid" data-file>Browse…</button></span></div>`)
   const d = dialog(`${k.label} · ${t.name}`, `<div class="content fx-editor"><div class="sub">${esc(k.help)}</div>${rows.join('')}</div>`, {
     footer: `<button class="btn ${f.bypass ? 'solid' : ''}" data-bypass>${f.bypass ? 'Bypassed' : 'Bypass'}</button><button class="btn danger" data-remove>Remove</button><span style="flex:1"></span><button class="btn primary" data-close>Done</button>`,
+    bar: true, // Play, Stop and the meter stay in reach: an effect is set by ear
   })
   d.classList.add('fx')
   for (const p of k.params) {

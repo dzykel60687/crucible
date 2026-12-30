@@ -2,22 +2,27 @@
 // it, and what the engine says about each loaded plugin. Everything here is a command
 // (`plugin.*`, `instrument.*`, `track.live`, `track.input`); the window decides nothing itself.
 import { closeLayer, dialog, pickFolder, type Item } from './dialogs'
-import { exec, q, type Track } from './engine'
+import { has } from './commands'
+import { exec, q, type Reply, type Track } from './engine'
 import { icon } from './icons'
-import { ask, changed, esc, note, projectNo, run, state, toast, track, unpressed } from './store'
+import { ask, changed, esc, note, onProject, projectNo, run, state, toast, track, unpressed } from './store'
 import { showLevel, tp } from './transport'
 
 /** A track with an instrument, as `instrument.status` reports it. */
 export interface InstStatus {
   track: number; state: 'loaded' | 'missing' | 'failed' | 'none'; why: string | null; live: boolean
+  /** Not loaded because it took Crucible down the last time, or may have (E4020). */
+  left_out?: boolean
   editor?: boolean; peak?: [number | null, number | null] | null
   plugin?: { name: string; vendor: string; has_editor: boolean }
   busy_blocks?: number; failed_blocks?: number
   /** The sound it has chosen, when the plugin tells its host; many do not. */
   sound?: string | null
+  /** Something the person should know of it: "started with its default sound; the saved one is kept". */
+  note?: string | null
 }
 interface Keyboard { name: string; messages: number }
-interface Plugin { name: string; vendor: string; version: string; category: string; class_id: string; instrument: boolean; path: string }
+interface Plugin { name: string; vendor: string; version: string; category: string; class_id: string; instrument: boolean; path: string; /** Where other copies of it are. */ also?: string[] }
 interface Listing { plugins: Plugin[]; others: number; failed: { path: string; why: string }[]; folders: { folder: string; exists: boolean }[]; scanned: number | null }
 
 /** What the engine last said. View state only. */
@@ -33,6 +38,9 @@ export const inst = {
 
 const lin = (db: number | null | undefined) => (db == null ? 0 : Math.pow(10, db / 20))
 let messages = 0, told = ''
+/** What was said of which track's instrument: each once, in the console. */
+const saidOf = new Set<string>()
+onProject(() => saidOf.clear())
 
 /** Ask the engine about the instruments, ten times a second while a track has one. Their levels
  *  move the meters while the song is stopped; a change anyone can see redraws the track list. */
@@ -48,7 +56,7 @@ export function watchInstruments() {
     try {
       const d = (await ask('instrument.status'))?.data
       if (!d) return
-      const seen = JSON.stringify([d.instruments.map((i: InstStatus) => [i.track, i.state, i.live, i.editor, i.why, i.sound]), d.keyboards.map((k: Keyboard) => k.name), d.refused, d.silent])
+      const seen = JSON.stringify([d.instruments.map((i: InstStatus) => [i.track, i.state, i.live, i.editor, i.why, i.sound, i.note]), d.keyboards.map((k: Keyboard) => k.name), d.refused, d.silent])
       inst.byTrack = new Map(d.instruments.map((i: InstStatus) => [i.track, i]))
       inst.keyboards = d.keyboards
       inst.refused = d.refused
@@ -67,6 +75,12 @@ export function watchInstruments() {
       }
       if (seen !== told) {
         if (d.silent && !told.includes(d.silent)) note('The instruments cannot be heard', d.silent)
+        for (const i of d.instruments as InstStatus[]) {
+          const what = i.state === 'failed' ? i.why : i.note, name = track(i.track)?.instrument?.name
+          if (!what || !name || saidOf.has(`${i.track} ${what}`)) continue
+          saidOf.add(`${i.track} ${what}`)
+          note(`${name} on ${track(i.track)!.name}`, what)
+        }
         told = seen
         changed()
       }
@@ -90,7 +104,7 @@ export function instButton(t: Track): { label: string; cls: string; title: strin
   const s = inst.byTrack.get(t.id)
   if (s?.state === 'missing') return { label: `${t.instrument.name} (not installed)`, cls: 'bad', title: s.why ?? '' }
   if (s?.state === 'failed') return { label: `${t.instrument.name} (did not load)`, cls: 'bad', title: s.why ?? '' }
-  return { label: t.instrument.name, sound: s?.sound ?? undefined, cls: s?.editor ? 'open' : '', title: `${s?.sound ? `Sound: ${s.sound}. ` : ''}${t.instrument.name} by ${t.instrument.vendor}. Click: open its window. Right-click: its keyboard, a test note, change or remove it.` }
+  return { label: t.instrument.name, sound: s?.sound ?? undefined, cls: s?.editor ? 'open' : '', title: `${s?.note ? `${s.note[0].toUpperCase()}${s.note.slice(1)}. ` : ''}${s?.sound ? `Sound: ${s.sound}. ` : ''}${t.instrument.name} by ${t.instrument.vendor}. Click: open its window. Right-click: its keyboard, a test note, change or remove it.` }
 }
 
 /** The keyboard button on a track: whether the MIDI keyboards play it, and what is connected. */
@@ -118,7 +132,7 @@ export function instClick(t: Track) {
   if (loading.has(t.id) || !t.instrument) return
   const s = inst.byTrack.get(t.id)
   if (s?.state === 'loaded') return void run(`instrument.show #${t.id}`)
-  if (s && s.state !== 'none') toast('error', `${t.instrument.name} ${s.state === 'missing' ? 'is not installed on this PC' : 'did not load'}`, `${s.why ?? ''} Right-click the track to change or remove it.`)
+  if (s && s.state !== 'none') toast('error', `${t.instrument.name} ${s.state === 'missing' ? 'is not installed on this PC' : 'did not load'}`, `${s.why ?? ''} Right-click the track to ${s.state === 'failed' && has('instrument.retry') ? 'try again, or to ' : ''}change or remove it.`)
 }
 
 // The instruments this PC has, as the engine's plugin list last said (it keeps the list between
@@ -159,6 +173,14 @@ export async function lookForInstruments() {
   }
 }
 
+/** An instrument that was taken off its track, or taken down and up again for another sample rate, could not
+ *  give its settings first (E4022: more than can be kept): what was changed in it is gone, also for Undo, and
+ *  that is worth more than a line in the console. */
+export function sayLost(all: Reply[]): Reply[] {
+  for (const r of all) for (const l of r.text?.split('\n') ?? []) if (/^E40(07|22): /.test(l)) toast('error', "An instrument's last changes are lost", l.slice(7), l.slice(0, 5))
+  return all
+}
+
 /** Put a plugin on a track: load it, then open its window, as other programs do. */
 export async function chooseInstrument(t: Track, p: Plugin): Promise<boolean> {
   if (loading.has(t.id)) return false // the one before it is still loading
@@ -166,7 +188,7 @@ export async function chooseInstrument(t: Track, p: Plugin): Promise<boolean> {
   loading.set(t.id, p.name)
   changed()
   let r
-  try { [r] = await run(`instrument.set #${t.id} ${p.class_id}`) } finally { loading.delete(t.id); changed() }
+  try { [r] = sayLost(await run(`instrument.set #${t.id} ${p.class_id}`)) } finally { loading.delete(t.id); changed() }
   if (!r?.ok) return false
   localStorage.setItem(RECENT, JSON.stringify([p.class_id, ...recent().filter((c) => c !== p.class_id)].slice(0, 20)))
   if (project === projectNo && track(t.id) && r.data?.plugin?.has_editor) await run(`instrument.show #${t.id}`, { quiet: true })
@@ -195,10 +217,11 @@ export function instrumentItems(t: Track): Item[] {
   items.push({ label: 'More instruments…', small: known.length > SHOWN ? `all ${known.length}, search, scan` : 'search, scan', action: () => openInstrumentPicker(t) })
   if (t.instrument) {
     const loaded = s?.state === 'loaded'
+    if (s?.state === 'failed' && has('instrument.retry')) items.push({ label: 'Try to load it again', action: () => run(`instrument.retry #${t.id}`) })
     items.push(
       { label: 'Play a test note', small: 'middle C', action: () => testNote(t.id), disabled: !loaded },
       { label: 'Keyboard and channel…', small: t.input || t.input_channel ? `${t.input ?? 'all'}${t.input_channel ? `, ch ${t.input_channel}` : ''}` : 'all', action: () => openInput(t) },
-      { label: 'Remove instrument', danger: true, action: () => run(`instrument.clear #${t.id}`) },
+      { label: 'Remove instrument', danger: true, action: () => run(`instrument.clear #${t.id}`).then(sayLost) },
     )
   }
   return items
@@ -249,7 +272,7 @@ export async function openInstrumentPicker(t: Track) {
     const f = filter.toLowerCase()
     const rows = listing.plugins.filter((p) => !f || p.name.toLowerCase().includes(f) || p.vendor.toLowerCase().includes(f))
     list.innerHTML = rows.length
-      ? rows.map((p) => `<button data-id="${esc(p.class_id)}" title="${esc(p.path)}"><span class="pi">${p.instrument ? icon.keys : icon.plug}</span><span><b>${esc(p.name)}</b><small>${esc(p.vendor)}${p.version ? ` · ${esc(p.version)}` : ''}${p.instrument ? '' : ` · ${esc(p.category || 'not an instrument')}`}</small></span></button>`).join('')
+      ? rows.map((p) => `<button data-id="${esc(p.class_id)}" title="${esc(p.path + (p.also?.length ? `\nAlso found at ${p.also.join(', ')}` : ''))}"><span class="pi">${p.instrument ? icon.keys : icon.plug}</span><span><b>${esc(p.name)}</b><small>${esc(p.vendor)}${p.version ? ` · ${esc(p.version)}` : ''}${p.instrument ? '' : ` · ${esc(p.category || 'not an instrument')}`}</small></span></button>`).join('')
       : `<div class="sub">${listing.plugins.length ? 'Nothing matches.' : 'No instrument plugins were found on this PC.'}</div>`
     const looked = listing.folders.map((x) => `${x.folder}${x.exists ? '' : ' (not there)'}`).join('; ')
     note.innerHTML = `Looked in: ${esc(looked || 'nowhere yet')}.`
@@ -261,7 +284,12 @@ export async function openInstrumentPicker(t: Track) {
   }
   const working = (text: string) => { list.innerHTML = `<div class="sub">${esc(text)}</div>` }
   const load = async (line = `plugin.list${all ? ' --all' : ''}`) => {
-    const [r] = await run(line, { quiet: true })
+    // A first scan of many plugins takes minutes: say how far it is, or it looks as if it hangs.
+    const progress = /^plugin\.(scan|folder)/.test(line) ? window.setInterval(async () => {
+      const at = (await ask('plugin.list').catch(() => undefined))?.data?.asking
+      if (at && still() && !listing) working(`Asking each plugin what it is: ${at.n} of ${at.of}, ${at.name}`)
+    }, 700) : 0
+    const [r] = await run(line, { quiet: true }).finally(() => clearInterval(progress))
     if (!still()) return
     if (!r?.ok) return working(r?.message ?? 'The plugins could not be listed.')
     // A scan answers with instruments only; ask again when everything is wanted.
@@ -271,13 +299,14 @@ export async function openInstrumentPicker(t: Track) {
     unpressed(draw)
   }
   /** What was missing or broken may be there now: load it on the tracks that wait for it, unless
-   *  another project was asked for while the first one loaded. */
+   *  another project was asked for while the first one loaded. Not one that was left out for taking
+   *  Crucible down: that takes "Try to load it again" (until 2026-12-28 this did, and down it went). */
   const again = async () => {
     const project = projectNo
     for (const x of state.project.tracks) {
       if (project !== projectNo) return
-      const s = inst.byTrack.get(x.id)?.state, id = x.instrument?.class_id
-      if (id && (s === 'missing' || s === 'failed') && known.some((p) => p.class_id.toLowerCase() === id.toLowerCase())) await run(`instrument.set #${x.id} ${id}`, { quiet: true })
+      const s = inst.byTrack.get(x.id), id = x.instrument?.class_id
+      if (id && s && (s.state === 'missing' || s.state === 'failed') && !s.left_out && known.some((p) => p.class_id.toLowerCase() === id.toLowerCase())) await run(`instrument.set #${x.id} ${id}`, { quiet: true })
     }
   }
   const choose = async (p: Plugin) => {

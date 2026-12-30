@@ -58,6 +58,19 @@ pub fn data_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("Crucible"))
 }
 
+/// Where programs put what may be cleared away at any time: a file dragged out of an archive or a mail
+/// is there, and gone a little later. Tests keep all their files in the real one, so they say which
+/// folder counts as it.
+pub fn temp_dir() -> PathBuf {
+    std::env::var_os("CRUCIBLE_TEMP_DIR").filter(|d| !d.is_empty()).map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// A moment given in seconds since 1970, as this computer's clock showed it: "2026-12-28 14:03".
+pub fn local_time(unix: u64) -> String {
+    let utc = i64::try_from(unix).ok().and_then(|s| chrono::DateTime::from_timestamp(s, 0));
+    utc.map_or_else(|| "?".into(), |t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+}
+
 /// The folders a log can be in, in the order they are tried:
 /// 1. the program's own folder (a build, or any copy in a folder that can be written);
 /// 2. `logs` in it, then `logs` beside it: installed under Program Files the program cannot
@@ -97,6 +110,7 @@ pub fn start(program: &str, label: &str) -> Option<PathBuf> {
 
     write_header(program, label, path.as_deref());
     install_panic_hook();
+    platform::no_error_boxes(false);
     platform::install_crash_handler(crash_file, path.as_ref().map(|p| p.with_extension("dmp")));
     if log::set_logger(&BRIDGE).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
@@ -113,6 +127,7 @@ pub fn start(program: &str, label: &str) -> Option<PathBuf> {
 /// For short-lived helper processes, such as the plugin probe: no log file, but a native
 /// crash is described on stderr, where the parent process collects it.
 pub fn start_child() {
+    platform::no_error_boxes(true);
     platform::install_crash_handler(None, None);
 }
 
@@ -289,20 +304,40 @@ fn open_log_file(program: &str) -> Result<(File, PathBuf), String> {
             continue;
         }
         let _ = std::fs::remove_file(&probe);
-        for ext in ["log", "dmp"] {
-            let (now, before) = (dir.join(format!("{name}.{ext}")), dir.join(format!("{name}.previous.{ext}")));
-            if now.metadata().is_ok_and(|m| m.len() > 0) {
-                let _ = std::fs::remove_file(&before);
-                let _ = std::fs::rename(&now, &before);
-            }
-        }
-        let path = dir.join(format!("{name}.log"));
-        match File::create(&path) {
-            Ok(f) => return Ok((f, path)),
-            Err(e) => refused.push(format!("{}: {e}", path.display())),
+        match open_log_in(&dir, &name) {
+            Ok(opened) => return Ok(opened),
+            Err(e) => refused.push(e),
         }
     }
     Err(if refused.is_empty() { "this system has no folder for it".to_string() } else { refused.join("; ") })
+}
+
+/// `<name>.log` in this folder; or, while another Crucible that runs has that one, `<name>-2.log` and so
+/// on, each with a `.previous` of its own. (Until 2026-12-28 the third start deleted the log of the first,
+/// which hung, and that was why somebody started it again.)
+pub(crate) fn open_log_in(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
+    let mut refused = String::new();
+    for n in 1..10 {
+        let name = if n == 1 { name.to_string() } else { format!("{name}-{n}") };
+        let (path, before) = (dir.join(format!("{name}.log")), dir.join(format!("{name}.previous.log")));
+        // Refused while a program writes into it (`platform::create_log`).
+        let free = match path.metadata().map(|m| m.len()) {
+            Err(_) => Ok(()),
+            Ok(0) => std::fs::remove_file(&path),
+            Ok(_) => std::fs::rename(&path, &before),
+        };
+        match free.and_then(|()| platform::create_log(&path)) {
+            Ok(f) => {
+                let dump = path.with_extension("dmp");
+                if dump.metadata().is_ok_and(|m| m.len() > 0) {
+                    let _ = std::fs::rename(&dump, before.with_extension("dmp"));
+                }
+                return Ok((f, path));
+            }
+            Err(e) => refused = format!("{}: {e}", path.display()),
+        }
+    }
+    Err(refused)
 }
 
 fn write_header(program: &str, label: &str, path: Option<&Path>) {
@@ -325,7 +360,11 @@ fn write_header(program: &str, label: &str, path: Option<&Path>) {
             .unwrap_or_else(|| "?".into());
         h.push(format!("exe      : {} ({size}, modified {modified})", exe.display()));
     }
-    let args: Vec<String> = std::env::args().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a }).collect();
+    if crate::as_administrator() {
+        h.push("rights   : administrator (Windows lets no file be dragged in from Explorer, and hides mapped drives)".into());
+    }
+    // Lossy: a file's name can hold what is no text at all, and `args` panics on it.
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a }).collect();
     h.push(format!("command  : {}", args.join(" ")));
     h.push(format!("folder   : {}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| "?".into())));
     let now = chrono::Local::now();

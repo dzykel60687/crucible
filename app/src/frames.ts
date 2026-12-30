@@ -16,14 +16,37 @@ function store() {
   try { localStorage.setItem(KEY, JSON.stringify(saved)) } catch { /* private mode: still applied */ }
 }
 
+/** The tallest the top bar is made. It went to twice its size until 2026-12-28: at that it did not
+ *  fit a full HD screen, and was remembered. */
+const TALLEST = 1.4
+
+/** Give the top bar the size asked for, or the largest that fits the window: until 2026-12-28 the
+ *  project's name was squeezed to nothing and the Settings button lay outside. First a bar made
+ *  taller gives that up; then the output's name goes (`data-tight`, style.css), its light and its
+ *  tooltip stay; then all of it gets smaller. */
+export function fitTop() {
+  const top = document.getElementById('topbar')!
+  if (saved.hideTop) return
+  const fits = (zoom: number, tight: number) => {
+    root.style.setProperty('--top-zoom', zoom.toFixed(3))
+    top.dataset.tight = String(tight)
+    return top.scrollWidth <= top.clientWidth
+  }
+  const want = saved.top ?? 1
+  for (let z = want; z > 1; z -= 0.05) if (fits(z, 0)) return
+  const plain = Math.min(1, want)
+  if (fits(plain, 0) || fits(plain, 1)) return
+  for (let z = plain; z >= 0.6; z -= 0.05) if (fits(z, 2)) return
+}
+
 /** Put the remembered sizes on the page. */
 function apply() {
   const set = (name: string, v: string | null) => (v === null ? root.style.removeProperty(name) : root.style.setProperty(name, v))
-  set('--top-zoom', saved.top ? String(saved.top) : null)
   set('--header-w', saved.side ? `${saved.side}px` : null)
   set('--panel-h', saved.panel ? `${saved.panel}px` : null)
   root.classList.toggle('hide-top', !!saved.hideTop)
   root.classList.toggle('hide-side', !!saved.hideSide)
+  fitTop()
 }
 
 /** Forget every hand-made size: a new layout starts from its own (`applyLayout`). */
@@ -55,15 +78,20 @@ function grip(parent: HTMLElement, cls: string, title: string): HTMLElement {
 /** Put the grips on the frames and the remembered sizes on the page. Once, at start. */
 export function setUpFrames() {
   try { saved = JSON.parse(localStorage.getItem(KEY) ?? '{}') ?? {} } catch { saved = {} }
+  if ((saved.top ?? 1) > TALLEST) { delete saved.top; store() } // from before there was that limit
   apply()
+  addEventListener('resize', fitTop)
+  void document.fonts.ready.then(fitTop) // the names have their real width only now
 
   // The top bar: its height, and everything in it scaled with it, so a taller bar is bigger to hit.
   const top = document.getElementById('topbar')!
   const tg = grip(top, 'grip-top', 'Drag to make the top bar bigger or smaller. Double-click to hide it.')
   tg.onpointerdown = (e) => {
     if (saved.hideTop) return follow(e, () => {}, () => { saved.hideTop = false; store(); apply(); changed() })
-    const z0 = saved.top ?? 1, h0 = top.getBoundingClientRect().height
-    follow(e, (_, dy) => { saved.top = +Math.max(0.6, Math.min(2, (z0 * (h0 + dy)) / h0)).toFixed(3); apply() }, (moved) => { if (moved) { store(); changed() } })
+    const h0 = top.getBoundingClientRect().height, z0 = Number(root.style.getPropertyValue('--top-zoom')) || 1, was = saved.top
+    // Near its own size it is that size: it was hard to find back.
+    const at = (z: number) => (Math.abs(z - 1) < 0.05 ? undefined : +Math.max(0.6, Math.min(TALLEST, z)).toFixed(3))
+    follow(e, (_, dy) => { saved.top = dy ? at((z0 * (h0 + dy)) / h0) : was; apply() }, (moved) => { if (moved) { store(); changed() } })
   }
   tg.ondblclick = () => { if (!saved.hideTop) { saved.hideTop = true; store(); apply(); changed() } }
 

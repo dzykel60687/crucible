@@ -2,23 +2,41 @@
 import { followPointer } from './drag'
 import { pickUp, tp } from './transport'
 import { clipPeaks, levelAt } from './wave'
+import { piano } from './piano'
 import { icon } from './icons'
 import { effectMenu, fxLabel, openEffectEditor, openEffectPicker } from './effects'
-import { bpb, changed, clip, dbToPos, dragNumber, esc, faderDrag, fmtDb, fmtPan, inlineEdit, liveDrag, onProject, run, state, toggleMute, toggleSolo, ui, type Tab } from './store'
+import { bpb, changed, dbToPos, dragNumber, eachOf, esc, faderDrag, fmtDb, fmtPan, focus, inlineEdit, liveDrag, run, state, toggleMute, toggleSolo, track, ui, type Tab } from './store'
+import { mutedTag } from './takes'
 import { trackColor } from './timeline'
-import { beats, PPQ, q, type Clip, type Track } from './engine'
+import { beats, PPQ, q, type Track } from './engine'
+import { beginningWith } from './commands'
 
 const body = document.getElementById('panel-body')!
 const tabsEl = document.getElementById('panel-tabs')!
 const panelEl = document.getElementById('panel')!
 let shownTab: Tab | null = null
-const accent = () => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()
-let commandNames: string[] = []
-export const setCommandNames = (n: string[]) => (commandNames = n)
+
+/** Put the open editor's playhead where the song is. Each frame while it plays: until 2026-12-28 the
+ *  line in the piano roll and the clip editor stood still until something else redrew them. A line of
+ *  its own over the canvas, so no note is drawn again for it. */
+export let movePlayhead = () => {}
+/** `at`: its place in pixels, or null when the song is not in this clip. */
+export function playheadIn(view: HTMLElement, at: () => number | null) {
+  const line = view.querySelector<HTMLElement>('.ph')!
+  let shown = ''
+  movePlayhead = () => {
+    const x = at(), to = x === null ? 'none' : `translateX(${x.toFixed(1)}px)`
+    if (to === shown) return
+    shown = to
+    line.hidden = x === null
+    if (x !== null) line.style.transform = to
+  }
+}
 
 const TABS: [Tab, string][] = [['mixer', 'Mixer'], ['piano', 'Piano roll'], ['clip', 'Clip editor'], ['console', 'Console']]
 
 export function selectTab(t: Tab) {
+  if (t === 'piano') focus('piano') // opened to work in it: Del means its notes, not the clip that was double-clicked
   if (ui.tab === t && ui.panelOpen) { renderPanel(); return }
   ui.tab = t
   ui.panelOpen = true
@@ -33,8 +51,8 @@ export function renderTabs() {
     + `<span class="spacer"></span><span class="hint">${hint()}</span><button class="btn icon collapse" title="Show or hide the panel (B)">${icon.chevron}</button>`
   tabsEl.querySelectorAll<HTMLButtonElement>('.tab').forEach((b) => (b.onclick = () => {
     const t = b.dataset.tab as Tab
-    if (ui.tab === t && ui.panelOpen) ui.panelOpen = false
-    else { ui.tab = t; ui.panelOpen = true }
+    if (ui.tab !== t || !ui.panelOpen) return selectTab(t)
+    ui.panelOpen = false
     changed()
   }))
   tabsEl.querySelector<HTMLButtonElement>('.collapse')!.onclick = () => { ui.panelOpen = !ui.panelOpen; changed() }
@@ -44,7 +62,7 @@ export function renderTabs() {
 function hint() {
   switch (ui.tab) {
     case 'mixer': return 'Volume and pan: drag · double-click resets · Shift for fine'
-    case 'piano': return 'Draw tool adds notes · double-click a note deletes it · Del removes the selected one'
+    case 'piano': return 'Drag empty space: select · double-click: add or delete a note · Ctrl+wheel: zoom · Shift+wheel: through time'
     case 'clip': return 'Clip gain is applied before the effects · drag the value'
     case 'console': return 'Every button above is one of these commands'
   }
@@ -54,42 +72,38 @@ export function renderPanel() {
   if (!ui.panelOpen) { shownTab = null; return }
   const enter = shownTab !== ui.tab
   shownTab = ui.tab
+  movePlayhead = () => {}
   // The console is never rebuilt while it is open: new lines are added to it, so a half-typed
   // command, a selection and the place scrolled to all stay.
   if (ui.tab === 'console' && !enter) return consoleLines()
-  // The mixer is, on every change: put back how far it and its effect lists were scrolled.
-  const scrolled = enter ? [] : [...body.querySelectorAll('.mixer, .inserts')].map((e) => [e.scrollLeft, e.scrollTop])
+  if (ui.tab === 'mixer' && !enter) return mixer()
+  if (ui.tab === 'piano' && !enter) return piano()
   const view = document.createElement('div')
   view.className = 'panel-view' + (enter ? ' enter' : '')
   body.replaceChildren(view)
-  if (ui.tab === 'mixer') mixer(view)
+  if (ui.tab === 'mixer') { view.appendChild(strips); strips.scrollLeft = scrolledTo; mixer() }
   else if (ui.tab === 'piano') piano(view)
   else if (ui.tab === 'clip') clipEditor(view)
   else consoleView(view)
-  if (scrolled.length) view.querySelectorAll('.mixer, .inserts').forEach((e, i) => { if (scrolled[i]) [e.scrollLeft, e.scrollTop] = scrolled[i] })
 }
 
 // ------------------------------------------------------------------ mixer
 const meterCanvases = new Map<number, HTMLCanvasElement>()
+/** The mixer's strips stand from one change to the next, also while another tab is open. */
+const strips = document.createElement('div')
+strips.className = 'mixer'
+let scrolledTo = 0
+strips.onscroll = () => { if (strips.isConnected) { scrolledTo = strips.scrollLeft; drawMeters() } }
 
-function mixer(view: HTMLElement) {
-  meterCanvases.clear()
-  const wrap = document.createElement('div')
-  wrap.className = 'mixer'
-  for (const t of state.project.tracks) wrap.appendChild(strip(t))
-  wrap.appendChild(strip(null))
-  view.appendChild(wrap)
+function mixer() {
+  eachOf<Track | null>(strips, [...state.project.tracks, null], (t) => t?.id ?? 0, (t) => (t?.id === ui.selTrack) + stripHtml(t) + JSON.stringify(t ?? state.project.master_gain_db), strip)
+  for (const id of meterCanvases.keys()) if (id && !track(id)) meterCanvases.delete(id)
   drawMeters()
 }
 
-function strip(t: Track | null): HTMLElement {
-  const id = t?.id ?? 0
-  const gain = t ? t.gain_db : state.project.master_gain_db
-  const el = document.createElement('div')
-  el.className = 'strip' + (t ? '' : ' master') + (t && t.id === ui.selTrack ? ' sel' : '')
-  el.style.setProperty('--c', t ? trackColor(t.id) : 'var(--accent)')
-  const effects = t?.effects ?? []
-  el.innerHTML = `
+function stripHtml(t: Track | null): string {
+  const gain = t ? t.gain_db : state.project.master_gain_db, effects = t?.effects ?? []
+  return `
     <div class="sname"><i></i><span>${esc(t ? t.name : 'Master')}</span></div>
     <div class="inserts">
       ${effects.map((f, i) => `<button class="insert filled ${f.bypass ? 'off' : ''}" data-fx="${i + 1}" title="${esc(fxLabel(f))}${f.bypass ? ' (bypassed)' : ''}: click to edit, right-click for more">${esc(fxLabel(f))}</button>`).join('')}
@@ -101,7 +115,19 @@ function strip(t: Track | null): HTMLElement {
       <canvas class="meter"></canvas>
     </div>
     <div class="db">${fmtDb(gain)} dB</div>
-    <div class="ms">${t ? `<button class="tbtn m ${t.mute ? 'on' : ''}" title="Mute">M</button><button class="tbtn s ${t.solo ? 'on' : ''}" title="Solo">S</button>` : '<span class="tbtn" style="visibility:hidden"></span>'}</div>`
+    <div class="ms">${t ? `<button class="tbtn m ${t.mute ? 'on' : ''}" title="Mute" aria-pressed="${t.mute}">M</button><button class="tbtn s ${t.solo ? 'on' : ''}" title="Solo" aria-pressed="${t.solo}">S</button>` : '<span class="tbtn" style="visibility:hidden"></span>'}</div>`
+}
+
+function strip(t: Track | null, was?: HTMLElement): HTMLElement {
+  const id = t?.id ?? 0
+  const gain = t ? t.gain_db : state.project.master_gain_db
+  const el = document.createElement('div')
+  el.className = 'strip' + (t ? '' : ' master') + (t && t.id === ui.selTrack ? ' sel' : '')
+  el.style.setProperty('--c', t ? trackColor(t.id) : 'var(--accent)')
+  el.innerHTML = stripHtml(t)
+  // Its list of effects stays where it was scrolled to, once it is on the page.
+  const down = was?.querySelector('.inserts')?.scrollTop
+  if (down) queueMicrotask(() => { el.querySelector('.inserts')!.scrollTop = down })
   el.onclick = () => { if (t && ui.selTrack !== t.id) { ui.selTrack = t.id; changed() } }
   meterCanvases.set(id, el.querySelector('canvas')!)
 
@@ -172,11 +198,14 @@ function meterGradient(c: CanvasRenderingContext2D, h: number): CanvasGradient {
   return g
 }
 
-/** Draw every visible meter. Called each frame only while something moves. */
+/** Draw every meter in view. Called each frame only while something moves. */
 export function drawMeters() {
+  if (!strips.isConnected) return
+  const from = strips.scrollLeft, to = from + strips.clientWidth, dpr = devicePixelRatio || 1
   for (const [id, cv] of meterCanvases) {
-    if (!cv.isConnected) continue
-    const w = cv.clientWidth, h = cv.clientHeight, dpr = devicePixelRatio || 1
+    const x = cv.closest<HTMLElement>('.strip')!.offsetLeft
+    if (x > to || x + 200 < from) continue
+    const w = cv.clientWidth, h = cv.clientHeight
     if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr) }
     const c = cv.getContext('2d')!
     c.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -194,225 +223,6 @@ export function drawMeters() {
   }
 }
 
-// ------------------------------------------------------------------ piano roll
-// Notes are engine data. Gestures preview locally and send one note command on release.
-//   click note: select · drag: move (pitch and time, snaps) · drag its right end: resize
-//   double-click note: delete · Draw tool: click empty space to add · velocity lane: drag a stem
-let pianoTool: 'select' | 'draw' = 'select'
-let pianoGrid = 0.25
-/** Selected note, by content-relative start tick and pitch (indices change after every command). */
-let selNote: { clip: number; pitch: number; start: number } | null = null
-/** Highest pitch shown in each clip's piano roll, once the wheel has scrolled it. */
-const pitchTop = new Map<number, number>()
-onProject(() => { selNote = null; pitchTop.clear() })
-const GRIDS: [string, number][] = [['1/16', 0.25], ['1/8', 0.5], ['1/4', 1], ['Off', 0]]
-
-function midiClip(): Clip | undefined {
-  const sel = state.project.clips.find((c) => c.id === ui.selClip && c.content.kind === 'midi')
-  return sel ?? state.project.clips.find((c) => c.track === ui.selTrack && c.content.kind === 'midi')
-}
-
-/** Delete the selected note, if the piano roll has one. Returns whether it did. */
-export function deleteSelectedNote(): boolean {
-  const c = selNote && clip(selNote.clip)
-  if (!c || !selNote) return false
-  const s = selNote
-  selNote = null
-  run(`note.remove #${c.id} ${s.pitch} ${beats(s.start - c.offset)}`)
-  return true
-}
-
-const sm = (svg: string) => svg.replace('<svg', '<svg width="16" height="16"')
-
-function piano(view: HTMLElement) {
-  const c = midiClip()
-  const notes = c?.content.kind === 'midi' ? c.content.notes : []
-  view.innerHTML = `<div class="editor">
-    <div class="toolbar">
-      <span class="title">${c ? esc(c.name) : 'Piano roll'}</span>
-      <div class="seg"><button data-t="select" class="${pianoTool === 'select' ? 'on' : ''}" title="Select and move (V)">${sm(icon.pointer)}</button><button data-t="draw" class="${pianoTool === 'draw' ? 'on' : ''}" title="Draw notes (D)">${sm(icon.pencil)}</button></div>
-      <div class="seg" data-grid>${GRIDS.map(([l, g]) => `<button data-g="${g}" class="${g === pianoGrid ? 'on' : ''}">${l}</button>`).join('')}</div>
-      <button class="btn solid quant" ${c ? '' : 'disabled'}>Quantize</button>
-      <span class="muted">${c ? `${notes.length} notes · ${+(c.length / PPQ / bpb()).toFixed(2)} bars · drag to move, drag the end to resize, double-click to delete, wheel scrolls pitch` : ''}</span>
-    </div>
-    ${c ? '<canvas tabindex="0"></canvas>' : '<div class="empty-note">No MIDI clip selected.<br>Double-click a MIDI clip in the timeline, or double-click empty space on a track with an instrument to make one.</div>'}
-  </div>`
-  view.querySelectorAll<HTMLButtonElement>('[data-t]').forEach((b) => (b.onclick = () => { pianoTool = b.dataset.t as typeof pianoTool; renderPanel() }))
-  view.querySelectorAll<HTMLButtonElement>('[data-g]').forEach((b) => (b.onclick = () => { pianoGrid = +b.dataset.g!; renderPanel() }))
-  if (!c) return
-  view.querySelector<HTMLButtonElement>('.quant')!.onclick = () => run(`clip.quantize #${c.id} --grid ${pianoGrid || 0.25}`)
-  const cv = view.querySelector('canvas')!
-  const KEYS = 52, RUL = 22, VEL = 54
-  const off = c.offset, len = c.length
-  const visible = notes.filter((n) => n.start + n.length > off && n.start < off + len)
-  // Pitch window: as many rows as fit at --piano-row or taller, centred on the notes until the
-  // wheel scrolls it. Squeezing every note in made rows 4 px tall on a laptop, too small to hit.
-  let nLo = 127, nHi = 0
-  for (const n of visible) { nLo = Math.min(nLo, n.pitch); nHi = Math.max(nHi, n.pitch) }
-  const centre = visible.length ? (nLo + nHi) / 2 : 60
-  const minRow = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--piano-row')) || 11
-  let lo = 0, hi = 127
-  const font = getComputedStyle(document.documentElement).getPropertyValue('--mono').trim()
-  const g = () => {
-    const w = cv.clientWidth, h = cv.clientHeight
-    const rows = Math.max(1, Math.min(128, Math.floor((h - RUL - VEL) / minRow)))
-    hi = Math.max(rows - 1, Math.min(127, pitchTop.get(c.id) ?? Math.round(centre + rows / 2)))
-    lo = hi - rows + 1
-    return { w, h, rowH: (h - RUL - VEL) / rows, ppb: (w - KEYS) / (len / PPQ) }
-  }
-  cv.addEventListener('wheel', (e) => {
-    e.preventDefault()
-    g()
-    pitchTop.set(c.id, hi - Math.sign(e.deltaY) * 3) // three semitones a notch; g() clamps
-    drawRoll()
-  }, { passive: false })
-  const snapB = (b: number, free: boolean) => (free || !pianoGrid ? Math.round(b * 64) / 64 : Math.round(b / pianoGrid) * pianoGrid)
-  // live preview of a drag: which note, and where it would go
-  let preview: { pitch: number; start: number; length: number; velocity: number } | null = null
-  let previewOf: { pitch: number; start: number } | null = null
-
-  const drawRoll = () => {
-    const { w, h, rowH, ppb } = g(), dpr = devicePixelRatio || 1
-    if (!w || !h) return
-    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr)
-    const k = cv.getContext('2d')!
-    k.setTransform(dpr, 0, 0, dpr, 0, 0)
-    k.fillStyle = '#0e1014'; k.fillRect(0, 0, w, h)
-    const col = trackColor(c.track)
-    k.font = `10px ${font}`; k.textBaseline = 'middle'
-    for (let p = lo; p <= hi; p++) {
-      const y = RUL + (hi - p) * rowH, black = [1, 3, 6, 8, 10].includes(p % 12)
-      k.fillStyle = black ? '#12151b' : '#161920'; k.fillRect(KEYS, y, w - KEYS, rowH)
-      k.fillStyle = black ? '#1b1f27' : '#d9dce3'; k.fillRect(0, y, KEYS - 2, rowH - 0.5)
-      if (p % 12 === 0) { k.fillStyle = '#5a6172'; k.fillText(`C${p / 12 - 1}`, KEYS - 26, y + rowH / 2) }
-    }
-    const per = bpb()
-    for (let s = 0; s <= (len / PPQ) * 4; s++) {
-      const xx = KEYS + (s / 4) * ppb
-      k.fillStyle = s % (per * 4) === 0 ? '#343b4a' : s % 4 === 0 ? '#262b36' : '#1c2029'
-      k.fillRect(Math.round(xx), RUL, 1, h - RUL)
-      if (s % (per * 4) === 0) { k.fillStyle = '#a1a8b6'; k.fillText(String(Math.floor((c.start / PPQ + s / 4) / per) + 1), xx + 4, RUL / 2) }
-    }
-    k.fillStyle = '#14171d'; k.fillRect(KEYS, h - VEL, w - KEYS, VEL)
-    k.fillStyle = '#262b36'; k.fillRect(KEYS, h - VEL, w - KEYS, 1); k.fillRect(0, RUL - 1, w, 1)
-    const drawNote = (n: { pitch: number; start: number; length: number; velocity: number }, sel: boolean, ghost: boolean) => {
-      const xx = KEYS + ((n.start - off) / PPQ) * ppb, y = RUL + (hi - n.pitch) * rowH, nw = Math.max(3, (n.length / PPQ) * ppb - 1)
-      k.globalAlpha = ghost ? 0.3 : 0.45 + 0.55 * n.velocity / 127
-      k.fillStyle = sel ? '#e7e9ee' : col
-      k.beginPath(); k.roundRect(xx, y + 1, nw, Math.max(2, rowH - 2), 2); k.fill()
-      k.globalAlpha = ghost ? 0.3 : 1
-      const vh = (n.velocity / 127) * (VEL - 10)
-      k.fillRect(xx, h - 4 - vh, 2, vh); k.fillRect(xx - 2, h - 4 - vh, 6, 2)
-      k.globalAlpha = 1
-    }
-    for (const n of visible) {
-      const isSel = !!selNote && selNote.clip === c.id && selNote.pitch === n.pitch && selNote.start === n.start
-      const isPrev = !!previewOf && previewOf.pitch === n.pitch && previewOf.start === n.start
-      drawNote(n, isSel && !preview, isPrev && !!preview)
-    }
-    if (preview) drawNote(preview, true, false)
-    const ph = tp.pos - c.start / PPQ
-    if (ph >= 0 && ph <= len / PPQ) { k.fillStyle = accent(); k.fillRect(KEYS + ph * ppb, 0, 1.5, h - VEL) }
-  }
-  new ResizeObserver(drawRoll).observe(cv)
-
-  const noteAt = (px: number, py: number) => {
-    const { rowH, ppb } = g()
-    const tick = off + ((px - KEYS) / ppb) * PPQ, pitch = hi - Math.floor((py - RUL) / rowH)
-    for (let i = visible.length - 1; i >= 0; i--) {
-      const n = visible[i]
-      if (n.pitch !== pitch || tick < n.start || tick >= n.start + n.length) continue
-      const endPx = KEYS + ((n.start + n.length - off) / PPQ) * ppb
-      return { n, edge: endPx - px <= 6 && (n.length / PPQ) * ppb > 12 }
-    }
-    return null
-  }
-  const rel = (t: number) => beats(t - off) // content tick -> beats from clip start
-
-  cv.addEventListener('pointerdown', (e) => {
-    ui.focus = 'piano'
-    if (e.button !== 0 || e.offsetX < KEYS) return
-    const { h, rowH, ppb } = g(), box = cv.getBoundingClientRect()
-    // velocity lane: drag the nearest stem
-    if (e.offsetY > h - VEL) {
-      const tick = off + ((e.offsetX - KEYS) / ppb) * PPQ
-      const n = visible.reduce<typeof visible[0] | null>((best, x) => (Math.abs(x.start - tick) < Math.abs((best?.start ?? Infinity) - tick) ? x : best), null)
-      if (!n || Math.abs(((n.start - tick) / PPQ) * ppb) > 8) return
-      selNote = { clip: c.id, pitch: n.pitch, start: n.start }
-      previewOf = { pitch: n.pitch, start: n.start }
-      const setV = (py: number) => { preview = { ...n, velocity: Math.max(1, Math.min(127, Math.round(((h - 4 - py) / (VEL - 10)) * 127))) }; drawRoll() }
-      setV(e.offsetY)
-      followPointer(e, {
-        move: (m) => setV(m.clientY - box.top),
-        end: (kept) => {
-          const v = preview?.velocity
-          preview = previewOf = null
-          if (kept && v && v !== n.velocity) run(`note.edit #${c.id} ${n.pitch} ${rel(n.start)} --velocity ${v}`)
-          else drawRoll()
-        },
-      })
-      return
-    }
-    if (e.offsetY < RUL) return
-    const hitN = noteAt(e.offsetX, e.offsetY)
-    if (!hitN) {
-      selNote = null
-      if (pianoTool === 'draw') {
-        // The cell under the pointer, not the nearest line: a click in a cell's right half used to
-        // put the note into the next one, or past the clip's end.
-        const raw = (e.offsetX - KEYS) / ppb, pitch = hi - Math.floor((e.offsetY - RUL) / rowH)
-        const b = e.altKey || !pianoGrid ? snapB(raw, true) : Math.floor(raw / pianoGrid) * pianoGrid
-        const start = off + Math.round(Math.max(0, Math.min(b, len / PPQ - 1 / 64)) * PPQ)
-        selNote = { clip: c.id, pitch, start }
-        if (notes.some((n) => n.pitch === pitch && n.start === start)) drawRoll()
-        else run(`note.add #${c.id} ${pitch} ${beats(start - off)} ${pianoGrid || 0.25}`)
-      } else drawRoll()
-      return
-    }
-    const n = hitN.n
-    selNote = { clip: c.id, pitch: n.pitch, start: n.start }
-    previewOf = { pitch: n.pitch, start: n.start }
-    const x0 = e.offsetX, y0 = e.offsetY
-    let moved = false
-    const move = (m: PointerEvent) => {
-      const dx = m.clientX - box.left - x0, dy = m.clientY - box.top - y0
-      if (!moved && Math.hypot(dx, dy) < 3) return
-      moved = true
-      if (hitN.edge) {
-        const end = snapB((n.start + n.length - off) / PPQ + dx / ppb, m.altKey)
-        preview = { ...n, length: Math.max(PPQ / 64, Math.round((end - (n.start - off) / PPQ) * PPQ)) }
-      } else {
-        const s = snapB((n.start - off) / PPQ + dx / ppb, m.altKey)
-        const dp = -Math.round(dy / rowH)
-        preview = { ...n, start: off + Math.max(-off, Math.round(s * PPQ)), pitch: Math.max(0, Math.min(127, n.pitch + dp)) }
-      }
-      drawRoll()
-    }
-    const end = (kept: boolean) => {
-      const p = preview
-      preview = previewOf = null
-      if (!kept || !moved || !p) { drawRoll(); return }
-      const args: string[] = []
-      if (p.pitch !== n.pitch) args.push(`--to-pitch ${p.pitch}`)
-      if (p.start !== n.start) args.push(`--to-start ${rel(p.start)}`)
-      if (p.length !== n.length) args.push(`--length ${beats(p.length)}`)
-      if (!args.length) { drawRoll(); return }
-      selNote = { clip: c.id, pitch: p.pitch, start: p.start }
-      run(`note.edit #${c.id} ${n.pitch} ${rel(n.start)} ${args.join(' ')}`)
-    }
-    followPointer(e, { move, end })
-  })
-  cv.addEventListener('dblclick', (e) => {
-    const hitN = noteAt(e.offsetX, e.offsetY)
-    if (hitN) { selNote = null; run(`note.remove #${c.id} ${hitN.n.pitch} ${rel(hitN.n.start)}`) }
-  })
-  cv.addEventListener('pointermove', (e) => {
-    if (e.buttons) return
-    const hn = e.offsetX >= KEYS && e.offsetY >= RUL ? noteAt(e.offsetX, e.offsetY) : null
-    cv.style.cursor = hn?.edge ? 'var(--cur-x)' : hn ? 'grab' : pianoTool === 'draw' && e.offsetX >= KEYS && e.offsetY >= RUL ? 'crosshair' : 'default'
-  })
-}
-
 // ------------------------------------------------------------------ clip editor
 /** A clip was deleted here: show none until one is chosen. The next one on the track used to take
  *  its place, so a second click on Delete took that away too. */
@@ -425,10 +235,10 @@ function clipEditor(view: HTMLElement) {
   const pos = (t: number) => { const b = t / PPQ; return `${Math.floor(b / per) + 1}.${Math.floor(b % per) + 1}.${Math.floor((b % 1) * 4) + 1}` }
   const src = c?.content.kind === 'audio' ? c.content : null
   view.innerHTML = `<div class="editor">
-    <div class="toolbar"><span class="title">${c ? esc(c.name) : 'Clip editor'}</span>
+    <div class="toolbar"><span class="title">${c ? esc(c.name) : 'Clip editor'}</span>${mutedTag(c)}
       ${c ? `<button class="btn solid" data-split title="Split at the playhead (Ctrl+E)">Split at playhead</button><button class="btn" data-del title="Delete (Del)">Delete</button>` : ''}
       <span class="muted">${src ? (src.frames ? `${esc(src.source)} · ${src.rate / 1000} kHz${src.rate !== state.project.sample_rate ? ` <span class="tag demo" title="The file is kept as it is; its sound is converted while it plays">converted to ${state.project.sample_rate / 1000} kHz</span>` : ''} · ${(src.frames / src.rate).toFixed(2)} s` : `${esc(src.source)} <span class="tag demo">no file</span>`) : ''}</span></div>
-    ${c && src ? `<div class="split"><canvas></canvas><div class="props">
+    ${c && src ? `<div class="split"><div class="lane"><canvas></canvas><i class="ph" hidden></i></div><div class="props">
       <label>Name <span class="val name-edit" title="Click to rename">${esc(c.name)}</span></label>
       <label>Start <span class="val">${pos(c.start)}</span></label>
       <label>Length <span class="val">${+(c.length / PPQ / per).toFixed(3)} bars</span></label>
@@ -467,9 +277,12 @@ function clipEditor(view: HTMLElement) {
     }
     k.fill()
     if (gain > 1) { k.fillStyle = '#ff475733'; k.fillRect(0, 0, w, 10); k.fillRect(0, h - 10, w, 10) }
-    const ph = (tp.pos - c.start / PPQ) / lenB
-    if (ph >= 0 && ph <= 1) { k.fillStyle = accent(); k.fillRect(ph * w, 0, 1.5, h) }
+    movePlayhead()
   }
+  playheadIn(view, () => {
+    const ph = (tp.pos - c.start / PPQ) / (c.length / PPQ)
+    return ph >= 0 && ph <= 1 ? ph * cv.clientWidth : null
+  })
   new ResizeObserver(() => drawWave()).observe(cv)
 }
 
@@ -518,7 +331,7 @@ function consoleView(view: HTMLElement) {
     else if (e.key === 'Tab') {
       e.preventDefault()
       const word = input.value.split(' ')[0]
-      const m = commandNames.filter((n) => n.startsWith(word))
+      const m = beginningWith(word)
       if (m.length === 1) input.value = m[0] + ' '
       else if (m.length > 1) { ui.log.push({ kind: 'help', text: m.join('   ') }); consoleLines(true) }
     }

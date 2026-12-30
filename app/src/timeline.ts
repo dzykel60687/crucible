@@ -15,6 +15,8 @@
 //   double-click clip     open it in the piano roll or clip editor
 //   right-click           context menu
 //   Escape in a drag      take it back (drag.ts)
+// Of clips over each other the selected ones lie on top and muted ones at the bottom (takes.ts `stack`):
+// what is seen is what is clicked.
 //
 // Getting around (2026-11-26, D-043):
 //   wheel                 through the tracks when they do not all fit, through time when they do
@@ -23,14 +25,19 @@
 //   Ctrl + drag on empty space, or middle-button drag anywhere: drag the view itself
 //   the bar along the bottom: drag it through the song
 //   the tab on the ruler at the song's end: drag it right to give the song more room
+//   the band along the ruler's upper edge: the loop (Q31). Drag an end, or the middle; a click goes there
 import { dragging, followPointer } from './drag'
-import { tp } from './transport'
+import { bandPart, drawBand, loopLine, shortest } from './looping'
+import { loopChanged, tp } from './transport'
 import { clipPeaks, levelAt } from './wave'
+import { atOnce, here, stack } from './takes'
 import { beats, ids, PPQ, type Clip } from './engine'
-import { bpb, changed, clip, created, fileName, fmtClock, foresee, grid, isMissing, lastSound, redraw, run, selectClips, songEnd, state, ui } from './store'
+import { bpb, changed, clip, created, fileName, fmtClock, focus, foresee, grid, isMissing, lastSound, redraw, rowOf, run, selectClips, soloed, songEnd, state, ui } from './store'
 
 // Track colours: cool and muted, so the accent and the red record/clip warnings stand out.
 export const COLORS = ['#5aa2ff', '#a78bfa', '#2dd4bf', '#e6b450', '#f47c96', '#7bd88f', '#94a3ff', '#c9a27e']
+/** A muted clip has no colour. */
+const MUTED = '#8a90a0'
 export const trackColor = (id: number) => COLORS[(id - 1) % COLORS.length]
 export const RULER_H = 30
 const EDGE = 7 // px from a clip edge that grabs the edge instead of the body
@@ -42,7 +49,7 @@ export const recordingTracks = { ids: [] as number[] }
 
 export const hooks = {
   openClip: (_c: Clip) => {},
-  clipMenu: (_c: Clip, _at: { x: number; y: number }) => {},
+  clipMenu: (_c: Clip, _at: { x: number; y: number }, _beat: number) => {},
   rangeMenu: (_at: { x: number; y: number }) => {},
   emptyMenu: (_trackId: number | null, _beat: number, _at: { x: number; y: number }) => {},
 }
@@ -63,13 +70,18 @@ function palette() {
 export function refreshPalette() { C = palette(); clampScroll(); changed() }
 export const rowH = () => C.rowH
 
-new ResizeObserver(() => {
+function fit() {
   dpr = window.devicePixelRatio || 1
   W = cv.clientWidth; H = cv.clientHeight
   cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr)
-  clampScroll()
-  draw()
-}).observe(cv)
+}
+new ResizeObserver(() => { fit(); clampScroll(); draw() }).observe(cv)
+// On a monitor with another scale the window keeps its size, so the line above hears nothing, and
+// everything here was blurred until the window was resized (2026-12-28).
+function onScale() {
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { changed(); onScale() }, { once: true })
+}
+onScale()
 
 const x = (beat: number) => beat * ui.pxPerBeat - ui.scrollX
 /** Seconds between the ruler's labels: the first that leaves room for one. */
@@ -81,7 +93,7 @@ const rowAt = (py: number) => Math.floor((py - RULER_H + ui.scrollY) / C.rowH)
 function contentHeight() { return state.project.tracks.length * C.rowH + 64 }
 /** How far the timeline reaches, in beats: a little past the song's end, room to start in, and as
  *  far as the playhead has gone (a take can run on past the end). */
-const spanBeats = () => Math.max(songEnd() * 1.08 + 8, 128, tp.pos + 8)
+const spanBeats = () => Math.max(songEnd() * 1.08 + 8, 128, tp.pos + 8, (state.loop?.end ?? 0) + 8)
 const totalPx = () => Math.max(spanBeats() * ui.pxPerBeat, W)
 const maxScrollX = () => Math.max(0, totalPx() - W)
 /** The furthest zoom out: all of it on screen. */
@@ -120,6 +132,7 @@ type Drag =
   | { kind: 'pan'; x0: number; y0: number; sx: number; sy: number }
   | { kind: 'hbar'; grab: number }
   | { kind: 'end'; beat: number; x0: number; y0: number; started: boolean }
+  | { kind: 'loop'; part: 'start' | 'end' | 'body'; start: number; end: number; grab: number; x0: number; y0: number; started: boolean }
   | { kind: 'range'; id: number; a: number; row0: number; x0: number; y0: number; started: boolean; shift: boolean; ctrl: boolean }
   | { kind: 'fade'; id: number; side: 'in' | 'out'; len: number; x0: number; y0: number; started: boolean }
 let drag: Drag | null = null
@@ -143,6 +156,10 @@ const stripH = (h: number) => (h > 40 ? 16 : Math.round(h / 3))
 let overCount = 0
 /** Clips drawn as missing their file (D-049) in the last drawing, for the GUI test. */
 let missingCount = 0
+/** Clips drawn muted, and those that say how many sound at once, "id:how many", for the GUI test. */
+let mutedCount = 0, signs: string[] = []
+/** Whether a track is soloed, in the drawing under way: then the others are not heard. */
+let anySolo = false
 
 function rr(x0: number, y0: number, w: number, h: number, r: number) {
   ctx.beginPath()
@@ -151,9 +168,13 @@ function rr(x0: number, y0: number, w: number, h: number, r: number) {
 
 // ------------------------------------------------------------------ drawing
 export function draw() {
+  if (dpr !== (window.devicePixelRatio || 1)) fit()
   if (!W) return
   overCount = 0
   missingCount = 0
+  mutedCount = 0
+  signs = []
+  anySolo = soloed()
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   const tracks = state.project.tracks
   const per = bpb()
@@ -192,8 +213,8 @@ export function draw() {
 
   // clips: real ones, with the dragged ones drawn where they would land
   const moving = drag?.kind === 'move' && drag.started ? drag : null
-  for (const c of state.project.clips) {
-    const i = tracks.findIndex((t) => t.id === c.track)
+  for (const c of stack().order) {
+    const i = rowOf(c.track)
     if (i < 0) continue
     const isMoving = moving?.ids.has(c.id) ?? false
     if (isMoving) {
@@ -243,6 +264,8 @@ export function draw() {
 
   if (cv.dataset.overs !== String(overCount)) cv.dataset.overs = String(overCount)
   if (cv.dataset.missing !== String(missingCount)) cv.dataset.missing = String(missingCount)
+  if (cv.dataset.muted !== String(mutedCount)) cv.dataset.muted = String(mutedCount)
+  if (cv.dataset.signs !== signs.join(' ')) cv.dataset.signs = signs.join(' ')
   // How many take notes are drawn, for the GUI test: written only when it changes.
   const takeText = tp.recording ? String([...tp.recording.tracks.values()].reduce((n, v) => n + v.length, 0)) : ''
   if (cv.dataset.take !== takeText) cv.dataset.take = takeText
@@ -290,6 +313,12 @@ export function draw() {
   const ruler = labels.join(' ')
   if (cv.dataset.ruler !== ruler) cv.dataset.ruler = ruler
 
+  // The loop, above the labels: grey when it is off, paler while a take runs and it rests.
+  const lp = state.loop, band = lp && (drag?.kind === 'loop' ? { start: drag.start, end: drag.end, on: lp.on } : lp)
+  if (band) drawBand(ctx, x, W, C, band, !tp.recording)
+  const bandText = band ? `${+band.start.toFixed(4)} ${+band.end.toFixed(4)} ${band.on ? 'on' : 'off'}` : ''
+  if (cv.dataset.loop !== bandText) cv.dataset.loop = bandText
+
   // The song's end (D-043): playback stops here. Past it the timeline is dimmed; the tab on the
   // ruler drags it further out.
   const end = drag?.kind === 'end' ? drag.beat : songEnd()
@@ -331,20 +360,36 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
   const cx = x(start), cw = len * ui.pxPerBeat
   const y = rowTop(row) + 4, h = C.rowH - 9
   if (cx > W || cx + cw < 0 || y > H || y + h < RULER_H || cw <= 0) return
-  const col = trackColor(t.id)
+  const col = c.mute ? MUTED : trackColor(t.id)
+  if (c.mute) mutedCount++
   // Its file is not where the project says (D-049): red, no waveform, and what to do.
   const lost = isMissing(c)
-  ctx.globalAlpha = alpha * (t.mute ? 0.4 : 1)
+  // Not heard, because it is muted or another track is soloed: paler.
+  const quiet = t.mute || (anySolo && !t.solo)
+  ctx.globalAlpha = alpha * (quiet ? 0.4 : 1)
   rr(cx + 0.5, y + 0.5, cw - 1, h, 6)
   ctx.fillStyle = col + (sel ? '40' : '2e'); ctx.fill()
   ctx.lineWidth = sel ? 2 : 1
-  ctx.strokeStyle = bad || lost ? C.rec : sel ? C.text : col + '99'; ctx.stroke()
+  ctx.strokeStyle = bad || lost ? C.rec : sel ? C.text : col + '99'
+  if (c.mute) ctx.setLineDash([4, 3])
+  ctx.stroke()
+  if (c.mute) ctx.setLineDash([])
   ctx.save(); rr(cx + 0.5, y + 0.5, cw - 1, h, 6); ctx.clip()
   const titleH = h > 40 ? 16 : 0
   if (titleH) {
+    // Over another clip the strip is solid, also on a pale track: two names over each other are none.
+    if (stack().touching.has(c.id) || (sel && drag?.kind === 'move')) { ctx.globalAlpha = alpha; ctx.fillStyle = C.surface; ctx.fillRect(cx, y, cw, titleH); ctx.globalAlpha = alpha * (quiet ? 0.4 : 1) }
     ctx.fillStyle = col + '55'; ctx.fillRect(cx, y, cw, titleH)
     ctx.fillStyle = C.text; ctx.font = `600 10.5px ${C.font}`; ctx.textBaseline = 'middle'
-    if (cw > 30) ctx.fillText(c.name, cx + 6, y + 8.5, cw - 12)
+    // Clear of the fade handles in an audio clip's corners, which covered the first letter.
+    const pad = c.content.kind === 'audio' ? 12 : 6
+    if (cw > 30) {
+      // What the ear has to know about it, if there is room beside the name.
+      const n = c.mute ? 0 : atOnce(c), more = c.mute ? ' · muted' : n > 2 ? ` · all ${n} sound` : n ? ' · both sound' : ''
+      const fits = !!more && ctx.measureText(c.name + more).width <= cw - 2 * pad
+      ctx.fillText(fits ? c.name + more : c.name, cx + pad, y + 8.5, cw - 2 * pad)
+      if (fits && n) signs.push(`${c.id}:${n}`)
+    }
   }
   const by = y + titleH + 2, bh = h - titleH - 5
   const [fi, fo] = c.content.kind === 'audio' ? fadesOf(c) : [0, 0]
@@ -357,7 +402,7 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
     // Where this track alone goes over the ceiling at its volume and the master's (asked for
     // 2026-11-29): marked in red. Tracks adding up, and effects, can still go over elsewhere;
     // the Peak readout catches those.
-    const out = t.mute ? 0 : gain * Math.pow(10, (t.gain_db + state.project.master_gain_db) / 20)
+    const out = quiet || c.mute ? 0 : gain * Math.pow(10, (t.gain_db + state.project.master_gain_db) / 20)
     for (let px = Math.max(cx, 0); pk && px < Math.min(cx + cw, W); px++) {
       const pos = (px - cx) / ui.pxPerBeat, b0 = pos + offset
       const lv = levelAt(pk, b0, b0 + 1 / ui.pxPerBeat) * fadeAt(pos, len, fi, fo)
@@ -391,7 +436,7 @@ function drawClip(c: Clip, row: number, start: number, len: number, offset: numb
     for (const px of overs) ctx.rect(px, by, 1, bh)
     ctx.globalAlpha = alpha * 0.85
     ctx.fill()
-    ctx.globalAlpha = alpha * (t.mute ? 0.4 : 1)
+    ctx.globalAlpha = alpha * (quiet ? 0.4 : 1)
     overCount += overs.length
   }
   // Fades (D-045): the curve over the clip, the faded part shaded, and a handle in each top corner.
@@ -433,7 +478,9 @@ export function follow() {
   const px = x(tp.pos)
   if (px >= 0 && px <= W) following = true
   else if (ui.scrollX !== leftAt) following = false
-  if (following && (px > W * 0.92 || px < 0)) { ui.scrollX = tp.pos * ui.pxPerBeat - W * 0.08; clampScroll() }
+  // Inside a loop that fits the page is the loop, so that the view stands still from lap to lap.
+  const l = tp.looping, page = l && tp.pos >= l.start && tp.pos < l.end && (l.end - l.start) * ui.pxPerBeat <= W * 0.84 ? l.start : tp.pos
+  if (following && (px > W * 0.92 || px < 0)) { ui.scrollX = page * ui.pxPerBeat - W * 0.08; clampScroll() }
   leftAt = ui.scrollX
 }
 /** Bring the playhead into view, and follow it from here: Play, and a jump to the start. */
@@ -454,10 +501,10 @@ export function zoom(factor: number, anchorPx = W / 2) {
 /** Whether moving these clips by `dRows` tracks keeps every one on a track. Any track takes any
  *  clip (D-060). The engine refuses a bad drop anyway; this shows it before the button is released. */
 function dropFits(list: Set<number>, dRows: number): boolean {
-  const n = state.project.tracks.length, row = new Map(state.project.tracks.map((t, i) => [t.id, i]))
+  const n = state.project.tracks.length
   for (const id of list) {
-    const to = (row.get(clip(id)?.track ?? -1) ?? -Infinity) + dRows
-    if (to < 0 || to >= n) return false
+    const row = rowOf(clip(id)?.track ?? -1), to = row + dRows
+    if (row < 0 || to < 0 || to >= n) return false
   }
   return true
 }
@@ -469,8 +516,9 @@ function hit(px: number, py: number): Hit {
   const t = state.project.tracks[row]
   if (!t || py < RULER_H) return { row: -1 }
   // Topmost first: later clips draw over earlier ones.
-  for (let k = state.project.clips.length - 1; k >= 0; k--) {
-    const c = state.project.clips[k]
+  const { order } = stack()
+  for (let k = order.length - 1; k >= 0; k--) {
+    const c = order[k]
     if (c.track !== t.id) continue
     const x0 = x(c.start / PPQ), x1 = x((c.start + c.length) / PPQ)
     if (px < x0 || px > x1) continue
@@ -489,9 +537,18 @@ function hit(px: number, py: number): Hit {
 }
 
 // ------------------------------------------------------------------ input
+/** Whether the Ctrl key is really down. Two fingers spread on a touchpad come as a wheel with Ctrl too. */
+let ctrlDown = false
+for (const type of ['keydown', 'keyup'] as const) addEventListener(type, (e) => { ctrlDown = e.ctrlKey || e.metaKey }, true)
+addEventListener('blur', () => { ctrlDown = false })
+/** How much the wheel with Ctrl zooms. Fingers are followed: spread to twice the distance, all is
+ *  twice as wide. It took a mouse's measure for them until 2026-12-28, and hardly moved. */
+export const zoomFactor = (e: WheelEvent) => Math.exp(-e.deltaY * (!ctrlDown && Math.abs(e.deltaY) < 50 ? 0.01 : 0.0022))
+export const zoomWheel = (e: WheelEvent, px?: number) => zoom(zoomFactor(e), px)
+
 cv.addEventListener('wheel', (e) => {
   e.preventDefault()
-  if (e.ctrlKey || e.metaKey) return zoom(Math.exp(-e.deltaY * 0.0022), e.offsetX)
+  if (e.ctrlKey || e.metaKey) return zoomWheel(e, e.offsetX)
   // The wheel moves through the tracks when they do not all fit, and through time when they do:
   // with two tracks it used to do nothing, and a long song could not be reached (2026-11-26).
   const tall = contentHeight() > H - RULER_H
@@ -510,7 +567,7 @@ function barTo(px: number, grab: number) {
 }
 
 cv.addEventListener('pointerdown', (e) => {
-  ui.focus = 'timeline'
+  focus('timeline')
   if (e.button !== 0 && e.button !== 1) return
   followPointer(e, { move, end: (kept, ev) => (kept ? finish(ev as PointerEvent) : takeBack()) })
   begin(e)
@@ -533,6 +590,9 @@ function begin(e: PointerEvent) {
     return
   }
   if (e.offsetY < RULER_H) {
+    // Before the song's end, which is often where the loop ends too: its tab is below the band.
+    const part = bandPart(e.offsetX, e.offsetY, x, e.pointerType === 'touch')
+    if (part) { drag = { kind: 'loop', part, start: state.loop!.start, end: state.loop!.end, grab: beatAt(e.offsetX), ...from }; return }
     if (overEnd(e.offsetX, e.offsetY)) { drag = { kind: 'end', beat: songEnd(), ...from }; redraw(); return }
     drag = { kind: 'scrub', from: tp.pos }
     tp.pos = Math.max(0, snap(beatAt(e.offsetX), e.altKey))
@@ -555,8 +615,9 @@ function begin(e: PointerEvent) {
     return
   }
   if (!c) {
-    // Ctrl + drag on empty space drags the view. (On a clip, Ctrl + drag copies the clip.)
-    if (e.ctrlKey || e.metaKey) { drag = pan(); cv.style.cursor = 'grabbing'; return }
+    // Ctrl + drag on empty space drags the view, and so does a finger: it has no wheel to reach the
+    // tracks further down. (On a clip, Ctrl + drag copies the clip.)
+    if (e.ctrlKey || e.metaKey || e.pointerType === 'touch') { drag = pan(); cv.style.cursor = 'grabbing'; return }
     const additive = e.shiftKey
     const px = e.offsetX + ui.scrollX, py = e.offsetY + ui.scrollY
     drag = { kind: 'marquee', x0: px, y0: py, x1: px, y1: py, additive, base: additive ? new Set(ui.selClips) : new Set() }
@@ -584,11 +645,16 @@ function begin(e: PointerEvent) {
 // With nothing held: what is under the pointer, by its shape and in words.
 cv.addEventListener('pointermove', (e) => {
   if (dragging() || e.buttons) return
-  const atEnd = overEnd(e.offsetX, e.offsetY)
+  const part = bandPart(e.offsetX, e.offsetY, x, false), atEnd = !part && overEnd(e.offsetX, e.offsetY)
   const h = e.offsetY < RULER_H ? null : hit(e.offsetX, e.offsetY)
-  cv.style.cursor = overBar(e.offsetY) ? 'default' : atEnd ? 'var(--cur-x)' : e.offsetY < RULER_H ? 'text' : h?.fade ? 'var(--cur-x)' : h?.edge ? 'var(--cur-x)' : h?.clip ? (h.strip ? 'grab' : 'text') : 'default'
-  const tip = atEnd ? 'The end of the song: playback stops here. Drag it right to give the song more room.'
+  cv.style.cursor = overBar(e.offsetY) ? 'default' : part === 'body' ? 'grab' : part || atEnd ? 'var(--cur-x)' : e.offsetY < RULER_H ? 'text' : h?.fade ? 'var(--cur-x)' : h?.edge ? 'var(--cur-x)' : h?.clip ? (h.strip ? 'grab' : 'text') : 'default'
+  // (Of several selected clips a right-click means all, and offers none below.)
+  const several = h?.clip && ui.selClips.size > 1 && ui.selClips.has(h.clip.id)
+  const other = h?.clip && h.strip && !h.edge && !h.fade && !several ? here(h.clip, beatAt(e.offsetX))[0] : undefined
+  const tip = part ? 'The loop. Drag an end or the middle; click to go there.'
+    : atEnd ? 'The end of the song: playback stops here. Drag it right to give the song more room.'
     : h?.fade ? `Drag to fade ${h.fade}`
+    : other ? `Also here: ${other.name}. Right-click to pick it${other.content.kind === h!.clip!.content.kind ? ', or to keep only one' : ''}.`
     : h?.clip && !h.edge ? (h.strip ? 'Drag to move the clip (Ctrl: copy). Double-click to open it.' : 'Drag to mark part of it, then right-click the marked part. Drag the name strip to move the clip.') : ''
   if (cv.title !== tip) cv.title = tip
 })
@@ -606,6 +672,7 @@ function move(e: PointerEvent) {
   autoScroll(e.offsetX)
   if (drag.kind === 'end' || drag.kind === 'trim' || drag.kind === 'fade') drag.started = true
   if (drag.kind === 'end') { drag.beat = Math.max(lastSound(), snap(beatAt(e.offsetX), e.altKey)); cv.style.cursor = 'var(--cur-x)'; redraw(); return }
+  if (drag.kind === 'loop') { moveLoop(drag, beatAt(e.offsetX), e.altKey); redraw(); return }
   if (drag.kind === 'scrub') { tp.pos = Math.max(0, snap(beatAt(e.offsetX), e.altKey)); redraw(); return }
   if (drag.kind === 'marquee') { drag.x1 = e.offsetX + ui.scrollX; drag.y1 = e.offsetY + ui.scrollY; marqueeSelect(drag); redraw(); return }
   if (drag.kind === 'range') {
@@ -647,6 +714,24 @@ function move(e: PointerEvent) {
   redraw()
 }
 
+/** The loop dragged to `b`: an end stops 50 ms before the other one, or a line of the grid, and the whole
+ *  of it at the start of the song. So no drag ends in a refusal. */
+function moveLoop(d: Extract<Drag, { kind: 'loop' }>, b: number, free: boolean) {
+  const was = state.loop!, g = free ? 0 : grid()
+  d.started = true
+  if (d.part === 'body') {
+    d.start = Math.max(0, snap(was.start + b - d.grab, free))
+    d.end = d.start + was.end - was.start
+  } else if (d.part === 'start') {
+    const last = was.end - shortest(), at = snap(b, free)
+    d.start = Math.max(0, at <= last ? at : g ? Math.floor(last / g) * g : last)
+  } else {
+    const first = was.start + shortest(), at = snap(b, free)
+    d.end = at >= first ? at : g ? Math.ceil(first / g) * g : first
+  }
+  cv.style.cursor = d.part === 'body' ? 'grabbing' : 'var(--cur-x)'
+}
+
 /** Taken back with Escape. No clip was changed yet: what was selected, marked and in view before the
  *  press is there again, and a song that plays goes on from where it was then. */
 function takeBack() {
@@ -667,10 +752,26 @@ async function finish(e: PointerEvent) {
   drag = null
   if (!d) return
   if (d.kind === 'scrub') return
-  if (d.kind === 'pan' || d.kind === 'hbar') { cv.style.cursor = 'default'; changed(); return }
+  if (d.kind === 'pan' || d.kind === 'hbar') {
+    cv.style.cursor = 'default'
+    // A finger that only touched: a plain click, which puts the playhead there.
+    if (d.kind === 'pan' && e.pointerType === 'touch' && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 2 * SLACK) { selectClips([]); tp.pos = Math.max(0, snap(beatAt(e.offsetX))) }
+    changed()
+    return
+  }
   if (d.kind === 'end') {
     // Nearer than the last clip means "at the last sound": the engine puts it back there.
     if (d.started && Math.abs(d.beat - songEnd()) > 1e-9) await run(`project.end ${arg(d.beat)}`)
+    changed()
+    return
+  }
+  if (d.kind === 'loop') {
+    const l = state.loop
+    if (!d.started) tp.pos = Math.max(0, snap(beatAt(e.offsetX), e.altKey))
+    else if (l && Math.abs(l.start - d.start) + Math.abs(l.end - d.end) > 1e-9) {
+      Object.assign(l, { start: d.start, end: d.end }) // shown at once, as `foresee` does for a clip
+      loopChanged((await run(loopLine(d, l.on))).at(-1)?.data)
+    }
     changed()
     return
   }
@@ -734,8 +835,8 @@ async function finish(e: PointerEvent) {
     const made = created(r)
     if (made.length) selectClips(made)
   } else {
-    const ts = state.project.tracks, row = new Map(ts.map((t, i) => [t.id, i]))
-    foresee(d.ids, (c) => ({ ...c, start: c.start + Math.round(d.dBeats * PPQ), track: ts[row.get(c.track)! + d.dRows]?.id ?? c.track }))
+    const ts = state.project.tracks
+    foresee(d.ids, (c) => ({ ...c, start: c.start + Math.round(d.dBeats * PPQ), track: ts[rowOf(c.track) + d.dRows]?.id ?? c.track }))
     changed()
     await run(`clip.move ${ids(d.ids)} ${by}${rows}`)
   }
@@ -770,7 +871,7 @@ cv.addEventListener('contextmenu', (e) => {
   if (h.clip) {
     if (!ui.selClips.has(h.clip.id)) selectClips([h.clip.id])
     changed()
-    hooks.clipMenu(h.clip, { x: e.clientX, y: e.clientY })
+    hooks.clipMenu(h.clip, { x: e.clientX, y: e.clientY }, beatAt(e.offsetX))
   } else {
     const t = state.project.tracks[h.row]
     if (t) ui.selTrack = t.id
@@ -799,7 +900,7 @@ function marqueeSelect(d: Extract<Drag, { kind: 'marquee' }>) {
   const [b0, b1] = [Math.min(d.x0, d.x1) / ui.pxPerBeat, Math.max(d.x0, d.x1) / ui.pxPerBeat]
   const r0 = Math.floor((Math.min(d.y0, d.y1) - RULER_H) / C.rowH), r1 = Math.floor((Math.max(d.y0, d.y1) - RULER_H) / C.rowH)
   const inside = state.project.clips.filter((c) => {
-    const row = state.project.tracks.findIndex((t) => t.id === c.track)
+    const row = rowOf(c.track)
     return row >= r0 && row <= r1 && c.start / PPQ < b1 && (c.start + c.length) / PPQ > b0
   })
   selectClips([...d.base, ...inside.map((c) => c.id)])

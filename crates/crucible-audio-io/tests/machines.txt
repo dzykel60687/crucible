@@ -1,0 +1,130 @@
+# Machines by the names of their sound devices, and what Crucible must choose on each.
+#
+# out / in    a device as Windows lists it; "*" in front marks the default one
+# asio        an installed ASIO driver
+# expect      <output or "default"> => <ASIO driver or -> | <input or ->
+#
+# The names are those of common hardware. A new machine is a new block; nothing personal goes in here.
+
+machine: a laptop with a Realtek chip and nothing else
+out: *Speakers (Realtek(R) Audio)
+in: *Microphone Array (Realtek(R) Audio)
+in: Stereo Mix (Realtek(R) Audio)
+expect: default => - | Microphone Array (Realtek(R) Audio)
+
+machine: the same, with Stereo Mix listed first and another microphone as the default
+out: *Speakers (Realtek(R) Audio)
+in: Stereo Mix (Realtek(R) Audio)
+in: Microphone Array (Realtek(R) Audio)
+in: *Microphone (Webcam C920)
+expect: default => - | Microphone Array (Realtek(R) Audio)
+
+machine: stray ASIO drivers that belong to nothing here
+out: *Speakers (Realtek(R) Audio)
+out: Headphones (Realtek(R) Audio)
+in: *Microphone Array (Intel® Smart Sound Technology for Digital Microphones)
+asio: ASIO4ALL v2
+asio: FL Studio ASIO
+asio: Generic Low Latency ASIO Driver
+expect: default => - | -
+expect: Headphones (Realtek(R) Audio) => - | -
+
+machine: a Behringer beside the laptop's own
+out: Speakers (Realtek(R) Audio)
+out: *OUT 1-2 (BEHRINGER UMC 202HD 192k)
+in: Microphone Array (Realtek(R) Audio)
+in: *IN 1-2 (BEHRINGER UMC 202HD 192k)
+asio: ASIO4ALL v2
+asio: UMC ASIO Driver
+expect: default => UMC ASIO Driver | IN 1-2 (BEHRINGER UMC 202HD 192k)
+expect: UMC ASIO Driver => UMC ASIO Driver | IN 1-2 (BEHRINGER UMC 202HD 192k)
+expect: Speakers (Realtek(R) Audio) => - | Microphone Array (Realtek(R) Audio)
+
+machine: the same interface, not the default
+out: *Speakers (Realtek(R) Audio)
+out: OUT 1-2 (BEHRINGER UMC 202HD 192k)
+in: IN 1-2 (BEHRINGER UMC 202HD 192k)
+asio: UMC ASIO Driver
+expect: default => - | -
+expect: OUT 1-2 (BEHRINGER UMC 202HD 192k) => UMC ASIO Driver | IN 1-2 (BEHRINGER UMC 202HD 192k)
+
+machine: moved to another USB port
+out: *OUT 1-2 (2- BEHRINGER UMC 202HD 192k)
+in: *IN 1-2 (2- BEHRINGER UMC 202HD 192k)
+asio: UMC ASIO Driver
+expect: default => UMC ASIO Driver | IN 1-2 (2- BEHRINGER UMC 202HD 192k)
+
+machine: a Lynx card
+out: *Lynx AES16e Play 01 (Lynx AES16e)
+out: Lynx AES16e Play 02 (Lynx AES16e)
+in: *Lynx AES16e Record 01 (Lynx AES16e)
+in: Lynx AES16e Record 02 (Lynx AES16e)
+asio: Lynx AES16e
+asio: ASIO4ALL v2
+expect: default => Lynx AES16e | Lynx AES16e Record 01 (Lynx AES16e)
+expect: Lynx AES16e Play 02 (Lynx AES16e) => Lynx AES16e | Lynx AES16e Record 01 (Lynx AES16e)
+
+machine: an interface that brings its own sound back as an input
+out: *Speakers (Focusrite USB Audio)
+in: Loopback 1 + 2 (Focusrite USB Audio)
+in: Analogue 1 + 2 (Focusrite USB Audio)
+asio: Focusrite USB ASIO
+expect: default => Focusrite USB ASIO | Analogue 1 + 2 (Focusrite USB Audio)
+
+machine: the names Windows' own drivers give
+out: *Speakers (High Definition Audio Device)
+in: *Microphone (High Definition Audio Device)
+expect: default => - | Microphone (High Definition Audio Device)
+
+machine: a USB headset beside them, numbered by Windows
+out: Speakers (USB Audio Device)
+out: *Speakers (2- USB Audio Device)
+in: Microphone (USB Audio Device)
+in: *Microphone (2- USB Audio Device)
+expect: default => - | Microphone (2- USB Audio Device)
+expect: Speakers (USB Audio Device) => - | Microphone (USB Audio Device)
+
+machine: a Bluetooth headset, music and call
+out: *Headphones (WH-1000XM4 Stereo)
+out: Headset (WH-1000XM4 Hands-Free)
+in: *Headset (WH-1000XM4 Hands-Free)
+expect: default => - | -
+expect: Headset (WH-1000XM4 Hands-Free) => - | Headset (WH-1000XM4 Hands-Free)
+
+machine: two equal monitors
+out: *DELL U2720Q (NVIDIA High Definition Audio)
+out: DELL U2720Q (NVIDIA High Definition Audio)
+in: *Microphone (NVIDIA Broadcast)
+expect: default => - | -
+expect: DELL U2720Q (NVIDIA High Definition Audio) (2) => - | -
+
+machine: a virtual cable, whose input is an output
+out: *Speakers (Realtek(R) Audio)
+out: CABLE Input (VB-Audio Virtual Cable)
+in: CABLE Output (VB-Audio Virtual Cable)
+asio: VB-Matrix VASIO-8
+expect: default => - | -
+expect: CABLE Input (VB-Audio Virtual Cable) => - | CABLE Output (VB-Audio Virtual Cable)
+
+machine: one driver's name inside another's
+out: *Main Out (Studio 24c)
+out: Speakers (Studio 24c Pro)
+asio: Studio 24c Pro ASIO
+asio: Studio 24c ASIO
+expect: Studio 24c ASIO => Studio 24c ASIO | -
+expect: Studio 24c Pro ASIO => Studio 24c Pro ASIO | -
+
+machine: other alphabets
+out: *Динамики (Звуковая карта)
+out: スピーカー (USB オーディオ)
+in: Микрофон (Звуковая карта)
+in: マイク (USB オーディオ)
+expect: default => - | Микрофон (Звуковая карта)
+expect: スピーカー (USB オーディオ) => - | マイク (USB オーディオ)
+
+machine: a device without a name, and a driver without one
+out: *Speakers (Realtek(R) Audio)
+out: 
+in: 
+asio: 
+expect: default => - | -

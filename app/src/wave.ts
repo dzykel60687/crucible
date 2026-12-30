@@ -1,8 +1,8 @@
 // Waveform levels for audio clips: real peaks from the engine (`audio.peaks`), fetched once per
 // file, and again when the file changed on disk (`state.outlines`) or the project or its rate is
 // another. A clip with no file behind it draws no waveform.
-import { q, type Clip } from './engine'
-import { ask, changed, onProject, state } from './store'
+import { exec, q, type Clip } from './engine'
+import { changed, onProject, opening, state } from './store'
 
 /** `data[k] * scale` is the level of the k-th slice, 1 at full scale and up to 2 (+6 dBFS) for a
  *  file that goes over; `perBeat` slices per beat of content. */
@@ -40,8 +40,12 @@ export function clipPeaks(c: Clip): Peaks | null {
     // Not here yet, or the file has changed since (recorded over, or put back).
     const entry = { no, data: 'loading' as Uint8Array | 'loading' | 'failed' }
     mine.set(content.source, entry)
-    ask(`audio.peaks ${q(content.source)}`)
-      .then((reply) => {
+    // Asked for one after the other, and by then the song can be another one: twenty stems of the one
+    // before were read into the memory of the next, whose own waveforms waited behind them. (If that one
+    // could not be opened, this is asked again the next time it is drawn.)
+    const wanted = () => (mine === cache && !opening()) || (mine.delete(content.source), false)
+    exec(`audio.peaks ${q(content.source)}`, wanted)
+      .then(({ replies: [reply] }) => {
         if (reply?.ok && reply.data.full) full = reply.data.full
         entry.data = reply?.ok ? decode(reply.data.peaks) : 'failed'
         changed()

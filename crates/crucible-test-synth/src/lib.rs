@@ -16,7 +16,13 @@
 //! - The bottom octave rings on after its keys are released, like a piano with the pedal down:
 //!   keys 1 to 11 fall 60 dB in five seconds (`RING_SECONDS`), key 0 never stops. For the tests
 //!   of what an export does with an instrument that is still sounding at the song's end.
+//! - Keys 125 and 126 say what the host has told it about the song, as steady levels: 126 the
+//!   tempo / 1000 on the left and the quarter note at the block's start / 1000 on the right; 125 the
+//!   beats in a bar / 32 on the left, and 0.5 on the right while the host says the song runs.
+//! - Key 124 breaks it: every block fails while it is down.
+//! - "Crucible Test Tone Mono" (`NAME_MONO`) is the same with one output channel.
 //! - An editor: one label in a child window (Windows only).
+//! - It goes wrong on request, in about every way a plugin can: `faults.rs`.
 //!
 //! It shares its author's reading of the VST3 rules with the host it tests, so it proves the
 //! plumbing, not compatibility with other people's plugins. That takes real plugins.
@@ -26,8 +32,17 @@
 
 #![allow(non_snake_case, non_upper_case_globals, unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 
+mod faults;
+#[cfg(not(windows))]
+mod platform_other;
 #[cfg(windows)]
 mod platform_windows;
+
+pub use faults::{bundle_with, violations};
+#[cfg(not(windows))]
+pub use platform_other::*;
+#[cfg(windows)]
+pub use platform_windows::{OffScreen, click_x, corner, destroy, inside, off_screen, on_each_tick, plain_window, press, pull, pump, title, windows_of};
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
@@ -35,6 +50,7 @@ use std::path::{Path, PathBuf};
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*, uid};
 
 pub const NAME: &str = "Crucible Test Tone";
+pub const NAME_MONO: &str = "Crucible Test Tone Mono";
 pub const VENDOR: &str = "Crucible";
 /// The bundle's folder name.
 pub const BUNDLE: &str = "Crucible Test Tone.vst3";
@@ -46,7 +62,11 @@ pub const PROGRAMS: [&str; 3] = ["Soft Piano", "Glass Bells", "Quiet Strings"];
 pub const RING_SECONDS: f64 = 5.0;
 
 const PROCESSOR_CID: TUID = uid(0x43727563, 0x69626C65, 0x54657374, 0x546F6E65);
+const MONO_CID: TUID = uid(0x43727563, 0x69626C65, 0x54657374, 0x4D6F6E6F);
 const CONTROLLER_CID: TUID = uid(0x43727563, 0x69626C65, 0x54657374, 0x4374726C);
+/// The effect that comes first in a file with the `second` fault.
+const EFFECT_CID: TUID = uid(0x43727563, 0x69626C65, 0x54657374, 0x45666663);
+pub const EFFECT_NAME: &str = "Crucible Test Effect";
 
 /// Lay the built plugin out as a VST3 bundle under `dir` and return the bundle's path.
 /// The plugin's file is looked for beside the running program, where cargo puts it.
@@ -65,6 +85,14 @@ pub fn bundle_into(dir: &Path) -> std::io::Result<PathBuf> {
     let built = places.iter().filter(|p| p.is_file()).max_by_key(|p| modified(p)).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, format!("the test plugin is not built: looked for {}", places.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")))
     })?;
+    let to = binary_in(&dir.join(BUNDLE));
+    std::fs::create_dir_all(to.parent().unwrap_or(dir))?;
+    std::fs::copy(built, to)?;
+    Ok(dir.join(BUNDLE))
+}
+
+/// The plugin's own file inside its bundle.
+pub fn binary_in(bundle: &Path) -> PathBuf {
     // PLATFORM: the folder inside a bundle that holds the binary, per the VST3 bundle format.
     let (arch, ext) = if cfg!(windows) {
         ("x86_64-win", "vst3")
@@ -73,11 +101,16 @@ pub fn bundle_into(dir: &Path) -> std::io::Result<PathBuf> {
     } else {
         ("x86_64-linux", "so")
     };
-    let inner = dir.join(BUNDLE).join("Contents").join(arch);
-    std::fs::create_dir_all(&inner)?;
     let name = if ext.is_empty() { NAME.to_string() } else { format!("{NAME}.{ext}") };
-    std::fs::copy(built, inner.join(name))?;
-    Ok(dir.join(BUNDLE))
+    bundle.join("Contents").join(arch).join(name)
+}
+
+/// The file this code was loaded from: the plugin's own, when it runs as a plugin.
+fn own_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return platform_windows::own_file();
+    #[cfg(not(windows))]
+    None
 }
 
 fn copy_cstring(src: &str, dst: &mut [c_char]) {
@@ -99,13 +132,24 @@ fn program_at(value: f64) -> usize {
     ((value * 2.0).round() as usize).min(PROGRAMS.len() - 1)
 }
 
-/// Read or write the state: the level, then the program. A short read leaves both alone; a state
+/// Read or write the state: the level, then the program. One that makes no sense is refused and leaves
+/// both alone, as an instrument does that is older than its settings or lacks its sounds; a state
 /// from before there were programs has the first one.
 unsafe fn read_state(stream: *mut IBStream) -> Option<(f64, f64)> {
     let s = ComRef::from_raw(stream)?;
     let (mut bytes, mut got) = ([0u8; 9], 0i32);
     let _ = s.read(bytes.as_mut_ptr().cast(), 9, &mut got);
     let level = f64::from_le_bytes(bytes[..8].try_into().ok()?);
+    // Settings that were asked to be large must come back whole. (Those from before it was asked are small.)
+    if let Some(n) = faults::number("state") {
+        let (mut chunk, mut more, mut all) = (vec![0u8; 65_536], 0i32, 0usize);
+        while s.read(chunk.as_mut_ptr().cast(), 65_536, &mut more) == kResultOk && more > 0 {
+            all += more as usize;
+        }
+        if all != 0 && all != n {
+            return None;
+        }
+    }
     (got >= 8 && (0.0..=1.0).contains(&level)).then(|| (level, if got == 9 { f64::from(bytes[8]) / 2.0 } else { 0.0 }))
 }
 
@@ -114,7 +158,18 @@ unsafe fn write_state(stream: *mut IBStream, level: f64, program: f64) -> tresul
     let (mut bytes, mut put) = ([0u8; 9], 0i32);
     bytes[..8].copy_from_slice(&level.to_le_bytes());
     bytes[8] = program_at(program) as u8;
-    s.write(bytes.as_mut_ptr().cast(), 9, &mut put)
+    let result = s.write(bytes.as_mut_ptr().cast(), 9, &mut put);
+    let mut left = faults::number("state").unwrap_or(0);
+    let mut chunk = vec![7u8; left.min(65_536)];
+    while left > 0 {
+        let n = left.min(chunk.len());
+        let more = s.write(chunk.as_mut_ptr().cast(), n as i32, &mut put);
+        if more != kResultOk && !faults::has("deaf") {
+            return more;
+        }
+        left -= n;
+    }
+    result
 }
 
 // ---------------------------------------------------------------- the sound
@@ -131,6 +186,8 @@ struct Voices {
     /// Released and ringing on (the bottom octave only).
     ringing: [bool; 128],
     phase: [f64; 128],
+    /// What keys 125 and 126 say, left and right.
+    told: [(f32, f32); 2],
 }
 
 impl Voices {
@@ -163,6 +220,11 @@ impl Voices {
             if self.gain[k] == 0.0 {
                 continue;
             }
+            if let 125 | 126 = k {
+                l.iter_mut().for_each(|a| *a += self.told[k - 125].0);
+                r.iter_mut().for_each(|b| *b += self.told[k - 125].1);
+                continue;
+            }
             let step = 440.0 * 2f64.powf((k as f64 - 69.0) / 12.0) / self.rate;
             // A ringing key falls by the same factor every sample; key 0 holds for ever.
             let fall = if self.ringing[k] && k > 0 { 10f64.powf(-3.0 / (RING_SECONDS * self.rate)) } else { 1.0 };
@@ -184,6 +246,16 @@ impl Voices {
 
 struct Processor {
     v: RefCell<Voices>,
+    mono: bool,
+}
+
+impl Processor {
+    fn new(mono: bool) -> Processor {
+        Processor { mono, v: RefCell::new(Voices { rate: 48_000.0, level: 1.0, program: 0.0, sustain: false, gain: [0.0; 128], pedal_held: [false; 128], ringing: [false; 128], phase: [0.0; 128], told: [(0.0, 0.0); 2] }) }
+    }
+    fn arrangement(&self) -> SpeakerArrangement {
+        if self.mono { SpeakerArr::kMono } else { SpeakerArr::kStereo }
+    }
 }
 
 impl Class for Processor {
@@ -192,10 +264,11 @@ impl Class for Processor {
 
 impl IPluginBaseTrait for Processor {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
-        kResultOk
+        faults::started();
+        faults::by(self, "initialize").unwrap_or(kResultOk)
     }
     unsafe fn terminate(&self) -> tresult {
-        kResultOk
+        faults::by(self, "terminate").unwrap_or(kResultOk)
     }
 }
 
@@ -210,20 +283,25 @@ impl IComponentTrait for Processor {
     unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> i32 {
         let audio_out = media == MediaTypes_::kAudio as MediaType && dir == BusDirections_::kOutput as BusDirection;
         let event_in = media == MediaTypes_::kEvent as MediaType && dir == BusDirections_::kInput as BusDirection;
-        i32::from(audio_out || event_in)
+        if audio_out { faults::number("out").map_or(1, |n| n as i32 / 2) } else { i32::from(event_in) }
     }
     unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
-        if index != 0 || self.getBusCount(media, dir) == 0 {
+        if index < 0 || index >= self.getBusCount(media, dir) {
             return kInvalidArgument;
         }
         let bus = &mut *bus;
         let audio = media == MediaTypes_::kAudio as MediaType;
         bus.mediaType = media;
         bus.direction = dir;
-        bus.channelCount = if audio { 2 } else { 16 };
+        bus.channelCount = if !audio { 16 } else if self.mono { 1 } else { 2 };
         copy_wstring(if audio { "Output" } else { "MIDI In" }, &mut bus.name);
         bus.busType = BusTypes_::kMain as BusType;
         bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+        if index > 0 {
+            (bus.busType, bus.flags) = (BusTypes_::kAux as BusType, 0);
+        } else if faults::has("dormant") {
+            bus.flags = 0;
+        }
         kResultOk
     }
     unsafe fn getRoutingInfo(&self, _in: *mut RoutingInfo, _out: *mut RoutingInfo) -> tresult {
@@ -232,17 +310,27 @@ impl IComponentTrait for Processor {
     unsafe fn activateBus(&self, _media: MediaType, _dir: BusDirection, _index: i32, _state: TBool) -> tresult {
         kResultOk
     }
-    unsafe fn setActive(&self, _state: TBool) -> tresult {
-        kResultOk
+    unsafe fn setActive(&self, state: TBool) -> tresult {
+        if state != 0 && faults::has("latency") {
+            faults::call_host(RestartFlags_::kLatencyChanged);
+        }
+        faults::by(self, if state != 0 { "active" } else { "inactive" }).unwrap_or(kResultOk)
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        if let Some(r) = faults::by(self, "setState") {
+            return r;
+        }
         if let Some((level, program)) = read_state(state) {
             let v = &mut *self.v.borrow_mut();
             (v.level, v.program) = (level, program);
+            return kResultOk;
         }
-        kResultOk
+        kResultFalse
     }
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        if let Some(r) = faults::by(self, "getState") {
+            return r;
+        }
         let v = self.v.borrow();
         write_state(state, v.level, v.program)
     }
@@ -250,11 +338,11 @@ impl IComponentTrait for Processor {
 
 impl IAudioProcessorTrait for Processor {
     unsafe fn setBusArrangements(&self, _inputs: *mut SpeakerArrangement, num_ins: i32, outputs: *mut SpeakerArrangement, num_outs: i32) -> tresult {
-        if num_ins == 0 && num_outs == 1 && *outputs == SpeakerArr::kStereo { kResultTrue } else { kResultFalse }
+        if num_ins == 0 && num_outs == 1 && *outputs == self.arrangement() { kResultTrue } else { kResultFalse }
     }
     unsafe fn getBusArrangement(&self, dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
         if dir == BusDirections_::kOutput as BusDirection && index == 0 {
-            *arr = SpeakerArr::kStereo;
+            *arr = self.arrangement();
             kResultOk
         } else {
             kInvalidArgument
@@ -268,12 +356,18 @@ impl IAudioProcessorTrait for Processor {
     }
     unsafe fn setupProcessing(&self, setup: *mut ProcessSetup) -> tresult {
         self.v.borrow_mut().rate = (*setup).sampleRate;
-        kResultOk
+        faults::by(self, "setup").unwrap_or(kResultOk)
     }
-    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
-        kResultOk
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        if state != 0 { faults::by(self, "processing").unwrap_or(kResultOk) } else { kResultOk }
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        if faults::has("storm") {
+            faults::call_host(RestartFlags_::kParamValuesChanged);
+        }
+        if let Some(r) = faults::by(self, "process") {
+            return r;
+        }
         let data = &*data;
         let mut v = self.v.borrow_mut();
         // Parameters first: the last point of each queue is the value from now on.
@@ -292,10 +386,18 @@ impl IAudioProcessorTrait for Processor {
                 }
             }
         }
+        if let Some(c) = data.processContext.as_ref() {
+            let runs = c.state & ProcessContext_::StatesAndFlags_::kPlaying as u32 != 0;
+            v.told = [(c.timeSigNumerator as f32 / 32.0, if runs { 0.5 } else { 0.0 }), (c.tempo as f32 / 1000.0, c.projectTimeMusic as f32 / 1000.0)];
+        }
         let n = data.numSamples.max(0) as usize;
-        let out = if data.numOutputs >= 1 && !data.outputs.is_null() && (*data.outputs).numChannels >= 2 && n > 0 {
-            let ch = std::slice::from_raw_parts((*data.outputs).__field0.channelBuffers32, 2);
-            (!ch[0].is_null() && !ch[1].is_null()).then(|| (std::slice::from_raw_parts_mut(ch[0], n), std::slice::from_raw_parts_mut(ch[1], n)))
+        let channels = if self.mono { 1 } else { 2 };
+        let mut spare;
+        let out = if data.numOutputs >= 1 && !data.outputs.is_null() && (*data.outputs).numChannels >= channels && n > 0 {
+            let ch = std::slice::from_raw_parts((*data.outputs).__field0.channelBuffers32, channels as usize);
+            // One output: the right side is made as well, and goes nowhere.
+            spare = if self.mono { vec![0.0; n] } else { Vec::new() };
+            ch.iter().all(|c| !c.is_null()).then(|| (std::slice::from_raw_parts_mut(ch[0], n), if self.mono { &mut spare[..] } else { std::slice::from_raw_parts_mut(ch[1], n) }))
         } else {
             None
         };
@@ -328,7 +430,11 @@ impl IAudioProcessorTrait for Processor {
             }
         }
         v.render(&mut l[at..], &mut r[at..]);
-        kResultOk
+        if let Some(bad) = faults::bad_sample() {
+            l.fill(bad);
+            r.fill(bad);
+        }
+        if v.gain[124] > 0.0 { kResultFalse } else { kResultOk }
     }
     unsafe fn getTailSamples(&self) -> u32 {
         0
@@ -367,6 +473,9 @@ impl IPluginBaseTrait for Controller {
 
 impl IEditControllerTrait for Controller {
     unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        if let Some(r) = faults::at("setComponentState") {
+            return r;
+        }
         if let Some((level, program)) = read_state(state) {
             self.level.set(level);
             self.program.set(program);
@@ -442,10 +551,14 @@ impl IEditControllerTrait for Controller {
         kResultOk
     }
     unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        faults::host_is(handler);
         *self.host.borrow_mut() = ComRef::from_raw(handler).map(|h| h.to_com_ptr());
         kResultOk
     }
     unsafe fn createView(&self, _name: *const c_char) -> *mut IPlugView {
+        if faults::at("createView").is_some() {
+            return std::ptr::null_mut();
+        }
         #[cfg(windows)]
         {
             platform_windows::view()
@@ -476,7 +589,12 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str); 2] = [(PROCESSOR_CID, "Audio Module Class"), (CONTROLLER_CID, "Component Controller Class")];
+const CLASSES: [(TUID, &str, &str); 3] = [(PROCESSOR_CID, "Audio Module Class", NAME), (CONTROLLER_CID, "Component Controller Class", NAME), (MONO_CID, "Audio Module Class", NAME_MONO)];
+
+/// Where a class is in `CLASSES`, when one more comes before them all (`second`, `twice`).
+fn place(index: i32) -> i32 {
+    if index > 0 && (faults::has("second") || faults::has("twice")) { index - 1 } else { index }
+}
 
 impl IPluginFactoryTrait for Factory {
     unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
@@ -488,21 +606,32 @@ impl IPluginFactoryTrait for Factory {
         kResultOk
     }
     unsafe fn countClasses(&self) -> i32 {
-        CLASSES.len() as i32
+        CLASSES.len() as i32 + i32::from(faults::has("second") || faults::has("twice"))
     }
     unsafe fn getClassInfo(&self, index: i32, info: *mut PClassInfo) -> tresult {
-        let Some((cid, category)) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else { return kInvalidArgument };
+        if index == 0 && faults::has("second") {
+            self.getClassInfo(1, info);
+            (*info).cid = EFFECT_CID;
+            copy_cstring(EFFECT_NAME, &mut (*info).name);
+            return kResultOk;
+        }
+        let index = place(index);
+        let Some((cid, category, name)) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else { return kInvalidArgument };
         let info = &mut *info;
         info.cid = *cid;
         info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
         copy_cstring(category, &mut info.category);
-        copy_cstring(NAME, &mut info.name);
+        copy_cstring(name, &mut info.name);
         kResultOk
     }
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let cid = *(cid as *const TUID);
-        let instance = if cid == PROCESSOR_CID {
-            ComWrapper::new(Processor { v: RefCell::new(Voices { rate: 48_000.0, level: 1.0, program: 0.0, sustain: false, gain: [0.0; 128], pedal_held: [false; 128], ringing: [false; 128], phase: [0.0; 128] }) }).to_com_ptr::<FUnknown>()
+        if faults::at("create").is_some() {
+            return kResultFalse;
+        }
+        let cid = if cid == EFFECT_CID { PROCESSOR_CID } else { cid };
+        let instance = if cid == PROCESSOR_CID || cid == MONO_CID {
+            ComWrapper::new(Processor::new(cid == MONO_CID)).to_com_ptr::<FUnknown>()
         } else if cid == CONTROLLER_CID {
             ComWrapper::new(Controller { level: Cell::new(1.0), sustain: Cell::new(0.0), program: Cell::new(0.0), host: RefCell::new(None) }).to_com_ptr::<FUnknown>()
         } else {
@@ -520,14 +649,22 @@ impl IPluginFactoryTrait for Factory {
 
 impl IPluginFactory2Trait for Factory {
     unsafe fn getClassInfo2(&self, index: i32, info: *mut PClassInfo2) -> tresult {
-        let Some((cid, category)) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else { return kInvalidArgument };
+        if index == 0 && faults::has("second") {
+            self.getClassInfo2(1, info);
+            (*info).cid = EFFECT_CID;
+            copy_cstring(EFFECT_NAME, &mut (*info).name);
+            copy_cstring("Fx", &mut (*info).subCategories);
+            return kResultOk;
+        }
+        let index = place(index);
+        let Some((cid, category, name)) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else { return kInvalidArgument };
         let info = &mut *info;
         info.cid = *cid;
         info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
         copy_cstring(category, &mut info.category);
-        copy_cstring(NAME, &mut info.name);
+        copy_cstring(name, &mut info.name);
         info.classFlags = 0;
-        copy_cstring(if index == 0 { "Instrument|Synth" } else { "" }, &mut info.subCategories);
+        copy_cstring(if index != 1 { "Instrument|Synth" } else { "" }, &mut info.subCategories);
         copy_cstring(VENDOR, &mut info.vendor);
         copy_cstring(env!("CARGO_PKG_VERSION"), &mut info.version);
         copy_cstring("VST 3.7.0", &mut info.sdkVersion);
@@ -539,13 +676,13 @@ impl IPluginFactory2Trait for Factory {
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 extern "system" fn InitDll() -> bool {
-    true
+    faults::at("initdll").is_none()
 }
 
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 extern "system" fn ExitDll() -> bool {
-    true
+    faults::at("exitdll").is_none()
 }
 
 #[cfg(target_os = "macos")]
@@ -574,5 +711,8 @@ extern "system" fn ModuleExit() -> bool {
 
 #[unsafe(no_mangle)]
 extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
+    if faults::at("factory").is_some() {
+        return std::ptr::null_mut();
+    }
     ComWrapper::new(Factory).to_com_ptr::<IPluginFactory>().map_or(std::ptr::null_mut(), |p| p.into_raw())
 }
