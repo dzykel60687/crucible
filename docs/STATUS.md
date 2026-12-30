@@ -7,9 +7,8 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 - **Phase:** M0's question (does plugin hosting work with real plugins on Windows?) is answered
   for one plugin: **2026-11-28 Keyscape loaded, played from his Axiom 61 and exported** on his
   home desktop (0.0.4). Nothing is tailored to Omnisphere or Keyscape (his word).
-- **BUILT, TESTED AND COMMITTED, NOT RELEASED (2026-12-28 and 29; pushed at his word "Commit and push all this",
-  2026-12-30): six areas, candidates for one release, 0.0.15. The release needs his word.** Project format 12:
-  0.0.14 cannot open what this version saves.
+- **Released: 0.0.15** (2026-12-30, at his word "Release to github"), six areas built and tested on 2026-12-28 and 29.
+  Project format 12: 0.0.14 cannot open what this version saves.
   - **D-062, the window fits every size; interface size.** From his first look at 0.0.14.
   - **D-063, the deep dive:** over a hundred faults that users of other DAWs meet, looked for here and repaired:
     files, drivers, plugins, crashes, the window, the sound itself.
@@ -214,7 +213,7 @@ Update this file at the end of every session. Keep it short. Newest log entry on
 | # | Blocker | His action |
 |---|---|---|
 | 00 | **Review 2026-12-03** (`docs/reviews/2026-12-03-sound-and-code-review.md`; list A, D1, D2, D4, D9-D12 done, released in 0.0.9) | **D-056 released in 0.0.10: try it with Keyscape (and Omnisphere on the Lynx), steps 11 to 13 of the sheet.** D3, D5, D6, D8: later, his word. D7's rest: the window's frame budget |
-| 00i | **D-062 to D-067** (committed and pushed 2026-12-30, not released) | Yes or no: release as 0.0.15. Then `docs/test-reports/2026-12-29-deep-dive.md` and `2026-12-29-new-features.md`. Two yes/no in D-063, "Devices"; the twelve points in D-065; Q36 to Q40 |
+| 00i | **D-062 to D-067** (released as 0.0.15, 2026-12-30) | On the home desktop: `docs/test-reports/2026-12-29-deep-dive.md` and `2026-12-29-new-features.md`. Two yes/no in D-063, "Devices"; the twelve points in D-065; Q36 to Q40 |
 | 00h | **D-060, one kind of track, and D-061, hard to break** (released in 0.0.14) | Install 0.0.14; then `docs/test-reports/2026-12-05-one-kind-of-track.md` and `2026-12-23-hard-to-break.md` |
 | 00g | **Input tracks, the plain driver choice, unplugging** (0.0.12; his 0.0.11 test is done: heard well, but 96 kHz only because Shared was saved) | `docs/test-reports/2026-12-05-input-tracks-and-unplug.md` |
 | 00a | **Test 0.0.10** (install it; it holds 0.0.9 and 0.0.8) | `docs/test-reports/2026-12-03-0.0.9-faders-cores-exactness.md`; then the same project in Crucible and REAPER on the home desktop, dropouts at 64 and 128 samples |
